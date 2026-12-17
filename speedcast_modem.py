@@ -4216,6 +4216,38 @@ def listen_daemon_mac_b(
                         buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr)
                     )
                     raw_name = stats.get("filename") or ""
+                    is_ping_envelope = raw_name == "__ping__.txt" or payload.startswith(b"WIRECAST_PING|")
+                    if is_ping_envelope:
+                        p_lo = min(len(buf), chirp_rel_idx + CHIRP_LEN + CHIRP_GAP)
+                        p_hi = max(p_lo + 1, min(len(buf), target_samples - 2400))
+                        seg = buf[p_lo:p_hi]
+                        rms_db = float(20.0 * math.log10(float(np.sqrt(np.mean(seg * seg))) + 1e-12))
+                        zone_lbl = "LOW" if rms_db < -24.0 else ("HOT" if rms_db > -15.0 else "IDEAL")
+                        kv: dict[str, str] = {}
+                        try:
+                            txt = payload.decode("utf-8", errors="replace").strip()
+                            for part in txt.split("|")[1:]:
+                                if "=" in part:
+                                    k, v = part.split("=", 1)
+                                    kv[k.strip()] = v.strip()
+                        except Exception:
+                            pass
+                        xt_part = f" · XT {stats['crosstalk_db']} dB" if stats["crosstalk_db"] is not None else ""
+                        vol_part = f" · Vol {kv['vol']}" if "vol" in kv else ""
+                        route_part = f" · {kv['route']}" if "route" in kv else ""
+                        max_s = f"(max={stats['max_rs_cw_errs']}/{stats['rs_max_t']})" if "max_rs_cw_errs" in stats else ""
+                        print(
+                            f"[{ts}] PING OK · {rms_db:.1f} dBFS ({zone_lbl}) · "
+                            f"EVM {stats['pilot_evm_db']} dB{xt_part} · "
+                            f"RS {stats['payload_rs_corrected_bytes']}/{stats['payload_rs_erasures_declared']}{max_s}"
+                            f"{vol_part}{route_part} [{stats['profile']}]",
+                            flush=True,
+                        )
+                        tail = buf[target_samples:]
+                        locked = False
+                        ring = tail[-int(1.2 * FS) :] if len(tail) > 0 else None
+                        continue
+
                     is_clip_envelope = raw_name.startswith("__clip__.")
                     route_to_ram_clip = (is_clip_envelope or clip_only) and not save_clips
                     clip_note = ""

@@ -7,11 +7,11 @@
 
 Streams float32 48 kHz stereo directly to an explicit wired CoreAudio device
 (default: "External Headphones") at unity gain 1.0 — zero temp WAV writes,
-zero afplay spawn overhead, zero hijacking of Mac A's default speakers/AirPods,
-and automatic RAM-only `__clip__.txt` envelopes for instant copy-paste to Mac B.
+zero afplay spawn overhead, zero hijacking of default speakers/Bluetooth,
+and automatic RAM-only `__clip__.txt` envelopes for instant copy-paste.
 
 Usage:
-  wirecast --clip                       Send macOS clipboard (auto: 1K-QAM tiny / 1M-QAM large, RAM pbcopy on Mac B)
+  wirecast --clip                       Send clipboard (auto: 1K-QAM tiny / 262K-QAM large, RAM pbcopy on receiver)
   wirecast --watch-clip                 Stay warm in RAM; beam every new clipboard text/code (~0.35s warm!)
   wirecast FILE                         Send FILE (`dmt` stereo 262K-QAM MLCM, or `--profile dmt-1m` / `auto`)
   cat foo.diff | wirecast - patch.diff  Send stdin as patch.diff
