@@ -2585,18 +2585,25 @@ def _probe_header_any_cp(
         # Slice only first ~1.5s post-chirp for fast header rescue!
         end_s = min(len(rx), chirp_idx + int(1.8 * FS))
         rx_head = rx[:end_s]
-        seen_ppms: list[float] = []
+        resampled_cache: list[tuple[float, np.ndarray, int]] = []
         for cand_cp in cp_candidates:
+            seen_for_cp: list[float] = []
             for ppm_c in _estimate_wide_ppm_candidates(rx_mono, chirp_idx, cand_cp, stealth):
-                if any(abs(ppm_c - p) < 150.0 for p in seen_ppms):
+                if any(abs(ppm_c - p) < 150.0 for p in seen_for_cp):
                     continue
-                seen_ppms.append(ppm_c)
-                rx_fix, new_c = _resample_sco(rx_head, chirp_idx, ppm_c)
+                seen_for_cp.append(ppm_c)
+                hit = next((item for item in resampled_cache if abs(ppm_c - item[0]) < 40.0), None)
+                if hit is not None:
+                    use_ppm, rx_fix, new_c = hit
+                else:
+                    rx_fix, new_c = _resample_sco(rx_head, chirp_idx, ppm_c)
+                    use_ppm = ppm_c
+                    resampled_cache.append((use_ppm, rx_fix, new_c))
                 try:
                     hdr, needed, n_hs, pos_h = _probe_header_at_cp(rx_fix, new_c, cand_cp, stealth=stealth)
                     # Scale needed length back into original RX timebase (+1% safety)
-                    needed_orig = needed * (1.0 + abs(ppm_c) * 1e-6) + 2400.0
-                    return hdr, needed_orig, n_hs, pos_h, cand_cp, ppm_c
+                    needed_orig = needed * (1.0 + abs(use_ppm) * 1e-6) + 2400.0
+                    return hdr, needed_orig, n_hs, pos_h, cand_cp, use_ppm
                 except Exception as e:
                     last_err = e
     raise ValueError(f"Failed to decode header across N_CP={tuple(cp_candidates)}: {last_err}")
@@ -4146,6 +4153,8 @@ def listen_daemon_mac_b(
     # 64 ms chunks (3 CoreAudio callbacks) cut chirp-lock and packet-tail latency by ~7.8x vs 500 ms.
     chunk_samples = 3072
     chirp_ref = _build_chirp(15200.0, 19500.0) if stealth else _build_chirp(CHIRP_F0, CHIRP_F1)
+    chirp_analytic = signal.hilbert(chirp_ref)
+    chirp_norm = float(np.linalg.norm(chirp_ref)) + 1e-12
     ring: Optional[np.ndarray] = None
     locked = False
     locked_chunks: list[np.ndarray] = []
@@ -4175,6 +4184,12 @@ def listen_daemon_mac_b(
                     continue
                 c_idx, snr = _find_chirp_start(ring_mono, chirp_ref, stealth=stealth)
                 if snr >= 10.0 and (c_idx + CHIRP_LEN + 2400) <= len(ring):
+                    # Phase-invariant normalized chirp check: rejects 500 Hz wake-tone onset steps
+                    # on quiet -90 dBFS line-in (nc ~ 0.0001) while passing real chirps (nc >= 0.45).
+                    w_seg = ring_mono[c_idx : c_idx + CHIRP_LEN]
+                    nc = abs(complex(np.vdot(chirp_analytic, w_seg))) / (float(np.linalg.norm(w_seg)) * chirp_norm + 1e-12)
+                    if nc < 0.08:
+                        continue
                     pre = max(0, c_idx - 4800)
                     locked_buf = ring[pre:].copy()
                     locked_chunks = [locked_buf]
@@ -4191,14 +4206,17 @@ def listen_daemon_mac_b(
             # Probe header early (~320 ms covers chirp + 4 train + hdr for CP<=256; retries cleanly up to 2.5 s)
             if target_samples is None and (locked_len - chirp_rel_idx) >= int(0.32 * FS):
                 buf = _cat(locked_chunks)
+                hdr_err: Optional[Exception] = None
                 try:
                     hdr, needed, _, _, cand_cp, _ = _probe_header_any_cp(
                         buf, chirp_rel_idx, list(CP_TABLE), stealth=stealth, allow_wide_ppm=True
                     )
                     target_samples = chirp_rel_idx + int(math.ceil(needed))
-                except Exception:
-                    pass
+                except Exception as e:
+                    hdr_err = e
                 if target_samples is None and (locked_len - chirp_rel_idx) >= int(2.5 * FS):
+                    ts = time.strftime("%H:%M:%S")
+                    print(f"[{ts}] HDR FAIL (chirp SNR={chirp_snr:.1f}): {hdr_err}", file=sys.stderr, flush=True)
                     if save_rx_dir:
                         write_wav_pcm(save_rx_dir / f"hdrfail_{int(time.time())}.wav", _cat(locked_chunks), sampwidth=3)
                     locked = False
