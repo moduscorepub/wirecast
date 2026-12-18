@@ -4031,125 +4031,34 @@ def _iter_live_chunks(device: str, backend: str, chunk_samples: int, max_seconds
         proc.wait(timeout=2)
 
 
-def live_receive_mac_b(
-    device: str,
-    out_path: Optional[Path],
-    stealth: bool,
-    max_seconds: float,
-    save_rx: Optional[Path] = None,
-    backend: str = "auto",
-) -> None:
-    """Header-locked, O(1)-scan live 48 kHz PCM receiver (supports mono & stereo 2x2 MIMO!)."""
-    chunk_samples = FS // 2  # 0.5s ticks
-    chirp_ref = _build_chirp(15200.0, 19500.0) if stealth else _build_chirp(CHIRP_F0, CHIRP_F1)
+CLIP_FILENAME = "__clip__.txt"
+CLIP_PREFIX = "__clip__."
 
-    ring: Optional[np.ndarray] = None
-    locked = False
-    locked_chunks: list[np.ndarray] = []
-    locked_len = 0
-    chirp_rel_idx = 0
-    chirp_snr = 0.0
-    target_samples: Optional[int] = None
 
-    def _cat(arrs: list[np.ndarray]) -> np.ndarray:
-        return np.vstack(arrs) if arrs[0].ndim == 2 else np.concatenate(arrs)
-
-    for x in _iter_live_chunks(device, backend, chunk_samples, max_seconds):
-        if not locked:
-            scan_keep = int(1.2 * FS)
-            ring = x[-scan_keep:] if ring is None else _cat([ring, x])[-scan_keep:]
-            if len(ring) < CHIRP_LEN + 4096:
-                continue
-            ring_mono = ring.mean(axis=1) if ring.ndim == 2 else ring
-            c_idx, snr = _find_chirp_start(ring_mono, chirp_ref, stealth=stealth)
-            if snr >= 10.0 and (c_idx + CHIRP_LEN + 4800) <= len(ring):
-                pre = max(0, c_idx - 4800)
-                locked_buf = ring[pre:].copy()
-                locked_chunks = [locked_buf]
-                locked_len = len(locked_buf)
-                chirp_rel_idx = c_idx - pre
-                chirp_snr = snr
-                locked = True
-                target_samples = None
-                print(f"[live] Chirp locked (SNR={snr:.1f}); decoding PHY header...", file=sys.stderr)
-            continue
-
-        locked_chunks.append(x)
-        locked_len += len(x)
-
-        if target_samples is None and (locked_len - chirp_rel_idx) >= int(0.8 * FS):
-            buf = _cat(locked_chunks)
-            try:
-                hdr, needed, _, _, cand_cp, c_ppm = _probe_header_any_cp(
-                    buf, chirp_rel_idx, list(CP_TABLE), stealth=stealth, allow_wide_ppm=True
-                )
-                target_samples = chirp_rel_idx + int(math.ceil(needed))
-                est_s = needed / FS
-                mode_lbl = "stereo-2x2-MIMO" if hdr["stereo"] else "mono"
-                ppm_note = f", coarse_ppm={c_ppm:+.0f}" if c_ppm != 0.0 else ""
-                print(
-                    f"[live] Header OK: profile={hdr['profile'].name} ({mode_lbl}), N_cp={cand_cp}{ppm_note}, "
-                    f"raw={hdr['raw_len']}B, waiting for {est_s:.2f}s packet...",
-                    file=sys.stderr, flush=True,
-                )
-            except Exception:
-                pass
-            if target_samples is None and (locked_len - chirp_rel_idx) >= int(2.5 * FS):
-                if save_rx:
-                    fail_p = save_rx.with_name(f"{save_rx.stem}_hdrfail{save_rx.suffix}")
-                    write_wav_pcm(fail_p, _cat(locked_chunks), sampwidth=3)
-                    print(f"[live] Saved failed header capture -> {fail_p}", file=sys.stderr)
-                print("[live] False trigger or corrupted header; resetting listener...", file=sys.stderr)
-                locked = False
-                ring = None
-                continue
-
-        if target_samples is not None and locked_len >= target_samples:
-            buf = _cat(locked_chunks)
-            if save_rx:
-                write_wav_pcm(save_rx, buf, sampwidth=3)
-                print(f"[live] Saved raw 24-bit capture -> {save_rx}", file=sys.stderr)
-            try:
-                payload, stats = decode_audio_to_bytes(
-                    buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr)
-                )
-                print(json.dumps(stats, indent=2), file=sys.stderr)
-                if out_path:
-                    out_path.write_bytes(payload)
-                    print(f"[live] Wrote {len(payload)} bytes (SHA-256 verified) -> {out_path}", file=sys.stderr)
-                else:
-                    sys.stdout.buffer.write(payload)
-                return
-            except Exception as e:
-                dump_p = save_rx or Path("/tmp/speedcast_rx_failed.wav")
-                write_wav_pcm(dump_p, buf, sampwidth=3)
-                print(f"[live] Decode failed ({e}); saved capture to {dump_p} for diagnosis.", file=sys.stderr)
-                locked = False
-                ring = None
-                continue
-
-    raise TimeoutError("No complete packet decoded before timeout.")
+def validate_clip_payload(payload: bytes, stats: dict) -> str:
+    """Enforce strict RAM-only UTF-8 clipboard contract (zero arbitrary file transfer)."""
+    fname = stats.get("filename") or ""
+    if not fname.startswith(CLIP_PREFIX):
+        raise ValueError(f"clip-only mode rejected non-clip packet (filename={fname!r})")
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"clip-only mode rejected non-UTF-8 binary payload ({exc})") from exc
 
 
 def listen_daemon_mac_b(
     device: str,
-    out_dir: Path,
     stealth: bool = False,
     backend: str = "auto",
-    clipboard: bool = False,
-    overwrite: bool = False,
-    save_rx_dir: Optional[Path] = None,
-    clip_only: bool = False,
-    save_clips: bool = False,
+    max_clip_kb: int = 512,
 ) -> None:
-    """Continuous low-latency receiver daemon: stays open, routes `__clip__.*` envelopes
-    (and `--clip-only` UTF-8 text) straight to macOS `pbcopy` in RAM with zero disk writes,
-    and saves named files (SHA-256 verified) to `out_dir`."""
-    if not clip_only or save_clips:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    if save_rx_dir:
-        save_rx_dir.mkdir(parents=True, exist_ok=True)
+    """Continuous low-latency RAM-only clipboard receiver: stays open, routes valid UTF-8
+    `__clip__.*` envelopes straight to macOS `pbcopy` in RAM with zero disk writes, prints
+    non-destructive `__ping__.txt` calibration lines, and rejects all non-clip/binary payloads."""
+    if not shutil.which("pbcopy"):
+        raise RuntimeError("pbcopy not found on PATH; clip-only receiver requires macOS pbcopy.")
 
+    max_bytes = max(1, int(max_clip_kb)) * 1024
     # 64 ms chunks (3 CoreAudio callbacks) cut chirp-lock and packet-tail latency by ~7.8x vs 500 ms.
     chunk_samples = 3072
     chirp_ref = _build_chirp(15200.0, 19500.0) if stealth else _build_chirp(CHIRP_F0, CHIRP_F1)
@@ -4169,8 +4078,11 @@ def listen_daemon_mac_b(
     def _cat(arrs: list[np.ndarray]) -> np.ndarray:
         return np.vstack(arrs) if arrs[0].ndim == 2 else np.concatenate(arrs)
 
-    mode_desc = "RAM-only pbcopy" if clip_only else f"files -> {out_dir} (clips -> pbcopy RAM)"
-    print(f"[listen] Ready ({mode_desc}; Ctrl+C to stop)", file=sys.stderr, flush=True)
+    print(
+        f"[listen] Ready (clip-only RAM pbcopy, zero disk writes, max={max_clip_kb} KB; Ctrl+C to stop)",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         for x in _iter_live_chunks(device, backend, chunk_samples, max_seconds=0.0):
             if not locked:
@@ -4217,8 +4129,6 @@ def listen_daemon_mac_b(
                 if target_samples is None and (locked_len - chirp_rel_idx) >= int(2.5 * FS):
                     ts = time.strftime("%H:%M:%S")
                     print(f"[{ts}] HDR FAIL (chirp SNR={chirp_snr:.1f}): {hdr_err}", file=sys.stderr, flush=True)
-                    if save_rx_dir:
-                        write_wav_pcm(save_rx_dir / f"hdrfail_{int(time.time())}.wav", _cat(locked_chunks), sampwidth=3)
                     locked = False
                     ring = None
                     continue
@@ -4227,14 +4137,14 @@ def listen_daemon_mac_b(
                 buf = _cat(locked_chunks)
                 rx_count += 1
                 ts = time.strftime("%H:%M:%S")
-                if save_rx_dir:
-                    write_wav_pcm(save_rx_dir / f"rx_{rx_count:03d}.wav", buf, sampwidth=3)
                 try:
                     payload, stats = decode_audio_to_bytes(
                         buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr)
                     )
                     raw_name = stats.get("filename") or ""
-                    is_ping_envelope = raw_name == "__ping__.txt" or payload.startswith(b"WIRECAST_PING|")
+                    is_ping_envelope = raw_name == "__ping__.txt" or (
+                        not raw_name and payload.startswith(b"WIRECAST_PING|")
+                    )
                     if is_ping_envelope:
                         p_lo = min(len(buf), chirp_rel_idx + CHIRP_LEN + CHIRP_GAP)
                         p_hi = max(p_lo + 1, min(len(buf), target_samples - 2400))
@@ -4266,43 +4176,19 @@ def listen_daemon_mac_b(
                         ring = tail[-int(1.2 * FS) :] if len(tail) > 0 else None
                         continue
 
-                    is_clip_envelope = raw_name.startswith("__clip__.")
-                    route_to_ram_clip = (is_clip_envelope or clip_only) and not save_clips
-                    clip_note = ""
-                    label = ""
-
-                    if is_clip_envelope or clip_only or clipboard:
-                        if shutil.which("pbcopy"):
-                            try:
-                                text = payload.decode("utf-8")
-                                now_m = time.monotonic()
-                                if stats["sha256"] == last_clip_sha and (now_m - last_clip_ts) < 3.0:
-                                    clip_note = " (deduped)"
-                                else:
-                                    subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
-                                    last_clip_sha = stats["sha256"]
-                                    last_clip_ts = now_m
-                                    clip_note = " -> pbcopy" if route_to_ram_clip else " +pbcopy"
-                            except UnicodeDecodeError:
-                                if route_to_ram_clip:
-                                    # Binary clip envelope (future image/audio): fall back to saving cleanly
-                                    route_to_ram_clip = False
-
-                    if route_to_ram_clip:
-                        label = f"CLIP ({raw_name or 'utf8'})"
+                    if len(payload) > max_bytes:
+                        raise ValueError(f"clip-only mode rejected oversized payload ({len(payload):,} B > {max_bytes:,} B)")
+                    text = validate_clip_payload(payload, stats)
+                    now_m = time.monotonic()
+                    if stats["sha256"] == last_clip_sha and (now_m - last_clip_ts) < 3.0:
+                        clip_note = " (deduped)"
                     else:
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        base_name = raw_name or f"rx_{rx_count:03d}_{time.strftime('%Y%m%d_%H%M%S')}.bin"
-                        dest = out_dir / base_name
-                        if dest.exists() and not overwrite:
-                            stem, suf = dest.stem, dest.suffix
-                            k = 1
-                            while (out_dir / f"{stem}_{k}{suf}").exists():
-                                k += 1
-                            dest = out_dir / f"{stem}_{k}{suf}"
-                        dest.write_bytes(payload)
-                        label = dest.name
+                        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
+                        last_clip_sha = stats["sha256"]
+                        last_clip_ts = now_m
+                        clip_note = " -> pbcopy(RAM)"
 
+                    label = f"CLIP ({raw_name})"
                     xt_s = f" XT={stats['crosstalk_db']}dB" if stats["crosstalk_db"] is not None else ""
                     dd_s = f" DD={stats['dd_ce_gain_db']:+.1f}dB" if stats.get("dd_ce_gain_db") else ""
                     ldpc_s = f" LDPC={stats['ldpc_cw_ok']}/{stats['ldpc_cws']}({stats['ldpc_avg_iters']}it)" if "ldpc_cws" in stats else ""
@@ -4320,9 +4206,7 @@ def listen_daemon_mac_b(
                         flush=True,
                     )
                 except Exception as e:
-                    if save_rx_dir:
-                        write_wav_pcm(save_rx_dir / f"fail_{rx_count:03d}.wav", buf, sampwidth=3)
-                    print(f"[{ts}] FAIL #{rx_count}: {e}", file=sys.stderr, flush=True)
+                    print(f"[{ts}] FAIL/REJECT #{rx_count}: {e}", file=sys.stderr, flush=True)
                 # Keep trailing tail samples beyond this packet in case a second packet starts immediately!
                 tail = buf[target_samples:]
                 locked = False
@@ -4416,8 +4300,42 @@ def _unit_test_rs_erasures() -> None:
             assert dec == msg and n_fix == v + e and n_er == v, f"RS failed blen={blen} v={v} e={e}"
 
 
+def _unit_test_clip_only_gate() -> None:
+    """Verify strict RAM-only UTF-8 clipboard enforcement rejects files and binary payloads."""
+    for fname in (CLIP_FILENAME, "__clip__.code.py.txt"):
+        good_text = f"wireclip hello 🌍 ({fname})"
+        wav_ok, _ = encode_bytes_to_audio(
+            good_text.encode("utf-8"), profile_name="linein-max", n_cp=64, stereo=True, filename=fname, warm_wake=True
+        )
+        dec_ok, st_ok = decode_audio_to_bytes(wav_ok)
+        assert validate_clip_payload(dec_ok, st_ok) == good_text
+
+    # Non-clip filename must be rejected
+    wav_file, _ = encode_bytes_to_audio(
+        b"should not write to disk", profile_name="linein-max", n_cp=64, stereo=True, filename="secret.md", warm_wake=True
+    )
+    dec_file, st_file = decode_audio_to_bytes(wav_file)
+    try:
+        validate_clip_payload(dec_file, st_file)
+        raise AssertionError("Non-clip filename was not rejected!")
+    except ValueError:
+        pass
+
+    # Non-UTF-8 binary disguised as __clip__.txt must be rejected
+    wav_bin, _ = encode_bytes_to_audio(
+        b"\x89PNG\r\n\x1a\n\xff\xfe\xfd", profile_name="linein-max", n_cp=64, stereo=True, filename=CLIP_FILENAME, warm_wake=True
+    )
+    dec_bin, st_bin = decode_audio_to_bytes(wav_bin)
+    try:
+        validate_clip_payload(dec_bin, st_bin)
+        raise AssertionError("Non-UTF-8 binary payload was not rejected!")
+    except ValueError:
+        pass
+
+
 def run_selftest(bundle_zip: Optional[Path] = None) -> int:
     _unit_test_rs_erasures()
+    _unit_test_clip_only_gate()
 
     strata: list[tuple[str, bytes]] = []
     if bundle_zip and bundle_zip.exists():
@@ -4435,7 +4353,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
     print("=" * 118)
     print("SPEEDCAST-MODEM v0.7.2 — HARDWARE-MATCHED 4M-QAM PAS-LDPC + STRIDED INTERLEAVING + SPIKE-GUARDED NVAR + DUAL TRANSIENTS")
     print("=" * 118)
-    print(f"RS(255,191) Singleton-Bound (2e+v=64): PASS | Wake+Gap: {GUARD_LEAD/FS*1000:.0f} ms | Compression: {'zstd -19' if _zstd else 'stdlib auto (lzma/zlib)'}")
+    print(f"RS(255,191) Singleton-Bound (2e+v=64): PASS | Clip-Only RAM Gate: PASS | Wake+Gap: {GUARD_LEAD/FS*1000:.0f} ms | Compression: {'zstd -19' if _zstd else 'stdlib auto (lzma/zlib)'}")
     print()
 
     scenarios = [
@@ -4711,128 +4629,39 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
 # =============================================================================
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Speedcast Acoustic & Stereo 2x2 MIMO PAS-LDPC (4M-QAM) / DMT-MLCM OFDM Modem v0.7.2 (tx / send / rx / listen / devices / selftest)")
+    ap = argparse.ArgumentParser(
+        description="Wirecast Clip-Only Stereo 2x2 MIMO OFDM Modem v0.7.2 (RAM-only UTF-8 pbcopy; listen / devices / selftest)"
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_tx = sub.add_parser("tx", help="Encode input file into 48 kHz mono or stereo 2x2 MIMO OFDM WAV")
-    p_tx.add_argument("input", type=Path)
-    p_tx.add_argument("-o", "--output", type=Path, required=True)
-    p_tx.add_argument("--profile", choices=list(PROFILES.keys()) + ["auto"], default="desk")
-    p_tx.add_argument("--cp", type=int, choices=list(CP_TABLE), default=None, help="Cyclic prefix samples @ 48 kHz (default: 32 4k/16k, 64 max, 128 linein, 256 air)")
-    p_tx.add_argument("--cal", type=Path, default=None, help="Calibration JSON from analyze_channel.py (auto-locks N_cp & subcarrier band)")
-    p_tx.add_argument("--stereo", action="store_true", help="True Stereo 2x2 MIMO mode (2 independent OFDM lanes over L+R -> 2x speed!)")
-    p_tx.add_argument("--bits", type=int, choices=[16, 24], default=None, help="WAV bit depth (default: 24 for linein*/stereo, 16 for air)")
-    p_tx.add_argument("--no-filename", action="store_true", help="Omit original filename metadata from packet envelope")
-
-    p_send = sub.add_parser("send", help="Encode and immediately play out macOS audio output (afplay) for direct Mac-to-Mac Line-IN")
-    p_send.add_argument("input", type=Path)
-    p_send.add_argument("--profile", choices=list(PROFILES.keys()) + ["auto"], default="linein-4k")
-    p_send.add_argument("--cp", type=int, choices=list(CP_TABLE), default=None)
-    p_send.add_argument("--cal", type=Path, default=None)
-    p_send.add_argument("--stereo", action="store_true", help="True Stereo 2x2 MIMO mode (2 independent OFDM lanes over L+R -> 2x speed!)")
-    p_send.add_argument("--bits", type=int, choices=[16, 24], default=None)
-    p_send.add_argument("--volume", type=float, default=0.90, help="afplay volume gain 0.0-1.0 (default 0.90 for clean Line-IN)")
-    p_send.add_argument("--keep-wav", type=Path, default=None, help="Optional path to keep the generated WAV")
-    p_send.add_argument("--no-filename", action="store_true", help="Omit original filename metadata from packet envelope")
-
-    p_rx = sub.add_parser("rx", help="Decode OFDM WAV/M4A or single live capture (auto-detects mono & stereo 2x2 MIMO!)")
-    p_rx.add_argument("input", type=Path, nargs="?", help="Input WAV/M4A file (omit when using --live)")
-    p_rx.add_argument("-o", "--output", type=Path, default=None)
-    p_rx.add_argument("--live", action="store_true", help="Listen live for one packet on macOS CoreAudio")
-    p_rx.add_argument("--device", default="default", help="CoreAudio substring/index (e.g. 'Line IN') or avfoundation index (':3')")
-    p_rx.add_argument("--backend", choices=["auto", "sounddevice", "ffmpeg"], default="auto", help="Live capture backend (default auto)")
-    p_rx.add_argument("--stealth", action="store_true", help="Listen on 15-20 kHz near-inaudible band")
-    p_rx.add_argument("--timeout", type=float, default=90.0)
-    p_rx.add_argument("--save-rx", type=Path, default=None, help="Save raw 48 kHz 24-bit captured PCM to WAV for diagnosis")
-
-    p_ls = sub.add_parser("listen", help="Continuous daemon: stay open, receive unlimited files into --out-dir with original filenames")
+    p_ls = sub.add_parser(
+        "listen",
+        help="Continuous RAM-only clipboard daemon: receives UTF-8 __clip__.* into pbcopy (zero disk writes)",
+    )
     p_ls.add_argument("--device", default="Line IN", help="CoreAudio input substring/index (default 'Line IN')")
-    p_ls.add_argument("--out-dir", type=Path, default=Path.home() / "speedcast-inbox", help="Directory to save received files")
     p_ls.add_argument("--backend", choices=["auto", "sounddevice", "ffmpeg"], default="auto")
     p_ls.add_argument("--stealth", action="store_true")
-    p_ls.add_argument("--clipboard", action="store_true", help="Also copy decoded UTF-8 text straight to macOS clipboard via pbcopy")
-    p_ls.add_argument("--clip-only", action="store_true", help="Decode UTF-8 text strictly in RAM straight to pbcopy without writing files")
-    p_ls.add_argument("--save-clips", action="store_true", help="Also write __clip__.* clipboard payloads into --out-dir")
-    p_ls.add_argument("--overwrite", action="store_true", help="Overwrite existing files of the same name instead of numbering")
-    p_ls.add_argument("--save-rx-dir", type=Path, default=None, help="Optional directory to save raw 24-bit capture WAVs")
+    p_ls.add_argument("--clip-only", action="store_true", help="(Always enabled; kept for CLI compatibility)")
+    p_ls.add_argument("--max-clip-kb", type=int, default=512, help="Max accepted UTF-8 clipboard size in KB (default 512)")
 
     sub.add_parser("devices", help="List macOS CoreAudio / avfoundation audio input devices")
 
-    p_st = sub.add_parser("selftest", help="Run full 36-case synthetic kill-test (air, 256..65536-QAM, DMT 262K/1M-QAM, PAS 4M-QAM dual transients, 120ppm DPLL wander, +3000ppm)")
+    p_st = sub.add_parser(
+        "selftest",
+        help="Run synthetic DSP + clip-only enforcement kill-test (in-memory only, zero disk writes)",
+    )
     p_st.add_argument("--bundle", type=Path, default=Path("speedcast_engineer_handoff_bundle.zip"))
 
     args = ap.parse_args(argv)
     if args.cmd == "devices":
         return list_avfoundation_devices()
-    if args.cmd == "tx":
-        data = args.input.read_bytes()
-        cal_ov = load_cal_overrides(args.cal) if args.cal else None
-        n_cp = args.cp if args.cp is not None else PROFILE_DEFAULT_CP.get(args.profile, DEFAULT_N_CP)
-        fname = None if args.no_filename else args.input.name
-        wav, meta = encode_bytes_to_audio(
-            data, profile_name=args.profile, n_cp=n_cp, cal_overrides=cal_ov, stereo=args.stereo, filename=fname
-        )
-        is_hi = args.stereo or args.profile.startswith(("linein", "dmt", "pas"))
-        sw = 3 if (args.bits == 24 or (args.bits is None and is_hi)) else 2
-        write_wav_pcm(args.output, wav, sampwidth=sw)
-        meta["wav_bits"] = sw * 8
-        print(json.dumps(meta, indent=2))
-        return 0
-    if args.cmd == "send":
-        import tempfile
-        data = args.input.read_bytes()
-        cal_ov = load_cal_overrides(args.cal) if args.cal else None
-        n_cp = args.cp if args.cp is not None else PROFILE_DEFAULT_CP.get(args.profile, DEFAULT_N_CP)
-        fname = None if args.no_filename else args.input.name
-        wav, meta = encode_bytes_to_audio(
-            data, profile_name=args.profile, n_cp=n_cp, cal_overrides=cal_ov, stereo=args.stereo, filename=fname
-        )
-        is_hi = args.stereo or args.profile.startswith(("linein", "dmt", "pas"))
-        sw = 3 if (args.bits == 24 or (args.bits is None and is_hi)) else 2
-        meta["wav_bits"] = sw * 8
-        if args.keep_wav:
-            write_wav_pcm(args.keep_wav, wav, sampwidth=sw)
-            play_path = args.keep_wav
-            cleanup = False
-        else:
-            tf = tempfile.NamedTemporaryFile(prefix="speedcast_send_", suffix=".wav", delete=False)
-            tf.close()
-            play_path = Path(tf.name)
-            write_wav_pcm(play_path, wav, sampwidth=sw)
-            cleanup = True
-        try:
-            print(json.dumps(meta, indent=2), flush=True)
-            print(
-                f"[send] Playing {meta['total_wav_s']:.2f}s ({meta['profile']}, {meta['channels']}ch {meta['wav_bits']}-bit, N_cp={meta['n_cp']}) via afplay -v {args.volume}...",
-                file=sys.stderr, flush=True,
-            )
-            subprocess.run(["afplay", "-v", str(args.volume), str(play_path)], check=True)
-        finally:
-            if cleanup:
-                play_path.unlink(missing_ok=True)
-        return 0
     if args.cmd == "listen":
         listen_daemon_mac_b(
-            args.device, args.out_dir, stealth=args.stealth, backend=args.backend,
-            clipboard=args.clipboard, overwrite=args.overwrite, save_rx_dir=args.save_rx_dir,
-            clip_only=args.clip_only, save_clips=args.save_clips,
+            args.device,
+            stealth=args.stealth,
+            backend=args.backend,
+            max_clip_kb=args.max_clip_kb,
         )
-        return 0
-    if args.cmd == "rx":
-        if args.live:
-            live_receive_mac_b(
-                args.device, args.output, args.stealth, args.timeout, save_rx=args.save_rx, backend=args.backend
-            )
-            return 0
-        if args.input is None:
-            ap.error("rx requires an input audio file unless --live is specified")
-        rx = read_wav_48k(args.input)
-        payload, stats = decode_audio_to_bytes(rx, stealth=args.stealth)
-        if args.output:
-            args.output.write_bytes(payload)
-        else:
-            sys.stdout.buffer.write(payload)
-        print(json.dumps(stats, indent=2), file=sys.stderr)
         return 0
     if args.cmd == "selftest":
         return run_selftest(args.bundle)

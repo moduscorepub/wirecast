@@ -3,42 +3,44 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy", "scipy", "sounddevice"]
 # ///
-"""wirecast — Direct Float32 CoreAudio Stereo 2x2 MIMO OFDM sender over 3.5mm Line-IN.
+"""wirecast — Unidirectional Mac A -> Mac B RAM-only UTF-8 clipboard sender over 3.5mm TRS Line-IN.
 
-Streams float32 48 kHz stereo directly to an explicit wired CoreAudio device
-(default: "External Headphones") at unity gain 1.0 — zero temp WAV writes,
-zero afplay spawn overhead, zero hijacking of default speakers/Bluetooth,
-and automatic RAM-only `__clip__.txt` envelopes for instant copy-paste.
+Strictly clip-only (no file transfer, no disk writes, no temp WAVs, send-only on Mac A).
+Every transmission is validated UTF-8 text wrapped as `__clip__.txt`, which Mac B's
+clip-only `speedcast_modem.py listen` pipes directly into `pbcopy` in RAM.
 
 Usage:
-  wirecast --clip                       Send clipboard (auto: 1K-QAM tiny / 262K-QAM large, RAM pbcopy on receiver)
-  wirecast --watch-clip                 Stay warm in RAM; beam every new clipboard text/code (~0.35s warm!)
-  wirecast FILE                         Send FILE (`dmt` stereo 262K-QAM MLCM, or `--profile dmt-1m` / `auto`)
-  cat foo.diff | wirecast - patch.diff  Send stdin as patch.diff
-  wirecast --check                      Verify wired CoreAudio output target without playing
+  wirecast                          Send current macOS clipboard (pbpaste) to Mac B clipboard
+  wirecast --watch                  Stay warm in RAM; beam every new clipboard copy automatically
+  wirecast --text "hello"           Beam UTF-8 text directly to Mac B clipboard (keeps Mac A clipboard)
+  printf "hello" | wirecast -       Beam UTF-8 stdin directly to Mac B clipboard (`--stdin` alias)
+  wirecast --check                  Verify wired CoreAudio output target and calibrated 75% volume
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
 
-SKILL_DIR = Path(__file__).resolve().parent
-if str(SKILL_DIR) not in sys.path:
-    sys.path.insert(0, str(SKILL_DIR))
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 import speedcast_modem as sm  # noqa: E402
 
-WARM_STAMP_PATH = Path.home() / ".cache" / "wirecast_last_tx.ts"
+WARM_STAMP_PATH = Path.home() / ".cache" / "wireclip_last_tx.ts"
 WARM_WINDOW_S = 20.0
+TARGET_VOLUME_PCT = 75
+MIN_SAFE_VOLUME_PCT = 65
+MAX_SAFE_VOLUME_PCT = 85
 
 
 def _is_blocked_output_name(name: str) -> bool:
@@ -51,11 +53,12 @@ def _is_blocked_output_name(name: str) -> bool:
 
 
 def resolve_output_device(device_query: str | None) -> dict:
-    """Resolve an explicit CoreAudio output device via sounddevice (~5 ms, zero subprocess)."""
+    """Resolve an explicit wired CoreAudio output device via sounddevice."""
     import sounddevice as sd
 
     devs = sd.query_devices()
     out_devs = [(i, d) for i, d in enumerate(devs) if int(d.get("max_output_channels", 0)) > 0]
+    default_out = sd.default.device[1]
 
     def _pack(idx: int, d: dict) -> dict:
         return {
@@ -63,9 +66,9 @@ def resolve_output_device(device_query: str | None) -> dict:
             "name": str(d.get("name", "Unknown")),
             "channels": int(d.get("max_output_channels", 0) or 0),
             "sample_rate": int(round(float(d.get("default_samplerate", 0) or 0))),
+            "is_default": default_out is not None and int(default_out) == idx,
         }
 
-    # Explicit substring or numeric index match
     if device_query and device_query.lower() != "auto":
         if device_query.isdigit():
             idx = int(device_query)
@@ -80,8 +83,6 @@ def resolve_output_device(device_query: str | None) -> dict:
             f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
         )
 
-    # Auto mode: strictly prefer dedicated wired outputs (External Headphones / Cubilux / Line Out)
-    # even when macOS system default output stays on Built-in Speakers or AirPods!
     preferred_tokens = ("external headphones", "cubilux", "line out", "usb audio", "headphones")
     for tok in preferred_tokens:
         for idx, d in out_devs:
@@ -89,11 +90,53 @@ def resolve_output_device(device_query: str | None) -> dict:
             if tok in name.lower() and not _is_blocked_output_name(name):
                 return _pack(idx, d)
 
-    # Fallback to system default output (still checked by speaker-safety gate below)
-    default_out = sd.default.device[1]
     if default_out is not None and 0 <= int(default_out) < len(devs):
         return _pack(int(default_out), devs[int(default_out)])
     raise RuntimeError("No CoreAudio output device available.")
+
+
+def _get_macos_volume() -> tuple[int | None, bool | None]:
+    if not shutil.which("osascript"):
+        return None, None
+    try:
+        out = subprocess.check_output(["osascript", "-e", "get volume settings"], text=True).strip()
+        m_vol = re.search(r"output volume:(\d+)", out)
+        m_mut = re.search(r"output muted:(true|false)", out)
+        return (int(m_vol.group(1)) if m_vol else None), (m_mut.group(1) == "true" if m_mut else None)
+    except Exception:
+        return None, None
+
+
+def _ensure_calibrated_volume(out_dev: dict, auto_volume: bool, quiet: bool = False) -> str:
+    """Guard against low/muted External Headphones volume without ever adjusting speakers."""
+    if not out_dev.get("is_default") or _is_blocked_output_name(out_dev["name"]):
+        return "unverified (not system default output)"
+    vol, muted = _get_macos_volume()
+    if vol is None:
+        return "unknown"
+    needs_fix = bool(muted) or vol < MIN_SAFE_VOLUME_PCT or vol > MAX_SAFE_VOLUME_PCT
+    if needs_fix and auto_volume:
+        subprocess.run(
+            ["osascript", "-e", f"set volume output muted false output volume {TARGET_VOLUME_PCT}"],
+            check=True,
+        )
+        if not quiet:
+            print(
+                f"[wirecast] Calibrated {out_dev['name']} volume: "
+                f"{'muted/' if muted else ''}{vol}% -> {TARGET_VOLUME_PCT}%",
+                file=sys.stderr,
+                flush=True,
+            )
+        return f"{TARGET_VOLUME_PCT}% (adjusted from {vol}%)"
+    state = f"{vol}%{' (MUTED)' if muted else ''}"
+    if needs_fix and not quiet:
+        print(
+            f"[wirecast] Warning: {out_dev['name']} volume is {state} "
+            f"(recommended {TARGET_VOLUME_PCT}% for clean QAM SNR).",
+            file=sys.stderr,
+            flush=True,
+        )
+    return state
 
 
 def _is_warm_link() -> bool:
@@ -112,18 +155,32 @@ def _mark_warm_link() -> None:
         pass
 
 
-def _resolve_profile(profile_arg: str, raw_bytes: bytes, filename: str | None) -> str:
+def _validate_utf8_clip(raw_bytes: bytes, max_clip_kb: int) -> bytes:
+    if not raw_bytes:
+        raise ValueError("Clipboard/text payload is empty.")
+    max_bytes = max(1, int(max_clip_kb)) * 1024
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(
+            f"Clipboard text ({len(raw_bytes):,} B) exceeds --max-clip-kb limit ({max_bytes:,} B)."
+        )
+    try:
+        raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"wirecast accepts UTF-8 text only (rejected binary/non-UTF-8 bytes: {exc})."
+        ) from exc
+    return raw_bytes
+
+
+def _resolve_profile(profile_arg: str, raw_bytes: bytes) -> str:
     if profile_arg != "auto":
         return profile_arg
-    # Size-adaptive profile selection:
-    # tiny clips (<= 1.2 KB compressed) get identical 0.295s airtime on linein-max with +12 dB margin;
-    # larger clips/files run dmt-1m (1M-QAM) or dmt (262K-QAM).
-    inner = raw_bytes
-    if filename:
-        nb = Path(filename).name.encode("utf-8")[:255]
-        inner = len(nb).to_bytes(2, "big") + nb + raw_bytes
+    nb = sm.CLIP_FILENAME.encode("utf-8")
+    inner = len(nb).to_bytes(2, "big") + nb + raw_bytes
     _, comp = sm.compress_payload(inner, prefer_zstd=True)
-    return "linein-max" if len(comp) <= 1200 else "dmt"
+    # Tiny <= 1.2 KB compressed clips get +12 dB margin on linein-max (1024-QAM);
+    # larger text clips use dmt-1m (1M-QAM MLCM, verified clean on Mac A -> Cubilux Line IN).
+    return "linein-max" if len(comp) <= 1200 else "dmt-1m"
 
 
 def _play_direct_float32(wav: np.ndarray, dev_index: int, volume: float) -> None:
@@ -135,14 +192,14 @@ def _play_direct_float32(wav: np.ndarray, dev_index: int, volume: float) -> None
     sd.play(pcm, samplerate=sm.FS, device=dev_index, blocking=True)
 
 
-def _transmit_once(
-    data: bytes,
-    fname: str | None,
+def _transmit_clip(
+    raw_bytes: bytes,
     args: argparse.Namespace,
     out_dev: dict | None,
     warm_override: bool | None = None,
 ) -> dict:
-    resolved_prof = _resolve_profile(args.profile, data, fname)
+    data = _validate_utf8_clip(raw_bytes, args.max_clip_kb)
+    resolved_prof = _resolve_profile(args.profile, data)
     stereo = not args.mono and resolved_prof not in ("robust", "desk", "close", "stealth")
     n_cp = args.cp if args.cp is not None else sm.PROFILE_DEFAULT_CP.get(resolved_prof, sm.DEFAULT_N_CP)
     warm = (not args.cold_wake) and (warm_override if warm_override is not None else (args.warm or _is_warm_link()))
@@ -152,61 +209,39 @@ def _transmit_once(
         profile_name=resolved_prof,
         n_cp=n_cp,
         stereo=stereo,
-        filename=fname,
+        filename=sm.CLIP_FILENAME,
         warm_wake=warm,
     )
     meta["warm_wake"] = warm
-    is_hi = stereo or resolved_prof.startswith(("linein", "dmt", "pas"))
-    sw = 3 if (args.bits == 24 or (args.bits is None and is_hi)) else 2
-    meta["wav_bits"] = sw * 8
+    meta["mode"] = "clip-only"
     if out_dev:
         meta["output_device"] = out_dev["name"]
-
-    if args.wav:
-        sm.write_wav_pcm(args.wav, wav, sampwidth=sw)
-        if args.json:
-            print(json.dumps(meta, indent=2))
-        else:
-            print(
-                f"[wirecast] Wrote {args.wav} | {meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B ({meta['compression_ratio']}x {meta['codec']}) | "
-                f"{meta['profile']} CP={meta['n_cp']} {sw*8}b | air={meta['airtime_s']:.3f}s | "
-                f"wire={meta['net_wire_kbps']:.1f} kbps | eff={meta['effective_raw_kbps']/1000:.2f} Mbps | sha256={meta['sha256'][:12]}"
-            )
-        return meta
 
     if args.dry_run:
         if args.json:
             print(json.dumps(meta, indent=2))
         else:
             print(
-                f"[wirecast] DRY-RUN {fname or '<unnamed>'} | {meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B ({meta['compression_ratio']}x {meta['codec']}) | "
+                f"[wirecast] DRY-RUN <clipboard> | {meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B ({meta['compression_ratio']}x {meta['codec']}) | "
                 f"{meta['profile']} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | air={meta['airtime_s']:.3f}s | "
                 f"wire={meta['net_wire_kbps']:.1f} kbps | eff={meta['effective_raw_kbps']/1000:.2f} Mbps | sha256={meta['sha256'][:12]}"
             )
         return meta
 
     assert out_dev is not None
+    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
+
     dev_lbl = f"[{out_dev['index']}] {out_dev['name']} ({out_dev['sample_rate']}Hz {out_dev['channels']}ch)"
-    tx_mode = "afplay" if args.afplay else "float32"
     if not args.json:
         print(
-            f"[wirecast] TX({tx_mode}) {fname or '<unnamed>'} ({meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B {meta['codec']}) "
+            f"[wirecast] TX(float32) <clipboard> ({meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B {meta['codec']}) "
             f"via {dev_lbl} | {meta['profile']} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | "
             f"air={meta['airtime_s']:.3f}s ({meta['net_wire_kbps']:.1f} kbps wire / {meta['effective_raw_kbps']/1000:.2f} Mbps eff) | "
             f"sha256={meta['sha256'][:12]}",
             flush=True,
         )
 
-    if args.afplay:
-        if not shutil.which("afplay"):
-            raise RuntimeError("macOS afplay not found.")
-        with tempfile.TemporaryDirectory() as td:
-            tmp_wav = Path(td) / "wirecast_tx.wav"
-            sm.write_wav_pcm(tmp_wav, wav, sampwidth=sw)
-            subprocess.run(["afplay", "-v", str(args.volume), str(tmp_wav)], check=True)
-    else:
-        _play_direct_float32(wav, out_dev["index"], args.volume)
-
+    _play_direct_float32(wav, out_dev["index"], args.volume)
     _mark_warm_link()
     if args.json:
         print(json.dumps(meta, indent=2))
@@ -217,12 +252,12 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
     if not shutil.which("pbpaste"):
         print("[wirecast] Error: pbpaste not found.", file=sys.stderr)
         return 1
-    max_bytes = int(args.max_clip_kb * 1024)
+    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
     init_data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
     last_sha = hashlib.sha256(init_data).hexdigest() if init_data else None
     last_tx_mono = 0.0
     print(
-        f"[wirecast] Watching clipboard -> direct float32 [{out_dev['index']}] {out_dev['name']} "
+        f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> direct float32 [{out_dev['index']}] {out_dev['name']} "
         f"(profile={args.profile}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
         file=sys.stderr,
         flush=True,
@@ -237,15 +272,13 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             if sha == last_sha:
                 continue
             last_sha = sha
-            if len(data) > max_bytes:
-                print(
-                    f"[wirecast] Skipped clipboard ({len(data):,} B > {max_bytes:,} B limit; raise --max-clip-kb to send).",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            try:
+                _validate_utf8_clip(data, args.max_clip_kb)
+            except ValueError as exc:
+                print(f"[wirecast] Skipped clipboard: {exc}", file=sys.stderr, flush=True)
                 continue
             warm = last_tx_mono > 0 and (time.monotonic() - last_tx_mono) < WARM_WINDOW_S
-            _transmit_once(data, "__clip__.txt", args, out_dev, warm_override=warm)
+            _transmit_clip(data, args, out_dev, warm_override=warm)
             last_tx_mono = time.monotonic()
     except KeyboardInterrupt:
         print("\n[wirecast] Clipboard watch stopped.", file=sys.stderr)
@@ -255,41 +288,51 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="wirecast",
-        description="Direct Float32 CoreAudio Stereo 2x2 MIMO OFDM sender over 3.5mm Line-IN (speaker-safe).",
+        description="Unidirectional Mac A -> Mac B RAM-only UTF-8 clipboard sender over 3.5mm Line-IN (no file transfer).",
     )
-    ap.add_argument("target", nargs="?", help="File to send, or '-' to read stdin")
-    ap.add_argument("extra_name", nargs="?", help="Optional filename when using '-' or '--clip'")
-    ap.add_argument("--clip", action="store_true", help="Send macOS clipboard (pbpaste) as RAM-only __clip__.txt")
-    ap.add_argument("--watch-clip", action="store_true", help="Stay resident in RAM and beam every new clipboard text/code")
-    ap.add_argument("--max-clip-kb", type=int, default=512, help="Max clipboard size in KB for --watch-clip (default 512)")
-    ap.add_argument("--name", default=None, help="Override embedded filename sent to receiver")
+    ap.add_argument("dash", nargs="?", help="Optional '-' to read UTF-8 text from stdin (file paths are rejected)")
+    ap.add_argument("--clip", action="store_true", help="Send current macOS clipboard (pbpaste) [default]")
+    ap.add_argument("--watch", "--watch-clip", dest="watch", action="store_true", help="Stay resident in RAM and beam every new clipboard text copy")
+    ap.add_argument("--text", default=None, help="Beam inline UTF-8 text directly to Mac B clipboard (keeps Mac A clipboard untouched)")
+    ap.add_argument("--stdin", action="store_true", help="Read UTF-8 text from stdin and beam to Mac B clipboard")
+    ap.add_argument("--max-clip-kb", type=int, default=512, help="Max UTF-8 clipboard size in KB (default 512)")
     ap.add_argument(
         "--profile",
         choices=["auto"] + list(sm.PROFILES.keys()),
-        default=None,
-        help="Modem profile (default: 'auto' for --clip/--watch-clip, 'dmt' for files; also 'dmt-1m' for 1M-QAM)",
+        default="auto",
+        help="Modem profile (default 'auto': linein-max <=1.2KB compressed, dmt-1m larger)",
     )
-    ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired, e.g. 'External Headphones')")
+    ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired)")
     ap.add_argument("--cp", type=int, choices=list(sm.CP_TABLE), default=None, help="Override cyclic prefix samples")
     ap.add_argument("--mono", action="store_true", help="Force 1-channel mono instead of Stereo 2x2 MIMO")
     ap.add_argument("--volume", type=float, default=1.0, help="Direct Float32 unity gain 0.0-1.0 (default 1.0)")
+    ap.add_argument("--no-auto-volume", action="store_true", help="Do not auto-adjust External Headphones volume to 75%%")
     ap.add_argument("--warm", action="store_true", help="Force 40 ms warm wake tone instead of 500 ms cold wake")
     ap.add_argument("--cold-wake", action="store_true", help="Always send full 500 ms cold wake tone")
-    ap.add_argument("--afplay", action="store_true", help="Fallback to legacy temp-WAV + afplay instead of direct float32 CoreAudio")
-    ap.add_argument("--bits", type=int, choices=[16, 24], default=None, help="WAV bit depth when using --wav/--afplay (default 24)")
-    ap.add_argument("--no-filename", action="store_true", help="Omit filename envelope")
-    ap.add_argument("--wav", type=Path, default=None, help="Write WAV to path and skip playback")
-    ap.add_argument("--dry-run", action="store_true", help="Encode and print stats without playing audio")
-    ap.add_argument("--check", action="store_true", help="Check wired CoreAudio output device and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Encode in RAM and print stats without playing audio")
+    ap.add_argument("--check", action="store_true", help="Verify wired CoreAudio output target & volume and exit")
     ap.add_argument("--force-speakers", action="store_true", help="Allow playback over built-in Mac speakers / Bluetooth")
     ap.add_argument("--json", action="store_true", help="Emit full metadata JSON on stdout")
 
     args = ap.parse_args(argv)
-    if args.profile is None:
-        args.profile = "auto" if (args.clip or args.watch_clip) else "dmt"
+
+    # Hard rejection of file-path arguments
+    if args.dash is not None and args.dash != "-":
+        print(
+            "[wirecast] Error: wirecast is clip-only (file transfer is disabled). "
+            "Use 'wirecast' (pbpaste), 'wirecast --watch', 'wirecast --text TEXT', or pipe UTF-8 text via 'wirecast -'.",
+            file=sys.stderr,
+        )
+        return 2
+
+    read_stdin = args.stdin or (args.dash == "-")
+    mode_count = sum(bool(x) for x in (args.watch, args.text is not None, read_stdin, args.clip))
+    if mode_count > 1:
+        print("[wirecast] Error: specify only one of --clip, --watch, --text, or --stdin / '-'.", file=sys.stderr)
+        return 2
 
     out_dev = None
-    if not args.wav and not args.dry_run:
+    if not args.dry_run:
         try:
             out_dev = resolve_output_device(args.device)
         except Exception as e:
@@ -297,17 +340,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.check:
-        if out_dev is None:
-            out_dev = resolve_output_device(args.device)
+        assert out_dev is not None
         blocked = _is_blocked_output_name(out_dev["name"])
+        vol_state = _ensure_calibrated_volume(out_dev, auto_volume=False, quiet=False)
         status = "BLOCKED (internal speaker / Bluetooth)" if blocked else "SAFE (dedicated wired float32 target)"
         print(
             f"[wirecast] Target Output: [{out_dev['index']}] {out_dev['name']} "
-            f"({out_dev['sample_rate']} Hz, {out_dev['channels']}ch) -> {status}"
+            f"({out_dev['sample_rate']} Hz, {out_dev['channels']}ch, vol={vol_state}) -> {status}"
         )
         return 2 if blocked else 0
 
-    if not args.wav and not args.dry_run and out_dev is not None:
+    if not args.dry_run and out_dev is not None:
         if _is_blocked_output_name(out_dev["name"]) and not args.force_speakers:
             print(
                 f"[wirecast] BLOCKED: Output {out_dev['name']!r} is built-in speaker or Bluetooth. "
@@ -320,42 +363,25 @@ def main(argv: list[str] | None = None) -> int:
         if out_dev["sample_rate"] and out_dev["sample_rate"] != sm.FS:
             print(f"[wirecast] Warning: {out_dev['name']!r} is at {out_dev['sample_rate']} Hz (recommended 48000 Hz).", file=sys.stderr)
 
-    if args.watch_clip:
+    if args.watch:
         assert out_dev is not None
         return _watch_clipboard(args, out_dev)
 
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    if args.clip:
+    if args.text is not None:
+        data = args.text.encode("utf-8")
+    elif read_stdin:
+        data = sys.stdin.buffer.read()
+    else:
         if not shutil.which("pbpaste"):
             print("[wirecast] Error: pbpaste not found.", file=sys.stderr)
             return 1
         data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
-        if not data:
-            print("[wirecast] Error: clipboard is empty.", file=sys.stderr)
-            return 1
-        # Default to RAM-only `__clip__.txt` envelope unless user explicitly specifies a filename!
-        fname = args.name or args.extra_name or args.target or "__clip__.txt"
-    elif args.target == "-":
-        data = sys.stdin.buffer.read()
-        if not data:
-            print("[wirecast] Error: stdin is empty.", file=sys.stderr)
-            return 1
-        fname = args.name or args.extra_name or f"stdin_{ts}.txt"
-    elif args.target:
-        p = Path(args.target).expanduser()
-        if not p.is_file():
-            print(f"[wirecast] Error: file not found: {p}", file=sys.stderr)
-            return 1
-        data = p.read_bytes()
-        fname = args.name or p.name
-    else:
-        ap.print_help(sys.stderr)
+
+    try:
+        _transmit_clip(data, args, out_dev)
+    except ValueError as exc:
+        print(f"[wirecast] Error: {exc}", file=sys.stderr)
         return 2
-
-    if args.no_filename:
-        fname = None
-
-    _transmit_once(data, fname, args, out_dev)
     return 0
 
 
