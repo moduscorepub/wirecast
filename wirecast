@@ -83,7 +83,7 @@ def resolve_output_device(device_query: str | None) -> dict:
             f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
         )
 
-    preferred_tokens = ("external headphones", "cubilux", "line out", "usb audio", "headphones")
+    preferred_tokens = ("external headphones", "usb-c to 3.5mm", "cubilux", "line out", "usb audio", "headphones")
     for tok in preferred_tokens:
         for idx, d in out_devs:
             name = str(d.get("name", ""))
