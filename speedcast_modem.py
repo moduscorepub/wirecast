@@ -2075,6 +2075,26 @@ def _find_chirp_start(rx: np.ndarray, chirp_ref: np.ndarray, stealth: bool = Fal
     return direct_idx, snr_ratio
 
 
+def _refine_chirp_local(
+    rx_mono: np.ndarray,
+    approx_idx: int,
+    chirp_ref: np.ndarray,
+    stealth: bool = False,
+    radius: int = 80,
+) -> tuple[int, float]:
+    """Re-detect chirp in a tight local window after coarse SCO resampling to remove Range-Doppler bias."""
+    pad = 256
+    lo = max(0, approx_idx - radius - pad)
+    hi = min(len(rx_mono), approx_idx + CHIRP_LEN + radius + pad)
+    if hi - lo < CHIRP_LEN + 64:
+        return approx_idx, 10.0
+    rel_idx, snr = _find_chirp_start(rx_mono[lo:hi], chirp_ref, stealth=stealth)
+    cand = lo + rel_idx
+    if abs(cand - approx_idx) <= radius and snr >= 6.0:
+        return cand, snr
+    return approx_idx, snr
+
+
 def _cp_pullback(n_cp: int) -> int:
     # Center CP=64 at 28 anti-causal / 36 causal samples to isolate the symmetric 96-tap Kaiser-sinc SCO resampler (+12 dB!)
     if n_cp == 64:
@@ -2095,10 +2115,16 @@ def _extract_fft(
 
 
 def _ml_fit_tau(
-    obs: np.ndarray, weights: np.ndarray, k_vec: np.ndarray, tau_init: float, n_fft: int = N_FFT
+    obs: np.ndarray,
+    weights: np.ndarray,
+    k_vec: np.ndarray,
+    tau_init: float,
+    n_fft: int = N_FFT,
+    search_radius: float = 2.0,
 ) -> float:
     scale = 2.0 * math.pi / n_fft
-    grid = tau_init + np.linspace(-2.0, 2.0, 81)
+    n_grid = max(81, int(round(search_radius * 40)) + 1)
+    grid = tau_init + np.linspace(-search_radius, search_radius, n_grid)
     phases = np.exp(-1j * scale * np.outer(grid, k_vec))
     scores = np.real(phases @ (weights * obs))
     tau = float(grid[int(np.argmax(scores))])
@@ -2361,12 +2387,16 @@ def _fit_whittaker_warp(
     sym_step: int,
     cutoff_hz: float = 6.5,
     nl_floor_samples: float = 0.0025,
-) -> tuple[float, float, Optional[interpolate.CubicSpline], float, float]:
-    """Fit weighted linear trend + 2-iter Huber-IRLS Whittaker cubic smoothing spline to per-symbol timing error.
+    high_ppm_hint: bool = False,
+) -> tuple[float, float, Optional[interpolate.CubicSpline], float, float, tuple[float, float]]:
+    """Fit weighted linear trend + optional bang-bang hinge + adaptive Whittaker cubic smoothing spline.
+    Stays byte-faithful at cutoff_hz=6.5 Hz on smooth crystal links; opens smoothly up to 18 Hz on high-wander
+    RC USB DACs and extracts exact piecewise-linear hinge c*max(0, t - t_k) at >180 ppm/sym bang-bang flips!
     timing_pts entries: (t_rel_chirp_samples, err_samples, weight).
-    Returns (slope, intercept, cs_or_none, lin_res_rms, est_ppm)."""
+    Returns (slope, intercept, cs_or_none, lin_res_rms, est_ppm, (hinge_t, hinge_slope))."""
+    no_hinge = (0.0, 0.0)
     if len(timing_pts) < 2:
-        return 0.0, 0.0, None, 0.0, 0.0
+        return 0.0, 0.0, None, 0.0, 0.0, no_hinge
     arr = np.asarray(timing_pts, dtype=np.float64)
     order = np.argsort(arr[:, 0])
     t = arr[order, 0]
@@ -2378,7 +2408,7 @@ def _fit_whittaker_warp(
     keep = np.concatenate([[True], np.diff(t) > 1.0])
     t, y, w = t[keep], y[keep], w[keep]
     if len(t) < 2 or float(t[-1] - t[0]) < 1.0:
-        return 0.0, 0.0, None, 0.0, 0.0
+        return 0.0, 0.0, None, 0.0, 0.0, no_hinge
 
     # Weighted linear trend
     sw = np.sqrt(w)
@@ -2389,16 +2419,22 @@ def _fit_whittaker_warp(
     r = y - (slope * t + intercept)
 
     # 3-point running median separates smooth DPLL clock wander from isolated 1-symbol USB glitches/knocks!
+    d2_raw_all = np.diff(r, n=2) if len(r) >= 4 else np.zeros(1)
+    has_kink = len(r) >= 5 and float(np.max(np.abs(d2_raw_all))) > 0.18
     if len(r) >= 5:
         r_pad = np.pad(r, (1, 1), mode="edge")
         r_med3 = np.median(np.vstack([r_pad[:-2], r_pad[1:-1], r_pad[2:]]), axis=0)
         jump = np.abs(r - r_med3)
         mad_j = 1.4826 * float(np.median(jump)) + 1e-9
         spike_mask = jump > max(5.0 * mad_j, 0.008)
+        if has_kink:
+            spike_mask[:] = False
+        else:
+            spike_mask[0] = False
+            spike_mask[-1] = False
         lin_res_rms = float(np.sqrt(np.mean(r_med3 ** 2)))
         if np.any(spike_mask):
             w = np.where(spike_mask, 0.0, w)
-            # Recompute clean linear trend excluding isolated glitch spikes
             if int(np.sum(w > 0)) >= 4:
                 sw2 = np.sqrt(w)
                 coef2, _, _, _ = np.linalg.lstsq(np.column_stack([t * sw2, sw2]), y * sw2, rcond=None)
@@ -2414,15 +2450,77 @@ def _fit_whittaker_warp(
         inliers = np.abs(r - med_r) <= max(5.0 * mad_r, 0.025)
         lin_res_rms = float(np.sqrt(np.mean(r[inliers] ** 2))) if np.any(inliers) else float(np.sqrt(np.mean(r ** 2)))
 
-    if len(t) < 6 or lin_res_rms < nl_floor_samples:
-        return slope, intercept, None, lin_res_rms, est_ppm
+    if len(t) < 5 or lin_res_rms < nl_floor_samples:
+        return slope, intercept, None, lin_res_rms, est_ppm, no_hinge
 
-    # Pentadiagonal O(G) Whittaker smoother on uniform grid (exact -3 dB cutoff at cutoff_hz!)
+    # Exact piecewise-linear bang-bang hinge extraction: y(t) = a + b*t + c*max(0, t - t_k) + smooth(t)
+    # Dormant on crystal links (only runs when |d2| > 0.18 samp/sym^2 = >180 ppm/sym rate step!).
+    hinge_t, hinge_slope = 0.0, 0.0
+    if has_kink:
+        w_h = np.where(w > 0, np.maximum(w, 0.5), 0.0)
+        swh = np.sqrt(w_h)
+        base_sse = float(np.sum(w_h * (r ** 2)))
+        best_sse = base_sse
+        best_h = None
+        cands = np.linspace(float(t[1]), float(t[-2]), min(160, max(12, 4 * len(t))))
+        for tk in cands:
+            h_feat = np.maximum(0.0, t - tk)
+            if float(np.max(h_feat)) <= 1.0 or int(np.sum(t > tk)) < 2 or int(np.sum(t < tk)) < 2:
+                continue
+            Ah = np.column_stack([t * swh, swh, h_feat * swh])
+            ch, _, _, _ = np.linalg.lstsq(Ah, y * swh, rcond=None)
+            rh = y - (ch[0] * t + ch[1] + ch[2] * h_feat)
+            sse = float(np.sum(w_h * (rh ** 2)))
+            if sse < best_sse:
+                best_sse = sse
+                best_h = (float(ch[0]), float(ch[1]), float(tk), float(ch[2]), rh)
+        if best_h is not None and best_sse < 0.25 * base_sse and abs(best_h[3]) * 1e6 > 400.0:
+            # Fine-refine breakpoint tk excluding the 1 symbol straddling tk (whose FFT blends pre+post rates!)
+            tk0 = best_h[2]
+            fine_lo = max(float(t[1]), tk0 - 1.5 * float(sym_step))
+            fine_hi = min(float(t[-2]), tk0 + 1.5 * float(sym_step))
+            best_ref_sse = float("inf")
+            for tk in np.linspace(fine_lo, fine_hi, 61):
+                h_feat = np.maximum(0.0, t - tk)
+                pure_lo = t < (tk - 0.55 * float(sym_step))
+                pure_hi = t > (tk + 0.55 * float(sym_step))
+                if int(np.sum(pure_lo)) < 2 or int(np.sum(pure_hi)) < 2:
+                    continue
+                w_ref = np.where(pure_lo | pure_hi, w_h, 0.02 * w_h)
+                swr = np.sqrt(w_ref)
+                Ah = np.column_stack([t * swr, swr, h_feat * swr])
+                ch, _, _, _ = np.linalg.lstsq(Ah, y * swr, rcond=None)
+                rh = y - (ch[0] * t + ch[1] + ch[2] * h_feat)
+                sse = float(np.sum(w_ref * (rh ** 2)))
+                if sse < best_ref_sse:
+                    best_ref_sse = sse
+                    best_h = (float(ch[0]), float(ch[1]), float(tk), float(ch[2]), rh)
+            slope, intercept, hinge_t, hinge_slope, r = best_h
+            est_ppm = slope * 1e6
+            # Return razor-sharp pure hinge on this pass (zero Whittaker corner smearing!);
+            # next warp pass removes any remaining smooth DPLL wander cleanly on the straightened signal!
+            t_grid = np.linspace(float(t[0]), float(t[-1]), 5)
+            cs_zero = interpolate.CubicSpline(t_grid, np.zeros(5, dtype=np.float64), bc_type="natural")
+            return slope, intercept, cs_zero, lin_res_rms, est_ppm, (hinge_t, hinge_slope)
+
+    # Self-tuning cutoff: stay at 6.5 Hz on crystal links; open smoothly up to 18 Hz on high-wander RC DACs!
+    eff_cut = cutoff_hz
+    if high_ppm_hint and lin_res_rms > 0.003:
+        eff_cut = max(eff_cut, 18.0)
+    elif lin_res_rms > 0.008:
+        inlier_r = r[w > 0] if int(np.sum(w > 0)) >= 4 else r
+        if len(inlier_r) >= 4:
+            curv_rms = float(np.sqrt(np.mean(np.diff(inlier_r, n=2) ** 2)))
+            if curv_rms > 0.012:
+                eff_cut = max(eff_cut, min(18.0, 6.5 + 11.5 * min(1.0, (curv_rms - 0.012) / 0.040)))
+
+    # Pentadiagonal O(G) Whittaker smoother on uniform grid (exact -3 dB cutoff at eff_cut!)
     t0, t1 = float(t[0]), float(t[-1])
-    G = int(np.clip(round((t1 - t0) / max(1.0, float(sym_step))) + 1, 6, 600))
+    G = int(np.clip(round((t1 - t0) / max(1.0, float(sym_step))) + 1, 5, 600))
     t_grid = np.linspace(t0, t1, G)
     dt_samp = (t1 - t0) / (G - 1)
     dt_s = dt_samp / FS
+    eff_cut = min(eff_cut, 0.42 / max(dt_s, 1e-6))
 
     u = np.clip((t - t0) / dt_samp, 0.0, G - 1.0 - 1e-9)
     idx0 = np.floor(u).astype(np.int64)
@@ -2430,7 +2528,7 @@ def _fit_whittaker_warp(
     b0 = 1.0 - frac
     b1 = frac
 
-    s_cut = math.sin(min(math.pi * cutoff_hz * dt_s, 1.35))
+    s_cut = math.sin(min(math.pi * eff_cut * dt_s, 1.35))
     lam_base = 1.0 / (16.0 * (s_cut ** 4))
 
     d2_u2 = np.zeros(G, dtype=np.float64)
@@ -2469,7 +2567,7 @@ def _fit_whittaker_warp(
         w_cur = w * h
 
     cs = interpolate.CubicSpline(t_grid, z, bc_type="natural")
-    return slope, intercept, cs, lin_res_rms, est_ppm
+    return slope, intercept, cs, lin_res_rms, est_ppm, (hinge_t, hinge_slope)
 
 
 def _resample_sco_warp(
@@ -2480,16 +2578,18 @@ def _resample_sco_warp(
     fallback_ppm: float = 0.0,
     cutoff_hz: float = 6.5,
     nl_floor_samples: float = 0.0025,
+    high_ppm_hint: bool = False,
 ) -> tuple[np.ndarray, int, float, float, bool]:
-    """Invert linear + smooth nonlinear USB DPLL clock wander via Whittaker cubic spline + 96-tap Kaiser-sinc!
+    """Invert linear + bang-bang hinge + smooth nonlinear USB DPLL clock wander via Whittaker spline + Kaiser-sinc!
     Falls back cleanly to exact linear `_resample_sco` when residual nonlinearity < nl_floor_samples.
     Returns (resampled_rx, new_chirp_idx, est_ppm, lin_res_rms, used_nonlinear)."""
-    slope, intercept, cs, lin_rms, est_ppm = _fit_whittaker_warp(
-        timing_pts, sym_step=sym_step, cutoff_hz=cutoff_hz, nl_floor_samples=nl_floor_samples
+    slope, intercept, cs, lin_rms, est_ppm, (hinge_t, hinge_slope) = _fit_whittaker_warp(
+        timing_pts, sym_step=sym_step, cutoff_hz=cutoff_hz,
+        nl_floor_samples=nl_floor_samples, high_ppm_hint=high_ppm_hint,
     )
     if len(timing_pts) < 4 and abs(fallback_ppm) > 1e-6:
         est_ppm = fallback_ppm
-    if cs is None:
+    if cs is None and abs(hinge_slope) < 1e-12:
         res, nc = _resample_sco(rx, chirp_idx, est_ppm)
         return res, nc, est_ppm, lin_rms, False
 
@@ -2501,6 +2601,8 @@ def _resample_sco_warp(
 
     def _eval_err(t_arr: np.ndarray) -> np.ndarray:
         out = slope * t_arr + intercept
+        if abs(hinge_slope) > 1e-12:
+            out = out + hinge_slope * np.maximum(0.0, t_arr - hinge_t)
         mid = (t_arr >= t0) & (t_arr <= t1)
         lo = t_arr < t0
         hi = t_arr > t1
@@ -2582,6 +2684,7 @@ def _probe_header_any_cp(
             last_err = e
     if allow_wide_ppm:
         rx_mono = rx.mean(axis=1) if rx.ndim > 1 else rx
+        chirp_ref = _build_chirp(15200.0, 19500.0) if stealth else _build_chirp(CHIRP_F0, CHIRP_F1)
         # Slice only first ~1.5s post-chirp for fast header rescue!
         end_s = min(len(rx), chirp_idx + int(1.8 * FS))
         rx_head = rx[:end_s]
@@ -2597,6 +2700,8 @@ def _probe_header_any_cp(
                     use_ppm, rx_fix, new_c = hit
                 else:
                     rx_fix, new_c = _resample_sco(rx_head, chirp_idx, ppm_c)
+                    rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
+                    new_c, _ = _refine_chirp_local(rx_fix_m, new_c, chirp_ref, stealth=stealth)
                     use_ppm = ppm_c
                     resampled_cache.append((use_ppm, rx_fix, new_c))
                 try:
@@ -2607,6 +2712,93 @@ def _probe_header_any_cp(
                 except Exception as e:
                     last_err = e
     raise ValueError(f"Failed to decode header across N_CP={tuple(cp_candidates)}: {last_err}")
+
+
+def _extract_header_timing_pts(
+    rx: np.ndarray,
+    is_stereo: bool,
+    train_start: float,
+    n_cp: int,
+    n_hdr_syms: int,
+    chirp_idx: int,
+    stealth: bool,
+    H_mono: Optional[np.ndarray] = None,
+    H_mimo: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
+    h_bins: Optional[np.ndarray] = None,
+    v_seed: float = 0.0,
+) -> list[tuple[float, float, float]]:
+    """Measure header symbol pilot timing right between training m=3 and data ds=0 (crucial for short clips!)."""
+    if h_bins is None or n_hdr_syms <= 0:
+        return []
+    hdr_prof = PROFILES["stealth"] if stealth else PROFILES["robust"]
+    hdr_bins = hdr_prof.active_bins
+    if int(hdr_bins[0]) < int(h_bins[0]) or int(hdr_bins[-1]) > int(h_bins[-1]):
+        return []
+    off = int(hdr_bins[0]) - int(h_bins[0])
+    sl = slice(off, off + len(hdr_bins))
+    h_pil_loc = np.arange(0, len(hdr_bins), hdr_prof.pilot_step)
+    k_pil = hdr_bins[h_pil_loc].astype(np.float64)
+    n_sym = N_FFT + n_cp
+    pb = _cp_pullback(n_cp)
+    i0_ref = int(round(train_start + (n_cp - pb)))
+    scale = 2.0 * math.pi / N_FFT
+    out: list[tuple[float, float, float]] = []
+    pos = train_start + N_TRAIN * (n_sym + v_seed)
+    try:
+        if is_stereo and H_mimo is not None:
+            HLL, HLR, HRL, HRR = (arr[sl] for arr in H_mimo)
+            det = HLL * HRR - HLR * HRL
+            det = np.where(np.abs(det) < 1e-12, 1e-12 + 0.0j, det)
+            W00, W01, W10, W11 = HRR / det, -HLR / det, -HRL / det, HLL / det
+            wL = (1.0 / (np.abs(W00) ** 2 + np.abs(W01) ** 2 + 1e-18))[h_pil_loc]
+            wR = (1.0 / (np.abs(W10) ** 2 + np.abs(W11) ** 2 + 1e-18))[h_pil_loc]
+            w_tot = wL + wR
+            for hs in range(n_hdr_syms):
+                YL, i0_cur = _extract_fft(rx[:, 0], pos, hdr_bins, n_cp)
+                YR, _ = _extract_fft(rx[:, 1], pos, hdr_bins, n_cp)
+                pred_tau = float(i0_cur) - (pos + (n_cp - pb))
+                p_ref = _pilot_symbols(len(h_pil_loc), hs)
+                pL = (W00 * YL + W01 * YR)[h_pil_loc] * p_ref
+                pR = (W10 * YL + W11 * YR)[h_pil_loc] * p_ref
+                p_j = (wL * pL + wR * pR) / (w_tot + 1e-18)
+                tau_ml = _ml_fit_tau(p_j, w_tot, k_pil, pred_tau)
+                rot = np.exp(-1j * scale * tau_ml * k_pil)
+                cL = complex(np.sum(wL * pL * rot) / (float(np.sum(wL)) + 1e-12))
+                cR = complex(np.sum(wR * pR * rot) / (float(np.sum(wR)) + 1e-12))
+                if not (0.4 < abs(cL) < 2.5):
+                    cL = 1.0 + 0.0j
+                if not (0.4 < abs(cR) < 2.5):
+                    cR = 1.0 + 0.0j
+                evm_h = 0.5 * (
+                    float(np.sum(wL * np.abs((pL * rot) / cL - 1.0) ** 2) / (float(np.sum(wL)) + 1e-12))
+                    + float(np.sum(wR * np.abs((pR * rot) / cR - 1.0) ** 2) / (float(np.sum(wR)) + 1e-12))
+                )
+                if evm_h < 0.35 and abs(tau_ml - pred_tau) <= 1.5:
+                    exp_i0 = float(i0_ref) + (N_TRAIN + hs) * n_sym
+                    out.append(((exp_i0 + 0.5 * N_FFT) - float(chirp_idx), (float(i0_cur) - tau_ml) - exp_i0, 1.0 / max(evm_h, 1e-4)))
+                pos += n_sym + v_seed + float(np.clip(-(tau_ml - pred_tau), -1.5, 1.5)) * 0.5
+        elif H_mono is not None:
+            rx_m = rx.mean(axis=1) if rx.ndim > 1 else rx
+            Hm = H_mono[sl]
+            w_p = np.abs(Hm[h_pil_loc]) ** 2
+            w_sum = float(np.sum(w_p) + 1e-12)
+            for hs in range(n_hdr_syms):
+                Y, i0_cur = _extract_fft(rx_m, pos, hdr_bins, n_cp)
+                pred_tau = float(i0_cur) - (pos + (n_cp - pb))
+                p_obs = (Y / (Hm + 1e-12))[h_pil_loc] * _pilot_symbols(len(h_pil_loc), hs)
+                tau_ml = _ml_fit_tau(p_obs, w_p, k_pil, pred_tau)
+                rot = np.exp(-1j * scale * tau_ml * k_pil)
+                c_e = complex(np.sum(w_p * p_obs * rot) / w_sum)
+                if not (0.4 < abs(c_e) < 2.5):
+                    c_e = 1.0 + 0.0j
+                evm_h = float(np.sum(w_p * np.abs((p_obs * rot) / c_e - 1.0) ** 2) / w_sum)
+                if evm_h < 0.35 and abs(tau_ml - pred_tau) <= 1.5:
+                    exp_i0 = float(i0_ref) + (N_TRAIN + hs) * n_sym
+                    out.append(((exp_i0 + 0.5 * N_FFT) - float(chirp_idx), (float(i0_cur) - tau_ml) - exp_i0, 1.0 / max(evm_h, 1e-4)))
+                pos += n_sym + v_seed + float(np.clip(-(tau_ml - pred_tau), -1.5, 1.5)) * 0.5
+    except ValueError:
+        pass
+    return out
 
 
 def _interp_from_pilots_mimo(H_p: np.ndarray, k_p: np.ndarray, k_all: np.ndarray) -> np.ndarray:
@@ -2710,6 +2902,8 @@ def _decode_dmt_payload(
     rs_stream_len: int,
     allow_sco_abort: bool = False,
     sco_pass: int = 0,
+    stealth: bool = False,
+    high_ppm_hint: bool = False,
 ) -> tuple[
     Optional[np.ndarray],
     Optional[np.ndarray],
@@ -2761,7 +2955,9 @@ def _decode_dmt_payload(
         return b, r, c, None, xh, None
 
     def _assemble_timing_pts(
-        tau_tr: list[float], data_pts: list[tuple[float, float, float]]
+        tau_tr: list[float],
+        data_pts: list[tuple[float, float, float]],
+        hdr_pts: Optional[list[tuple[float, float, float]]] = None,
     ) -> list[tuple[float, float, float]]:
         w_med = float(np.median([p[2] for p in data_pts])) if data_pts else 1.0
         # If Hadamard m=1->2 slip recovery caught a step jump, omit pre-slip m=0,1 so Whittaker never smears a step!
@@ -2774,7 +2970,7 @@ def _decode_dmt_payload(
             ((float(i0_ref) + m * n_sym + 0.5 * n_fft) - float(chirp_idx), -float(tau_tr[m]), 1.5 * w_med)
             for m in range(m_start, N_TRAIN)
         ]
-        return tr_pts + data_pts
+        return tr_pts + (hdr_pts or []) + data_pts
 
     ppm_abort_thr = 0.8 if sco_pass == 0 else 1.2
     nl_abort_thr = 0.0025 if sco_pass == 0 else 0.0008
@@ -2876,9 +3072,17 @@ def _decode_dmt_payload(
             return eq_arr, nvar_arr, evms, rots, cs_list, knocks
 
         eq1, nv1, evms1, rots1, cs1, knocks = _eq_pass_mono(H_est, collect_raw=True)
-        timing_pts = _assemble_timing_pts(tau_tr, data_timing_pts)
-        _, _, _, lin_res_rms, est_ppm = _fit_whittaker_warp(timing_pts, sym_step=n_sym)
-        if len(data_timing_pts) < 4 and abs(tau_step) > 1e-6:
+        hdr_pts_m = (
+            _extract_header_timing_pts(
+                rx, False, train_start, n_cp, n_hdr_syms, chirp_idx, stealth,
+                H_mono=(Y_tr_avg / T_vec), h_bins=pay_bins, v_seed=float(np.clip(-tau_step, -1.5, 1.5)),
+            )
+            if reuse_tr
+            else []
+        )
+        timing_pts = _assemble_timing_pts(tau_tr, data_timing_pts, hdr_pts=hdr_pts_m)
+        _, _, _, lin_res_rms, est_ppm, _ = _fit_whittaker_warp(timing_pts, sym_step=n_sym, high_ppm_hint=high_ppm_hint)
+        if len(timing_pts) < 5 and abs(tau_step) > 1e-6:
             est_ppm = (-tau_step / n_sym) * 1e6
         if allow_sco_abort and (abs(est_ppm) > ppm_abort_thr or lin_res_rms >= nl_abort_thr or _tr_boundary_res(tau_tr) >= 0.0025):
             return None, None, None, est_ppm, lin_res_rms, timing_pts, evms1, None, knocks, 0.0, None, None, None
@@ -2970,6 +3174,7 @@ def _decode_dmt_payload(
         cR_list: list[complex] = []
         knocks = 0
         evm_base: Optional[float] = None
+        consec_slips = 0
 
         for ds in range(n_data_syms):
             s_i = n_hdr_syms + ds
@@ -2989,7 +3194,8 @@ def _decode_dmt_payload(
             pL = eqL[pilot_local] * _pilot_symbols(n_pay_pilots, s_i * 2)
             pR = eqR[pilot_local] * _pilot_symbols(n_pay_pilots, s_i * 2 + 1)
             p_joint = (w_pL * pL + w_pR * pR) / (w_p_tot + 1e-18)
-            tau_ml = _ml_fit_tau(p_joint, w_p_tot, k_pil, pred_tau, n_fft=n_fft)
+            s_rad = 6.0 if (collect_raw and consec_slips >= 1) else 2.0
+            tau_ml = _ml_fit_tau(p_joint, w_p_tot, k_pil, pred_tau, n_fft=n_fft, search_radius=s_rad)
             d_dt = tau_ml - pred_tau
             rot_pil = np.exp(-1j * scale_k * tau_ml * k_pil)
             rot_all = np.exp(-1j * scale_k * tau_ml * k_abs)
@@ -3005,6 +3211,35 @@ def _decode_dmt_payload(
             evm_L = float(np.sum(w_pL * pL_e2) / w_pL_sum)
             evm_R = float(np.sum(w_pR * pR_e2) / w_pR_sum)
             evm_s = 0.5 * (evm_L + evm_R)
+            wide_lock = False
+            if collect_raw and (evm_s > 0.25 or abs(d_dt) > 1.3):
+                # Re-probe +-8 samples on low-band pilots (<4.5 kHz, immune to +-4100 ppm high-bin ICI taper!):
+                # normalized phase coherence > 0.78 catches sudden bang-bang flips on symbol 1 while rejecting knocks!
+                lo_m = k_pil < (4500.0 * n_fft / FS)
+                kp_lo = k_pil[lo_m] if int(np.sum(lo_m)) >= 4 else k_pil[:6]
+                pj_lo = p_joint[lo_m] if int(np.sum(lo_m)) >= 4 else p_joint[:6]
+                wt_lo = w_p_tot[lo_m] if int(np.sum(lo_m)) >= 4 else w_p_tot[:6]
+                t_w = _ml_fit_tau(pj_lo, wt_lo, kp_lo, pred_tau, n_fft=n_fft, search_radius=8.0)
+                rp_w = np.exp(-1j * scale_k * t_w * k_pil)
+                pLw, pRw = pL * rp_w, pR * rp_w
+                wL_lo = w_pL[lo_m] if int(np.sum(lo_m)) >= 4 else w_pL[:6]
+                wR_lo = w_pR[lo_m] if int(np.sum(lo_m)) >= 4 else w_pR[:6]
+                pLw_lo = pLw[lo_m] if int(np.sum(lo_m)) >= 4 else pLw[:6]
+                pRw_lo = pRw[lo_m] if int(np.sum(lo_m)) >= 4 else pRw[:6]
+                coh_L = abs(complex(np.sum(wL_lo * pLw_lo))) / (float(np.sum(wL_lo * np.abs(pLw_lo))) + 1e-12)
+                coh_R = abs(complex(np.sum(wR_lo * pRw_lo))) / (float(np.sum(wR_lo * np.abs(pRw_lo))) + 1e-12)
+                cLw = complex(np.sum(wL_lo * pLw_lo) / (float(np.sum(wL_lo)) + 1e-12))
+                cRw = complex(np.sum(wR_lo * pRw_lo) / (float(np.sum(wR_lo)) + 1e-12))
+                if min(coh_L, coh_R) > 0.78 and 0.35 < abs(cLw) < 2.5 and 0.35 < abs(cRw) < 2.5 and abs(t_w - pred_tau) > 0.8:
+                    eLw_v = np.abs(pLw / cLw - 1.0) ** 2
+                    eRw_v = np.abs(pRw / cRw - 1.0) ** 2
+                    eLw = float(np.sum(w_pL * eLw_v) / w_pL_sum)
+                    eRw = float(np.sum(w_pR * eRw_v) / w_pR_sum)
+                    tau_ml, d_dt = t_w, t_w - pred_tau
+                    rot_pil, rot_all = rp_w, np.exp(-1j * scale_k * tau_ml * k_abs)
+                    pL_al, pR_al, cL, cR = pLw, pRw, cLw, cRw
+                    pL_e2, pR_e2, evm_L, evm_R, evm_s = eLw_v, eRw_v, eLw, eRw, 0.5 * (eLw + eRw)
+                    wide_lock = True
             evms.append(evm_s)
             pil_e2_L[ds] = pL_e2
             pil_e2_R[ds] = pR_e2
@@ -3014,6 +3249,8 @@ def _decode_dmt_payload(
             is_gl = False
             if evm_base is None:
                 evm_base = max(evm_s, 1e-6)
+            elif wide_lock:
+                evm_base = 0.85 * evm_base + 0.15 * max(evm_s, 1e-6)
             elif evm_s > max(5.0 * evm_base, 0.0001) or abs(d_dt) > 1.5:
                 is_gl = True
                 knocks += 1
@@ -3022,16 +3259,24 @@ def _decode_dmt_payload(
             gl_flags[ds] = is_gl
 
             if collect_raw:
-                is_cat = (evm_s >= 0.65) or (abs(d_dt) > 1.5)
+                is_slip = wide_lock or (abs(d_dt) > 1.2) or (evm_s >= 0.65)
+                consec_slips = (consec_slips + 1) if is_slip else 0
+                is_rate_flip = (wide_lock or (consec_slips >= 2 and evm_s < 0.65)) and (abs(d_dt) <= 8.0)
+                is_cat = ((evm_s >= 0.65) or (abs(d_dt) > 1.5)) and not is_rate_flip
                 if not is_cat:
                     exp_i0 = float(i0_ref) + (data_sym_offset + ds) * n_sym
                     t_rel = (exp_i0 + 0.5 * n_fft) - float(chirp_idx)
-                    data_timing_pts.append((t_rel, (float(i0_cur) - tau_ml) - exp_i0, 1.0 / max(evm_s, 1e-4)))
-                if is_cat or (is_gl and sco_pass > 0):
+                    data_timing_pts.append((t_rel, (float(i0_cur) - tau_ml) - exp_i0, 5000.0 if wide_lock else (1.0 / max(evm_s, 1e-4))))
+                if is_rate_flip:
+                    err_p = float(np.clip(-d_dt, -8.0, 8.0))
+                    v_pll = float(np.clip(v_pll + 0.70 * err_p, -6.0, 6.0))
+                    pos = pos + 0.90 * err_p + n_sym + v_pll
+                elif is_cat or (is_gl and sco_pass > 0):
                     pos += n_sym + v_pll
                 else:
                     err_p = float(np.clip(-d_dt, -1.5, 1.5))
-                    v_pll = float(np.clip(v_pll + 0.06 * err_p, -1.5, 1.5))
+                    v_lim = 6.0 if abs(v_pll) > 1.5 else 1.5
+                    v_pll = float(np.clip(v_pll + 0.06 * err_p, -v_lim, v_lim))
                     pos = pos + 0.45 * err_p + n_sym + v_pll
 
             eqL_c = (eqL * rot_all) / cL
@@ -3056,9 +3301,17 @@ def _decode_dmt_payload(
         return eq_arr, nvar_arr, evms, rots, cL_list, cR_list, knocks
 
     eq1, nv1, evms1, rots1, cL1, cR1, knocks = _eq_pass_mimo(H_LL, H_LR, H_RL, H_RR, collect_raw=True)
-    timing_pts = _assemble_timing_pts(tau_tr, data_timing_pts)
-    _, _, _, lin_res_rms, est_ppm = _fit_whittaker_warp(timing_pts, sym_step=n_sym)
-    if len(data_timing_pts) < 4 and abs(tau_step) > 1e-6:
+    hdr_pts_st = (
+        _extract_header_timing_pts(
+            rx, True, train_start, n_cp, n_hdr_syms, chirp_idx, stealth,
+            H_mimo=(H_LL_f, H_LR_f, H_RL_f, H_RR_f), h_bins=tr_bins_call, v_seed=float(np.clip(-tau_step, -1.5, 1.5)),
+        )
+        if reuse_tr
+        else []
+    )
+    timing_pts = _assemble_timing_pts(tau_tr, data_timing_pts, hdr_pts=hdr_pts_st)
+    _, _, _, lin_res_rms, est_ppm, _ = _fit_whittaker_warp(timing_pts, sym_step=n_sym, high_ppm_hint=high_ppm_hint)
+    if len(timing_pts) < 5 and abs(tau_step) > 1e-6:
         est_ppm = (-tau_step / n_sym) * 1e6
     if allow_sco_abort and (abs(est_ppm) > ppm_abort_thr or lin_res_rms >= nl_abort_thr or _tr_boundary_res(tau_tr) >= 0.0025):
         return None, None, None, est_ppm, lin_res_rms, timing_pts, evms1, xtalk_db, knocks, 0.0, None, None, None
@@ -3277,6 +3530,7 @@ def decode_audio_to_bytes(
     _sco_ppm_applied: float = 0.0,
     _sco_pass: int = 0,
     _warp_applied: bool = False,
+    _coarse_done: bool = False,
 ) -> tuple[bytes, dict]:
     t0 = time.perf_counter()
     rx = np.asarray(rx, dtype=np.float64)
@@ -3296,14 +3550,19 @@ def decode_audio_to_bytes(
         cp_candidates.insert(0, cal_overrides["n_cp"])
 
     hdr, _, _, pos_after_hdr, n_cp, coarse_ppm = _probe_header_any_cp(
-        rx, chirp_idx, cp_candidates, stealth=stealth, allow_wide_ppm=(_sco_pass == 0)
+        rx, chirp_idx, cp_candidates, stealth=stealth, allow_wide_ppm=(_sco_pass == 0 and not _coarse_done)
     )
-    if coarse_ppm != 0.0 and _sco_pass == 0:
+    if coarse_ppm != 0.0 and not _coarse_done:
         rx_fix, new_c = _resample_sco(rx, chirp_idx, coarse_ppm)
+        rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
+        new_c, new_snr = _refine_chirp_local(rx_fix_m, new_c, chirp_ref, stealth=stealth)
         return decode_audio_to_bytes(
             rx_fix, stealth=stealth, cal_overrides=cal_overrides,
-            chirp_hint=(new_c, chirp_snr), _sco_ppm_applied=coarse_ppm, _sco_pass=1, _warp_applied=False,
+            chirp_hint=(new_c, max(chirp_snr, new_snr)),
+            _sco_ppm_applied=_sco_ppm_applied + coarse_ppm,
+            _sco_pass=0, _warp_applied=False, _coarse_done=True,
         )
+    high_ppm_hint = _coarse_done or abs(_sco_ppm_applied) > 200.0
 
     n_sym = N_FFT + n_cp
     prof: ModemProfile = hdr["profile"]
@@ -3378,6 +3637,7 @@ def decode_audio_to_bytes(
     dmt_pre_dd_fb = None
     dmt_direct_erased: Optional[np.ndarray] = None
     ldpc_meta: Optional[tuple[int, int, float]] = None
+    hdr_timing_pts: list[tuple[float, float, float]] = []
     if prof.is_coded_ofdm:
         (
             dmt_b, dmt_r, dmt_c, est_ppm, lin_res_rms, timing_pts,
@@ -3387,11 +3647,24 @@ def decode_audio_to_bytes(
             rx, rx_mono_view, prof, is_stereo, n_cp, train_start, train_bins, pay_offset,
             pos_after_hdr, chirp_idx, n_hdr_syms, rs_stream_len,
             allow_sco_abort=(_sco_pass < 2), sco_pass=_sco_pass,
+            stealth=stealth, high_ppm_hint=high_ppm_hint,
         )
         if dmt_b is None and _sco_pass < 2:
+            if abs(est_ppm) > 200.0 and not _coarse_done:
+                # Remove bulk >200 ppm linear drift + Range-Doppler chirp bias BEFORE any nonlinear spline warp!
+                rx_fix, new_c = _resample_sco(rx, chirp_idx, est_ppm)
+                rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
+                new_c, new_snr = _refine_chirp_local(rx_fix_m, new_c, chirp_ref, stealth=stealth)
+                return decode_audio_to_bytes(
+                    rx_fix, stealth=stealth, cal_overrides=cal_overrides,
+                    chirp_hint=(new_c, max(chirp_snr, new_snr)),
+                    _sco_ppm_applied=_sco_ppm_applied + est_ppm,
+                    _sco_pass=0, _warp_applied=False, _coarse_done=True,
+                )
             rx_fix, new_c, warp_ppm, _, used_nl = _resample_sco_warp(
                 rx, chirp_idx, timing_pts, sym_step=prof.n_fft + n_cp, fallback_ppm=est_ppm,
                 nl_floor_samples=(0.0005 if _sco_pass >= 1 else 0.0025),
+                high_ppm_hint=(high_ppm_hint or abs(est_ppm) > 200.0),
             )
             return decode_audio_to_bytes(
                 rx_fix, stealth=stealth, cal_overrides=cal_overrides,
@@ -3399,6 +3672,7 @@ def decode_audio_to_bytes(
                 _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                 _sco_pass=_sco_pass + 1,
                 _warp_applied=_warp_applied or used_nl,
+                _coarse_done=_coarse_done,
             )
         dmt_direct_bits, dmt_direct_rel, dmt_direct_csi = dmt_b, dmt_r, dmt_c
         tau_step_full = 0.0
@@ -3407,6 +3681,10 @@ def decode_audio_to_bytes(
         Y_train_full, tau_step_full, tau_tr_full = _align_training_symbols(rx_mono_view, train_start, train_bins, n_cp)
         H_full = Y_train_full / train_vec_full
         H_est = H_full[pay_offset : pay_offset + len(pay_bins)]
+        hdr_timing_pts = _extract_header_timing_pts(
+            rx, False, train_start, n_cp, n_hdr_syms, chirp_idx, stealth,
+            H_mono=H_full, h_bins=train_bins, v_seed=float(np.clip(-tau_step_full, -1.2, 1.2)),
+        )
         H_pow_data = np.abs(H_est[data_local]) ** 2
         w_pilot = np.abs(H_est[pilot_local]) ** 2
         w_pilot_sum = float(np.sum(w_pilot) + 1e-12)
@@ -3478,6 +3756,15 @@ def decode_audio_to_bytes(
         )
         sl = slice(pay_offset, pay_offset + len(pay_bins))
         H_LL, H_LR, H_RL, H_RR = H_LL_f[sl], H_LR_f[sl], H_RL_f[sl], H_RR_f[sl]
+        if prof.bits_per_sym >= 10:
+            H_LL = _smooth_channel_savgol(H_LL, k_abs)
+            H_LR = _smooth_channel_savgol(H_LR, k_abs)
+            H_RL = _smooth_channel_savgol(H_RL, k_abs)
+            H_RR = _smooth_channel_savgol(H_RR, k_abs)
+        hdr_timing_pts = _extract_header_timing_pts(
+            rx, True, train_start, n_cp, n_hdr_syms, chirp_idx, stealth,
+            H_mimo=(H_LL_f, H_LR_f, H_RL_f, H_RR_f), h_bins=train_bins, v_seed=float(np.clip(-tau_step_full, -1.5, 1.5)),
+        )
         want_dd_ce = (prof.bits_per_sym >= 12) and (n_data_syms >= 4)
         if want_dd_ce:
             scale_leg = 2.0 * math.pi / N_FFT
@@ -3513,6 +3800,24 @@ def decode_audio_to_bytes(
             evm_baseline: Optional[float] = None
             bits_out, rel_out, csi_out, evm_out = [], [], [], []
             kn_cnt = 0
+            consec_slips = 0
+            k_data_abs = k_abs[data_local]
+            mean_pL = float(np.mean(w_pil_L))
+            mean_pR = float(np.mean(w_pil_R))
+
+            def _freq_shaped_weights(p_e2: np.ndarray, evm_sc: float, H_pow_d: np.ndarray, mean_p: float, is_kn: bool) -> np.ndarray:
+                if is_kn:
+                    return H_pow_d / (max(evm_sc, 2.0) * mean_p + 1e-12)
+                nv_flat = max(evm_sc, 1e-6) * (mean_p / (H_pow_d + 1e-12))
+                if len(p_e2) >= 5:
+                    kern = np.array([0.25, 0.50, 0.25], dtype=np.float64)
+                    sm_p = np.convolve(np.pad(p_e2, 1, mode="edge"), kern, mode="valid")[: len(p_e2)]
+                    sm_p = np.convolve(np.pad(sm_p, 1, mode="edge"), kern, mode="valid")[: len(p_e2)]
+                    nv_p = np.interp(k_data_abs, k_pil, np.maximum(sm_p, 0.25 * max(evm_sc, 1e-7)))
+                    nv_eff = np.maximum(0.5 * nv_flat, nv_p)
+                else:
+                    nv_eff = nv_flat
+                return 1.0 / (nv_eff + 1e-12)
 
             for ds in range(n_data_syms):
                 if collect_raw:
@@ -3534,7 +3839,8 @@ def decode_audio_to_bytes(
                 p_obs_L = eq_L[pilot_local] * _pilot_symbols(n_pay_pilots, sym_idx * 2)
                 p_obs_R = eq_R[pilot_local] * _pilot_symbols(n_pay_pilots, sym_idx * 2 + 1)
                 p_joint = (w_pil_L * p_obs_L + w_pil_R * p_obs_R) / (w_pil_tot + 1e-18)
-                tau_ml = _ml_fit_tau(p_joint, w_pil_tot, k_pil, pred_tau)
+                s_rad = 6.0 if (collect_raw and consec_slips >= 1) else 2.0
+                tau_ml = _ml_fit_tau(p_joint, w_pil_tot, k_pil, pred_tau, search_radius=s_rad)
                 d_dt = tau_ml - pred_tau
                 alpha_tot = 2.0 * math.pi * tau_ml / N_FFT
 
@@ -3549,14 +3855,53 @@ def decode_audio_to_bytes(
                 if not (0.4 < abs(c_R) < 2.5):
                     c_R = 1.0 + 0.0j
 
-                evm_L = float(np.sum(w_pil_L * np.abs(p_al_L / c_L - 1.0) ** 2) / w_pil_L_sum)
-                evm_R = float(np.sum(w_pil_R * np.abs(p_al_R / c_R - 1.0) ** 2) / w_pil_R_sum)
+                pL_e2 = np.abs(p_al_L / c_L - 1.0) ** 2
+                pR_e2 = np.abs(p_al_R / c_R - 1.0) ** 2
+                evm_L = float(np.sum(w_pil_L * pL_e2) / w_pil_L_sum)
+                evm_R = float(np.sum(w_pil_R * pR_e2) / w_pil_R_sum)
                 evm_s = 0.5 * (evm_L + evm_R)
+                wide_lock = False
+                if collect_raw and (evm_s > 0.25 or abs(d_dt) > 1.3):
+                    # Re-probe +-8 samples on low-band pilots (<4.5 kHz, immune to +-4100 ppm high-bin ICI taper!):
+                    # normalized phase coherence > 0.78 catches sudden bang-bang flips on symbol 1 while rejecting knocks!
+                    lo_m = k_pil < (4500.0 * N_FFT / FS)
+                    kp_lo = k_pil[lo_m] if int(np.sum(lo_m)) >= 4 else k_pil[:6]
+                    pj_lo = p_joint[lo_m] if int(np.sum(lo_m)) >= 4 else p_joint[:6]
+                    wt_lo = w_pil_tot[lo_m] if int(np.sum(lo_m)) >= 4 else w_pil_tot[:6]
+                    t_w = _ml_fit_tau(pj_lo, wt_lo, kp_lo, pred_tau, search_radius=8.0)
+                    a_w = 2.0 * math.pi * t_w / N_FFT
+                    rp_w = np.exp(-1j * a_w * k_pil)
+                    pLw, pRw = p_obs_L * rp_w, p_obs_R * rp_w
+                    wL_lo = w_pil_L[lo_m] if int(np.sum(lo_m)) >= 4 else w_pil_L[:6]
+                    wR_lo = w_pil_R[lo_m] if int(np.sum(lo_m)) >= 4 else w_pil_R[:6]
+                    pLw_lo = pLw[lo_m] if int(np.sum(lo_m)) >= 4 else pLw[:6]
+                    pRw_lo = pRw[lo_m] if int(np.sum(lo_m)) >= 4 else pRw[:6]
+                    coh_L = abs(complex(np.sum(wL_lo * pLw_lo))) / (float(np.sum(wL_lo * np.abs(pLw_lo))) + 1e-12)
+                    coh_R = abs(complex(np.sum(wR_lo * pRw_lo))) / (float(np.sum(wR_lo * np.abs(pRw_lo))) + 1e-12)
+                    cLw = complex(np.sum(wL_lo * pLw_lo) / (float(np.sum(wL_lo)) + 1e-12))
+                    cRw = complex(np.sum(wR_lo * pRw_lo) / (float(np.sum(wR_lo)) + 1e-12))
+                    if min(coh_L, coh_R) > 0.78 and 0.35 < abs(cLw) < 2.5 and 0.35 < abs(cRw) < 2.5 and abs(t_w - pred_tau) > 0.8:
+                        eLw_v = np.abs(pLw / cLw - 1.0) ** 2
+                        eRw_v = np.abs(pRw / cRw - 1.0) ** 2
+                        eLw = float(np.sum(w_pil_L * eLw_v) / w_pil_L_sum)
+                        eRw = float(np.sum(w_pil_R * eRw_v) / w_pil_R_sum)
+                        tau_ml, d_dt, alpha_tot = t_w, t_w - pred_tau, a_w
+                        rot_pil, rot_all = rp_w, np.exp(-1j * alpha_tot * k_abs)
+                        p_al_L, p_al_R, c_L, c_R = pLw, pRw, cLw, cRw
+                        pL_e2, pR_e2, evm_L, evm_R, evm_s = eLw_v, eRw_v, eLw, eRw, 0.5 * (eLw + eRw)
+                        wide_lock = True
                 evm_out.append(evm_s)
+
+                is_slip = wide_lock or (abs(d_dt) > 1.2) or (evm_s >= 0.55)
+                if collect_raw:
+                    consec_slips = (consec_slips + 1) if is_slip else 0
+                is_rate_flip = collect_raw and (wide_lock or (consec_slips >= 2 and evm_s < 0.55)) and (abs(d_dt) <= 8.0)
 
                 is_knock = False
                 if evm_baseline is None:
                     evm_baseline = max(evm_s, 1e-5)
+                elif is_rate_flip:
+                    evm_baseline = 0.85 * evm_baseline + 0.15 * max(evm_s, 1e-5)
                 else:
                     if evm_s > max(6.0 * evm_baseline, 0.55) or abs(d_dt) > 1.5:
                         is_knock = True
@@ -3570,24 +3915,28 @@ def decode_audio_to_bytes(
                     eq_R_c = eq_R * rot_u
                     if collect_raw:
                         pos += n_sym + v_pll
-                    n_L = max(evm_L, 2.0) * float(np.mean(w_pil_L))
-                    n_R = max(evm_R, 2.0) * float(np.mean(w_pil_R))
                 else:
                     eq_L_c = (eq_L * rot_all) / c_L
                     eq_R_c = (eq_R * rot_all) / c_R
                     if collect_raw:
-                        err_pos = float(np.clip(-d_dt, -1.5, 1.5))
-                        v_pll = float(np.clip(v_pll + 0.06 * err_pos, -1.5, 1.5))
-                        pos = pos + 0.45 * err_pos + n_sym + v_pll
+                        if is_rate_flip:
+                            err_pos = float(np.clip(-d_dt, -8.0, 8.0))
+                            v_pll = float(np.clip(v_pll + 0.70 * err_pos, -6.0, 6.0))
+                            pos = pos + 0.90 * err_pos + n_sym + v_pll
+                        else:
+                            err_pos = float(np.clip(-d_dt, -1.5, 1.5))
+                            v_lim = 6.0 if abs(v_pll) > 1.5 else 1.5
+                            v_pll = float(np.clip(v_pll + 0.06 * err_pos, -v_lim, v_lim))
+                            pos = pos + 0.45 * err_pos + n_sym + v_pll
                         true_i0 = float(i0_cur) - tau_ml
                         expected_i0 = float(i0_ref) + (N_TRAIN + sym_idx) * n_sym
                         t_rel = (expected_i0 + 0.5 * N_FFT) - float(chirp_idx)
-                        data_timing_pts.append((t_rel, true_i0 - expected_i0, 1.0 / max(evm_s, 1e-4)))
-                    n_L = max(evm_L, 1e-6) * float(np.mean(w_pil_L))
-                    n_R = max(evm_R, 1e-6) * float(np.mean(w_pil_R))
+                        data_timing_pts.append((t_rel, true_i0 - expected_i0, 5000.0 if wide_lock else (1.0 / max(evm_s, 1e-4))))
 
-                b_l, r_l, csi_l = qam_to_bits_soft(eq_L_c[data_local], prof.bits_per_sym, H_pow_L_data / (n_L + 1e-12))
-                b_r, r_r, csi_r = qam_to_bits_soft(eq_R_c[data_local], prof.bits_per_sym, H_pow_R_data / (n_R + 1e-12))
+                w_L_d = _freq_shaped_weights(pL_e2, evm_L, H_pow_L_data, mean_pL, is_knock)
+                w_R_d = _freq_shaped_weights(pR_e2, evm_R, H_pow_R_data, mean_pR, is_knock)
+                b_l, r_l, csi_l = qam_to_bits_soft(eq_L_c[data_local], prof.bits_per_sym, w_L_d)
+                b_r, r_r, csi_r = qam_to_bits_soft(eq_R_c[data_local], prof.bits_per_sym, w_R_d)
                 bits_out.append(np.concatenate([b_l, b_r]))
                 rel_out.append(np.concatenate([r_l, r_r]))
                 csi_out.append(np.concatenate([csi_l, csi_r]))
@@ -3611,9 +3960,9 @@ def decode_audio_to_bytes(
             ((float(i0_ref) + m * n_sym + 0.5 * N_FFT) - float(chirp_idx), -float(tau_tr_full[m]), 1.5 * w_med_tr)
             for m in range(N_TRAIN)
         ]
-        timing_pts = tr_pts + data_timing_pts
-        _, _, _, lin_res_rms, est_ppm = _fit_whittaker_warp(timing_pts, sym_step=n_sym)
-        if len(data_timing_pts) < 4 and abs(tau_step_full) > 1e-6:
+        timing_pts = tr_pts + hdr_timing_pts + data_timing_pts
+        _, _, _, lin_res_rms, est_ppm, _ = _fit_whittaker_warp(timing_pts, sym_step=n_sym, high_ppm_hint=high_ppm_hint)
+        if len(timing_pts) < 5 and abs(tau_step_full) > 1e-6:
             est_ppm = (-tau_step_full / n_sym) * 1e6
 
         sco_thresh = 1.5 if prof.bits_per_sym >= 12 else 4.0
@@ -3622,9 +3971,22 @@ def decode_audio_to_bytes(
             sco_thresh *= 1.5
             nl_thresh = 0.0015 if prof.bits_per_sym >= 16 else nl_thresh * 1.2
         if _sco_pass < 2 and prof.bits_per_sym >= 8 and (abs(est_ppm) > sco_thresh or lin_res_rms >= nl_thresh):
+            if abs(est_ppm) > 200.0 and not _coarse_done:
+                # Remove bulk >200 ppm linear drift + Range-Doppler chirp bias BEFORE fitting nonlinear warp
+                # (prevents fitting spline to ICI-biased timing points on 1000-1850 ppm links!).
+                rx_fix, new_c = _resample_sco(rx, chirp_idx, est_ppm)
+                rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
+                new_c, new_snr = _refine_chirp_local(rx_fix_m, new_c, chirp_ref, stealth=stealth)
+                return decode_audio_to_bytes(
+                    rx_fix, stealth=stealth, cal_overrides=cal_overrides,
+                    chirp_hint=(new_c, max(chirp_snr, new_snr)),
+                    _sco_ppm_applied=_sco_ppm_applied + est_ppm,
+                    _sco_pass=0, _warp_applied=False, _coarse_done=True,
+                )
             rx_fix, new_c, warp_ppm, _, used_nl = _resample_sco_warp(
                 rx, chirp_idx, timing_pts, sym_step=n_sym, fallback_ppm=est_ppm,
                 nl_floor_samples=(0.0012 if _sco_pass >= 1 else 0.0025),
+                high_ppm_hint=(high_ppm_hint or abs(est_ppm) > 200.0),
             )
             return decode_audio_to_bytes(
                 rx_fix, stealth=stealth, cal_overrides=cal_overrides,
@@ -3632,6 +3994,7 @@ def decode_audio_to_bytes(
                 _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                 _sco_pass=_sco_pass + 1,
                 _warp_applied=_warp_applied or used_nl,
+                _coarse_done=_coarse_done,
             )
 
         # Final-pass 2-Pass Weighted 2x2 MIMO DD-CE for Stereo 4K/16K/64K-QAM (keep pre-DD fallback for uncoded 64K!)
@@ -3751,16 +4114,26 @@ def decode_audio_to_bytes(
             except ValueError:
                 pass
         if rs_err is not None:
-            if _sco_pass == 0 and (abs(est_ppm) > 15.0 or lin_res_rms >= 0.02):
+            can_retry_warp = (
+                (_sco_pass == 0 and (abs(est_ppm) > 15.0 or lin_res_rms >= 0.02))
+                or (_sco_pass == 1 and (abs(est_ppm) > 2.0 or lin_res_rms >= 0.0015))
+            )
+            if can_retry_warp:
                 rx_fix, new_c, warp_ppm, _, used_nl = _resample_sco_warp(
                     rx, chirp_idx, timing_pts, sym_step=prof.n_fft + n_cp, fallback_ppm=est_ppm,
+                    nl_floor_samples=(0.0010 if _sco_pass >= 1 else 0.0025),
+                    high_ppm_hint=(high_ppm_hint or abs(est_ppm) > 200.0),
                 )
+                if abs(warp_ppm) > 250.0:
+                    rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
+                    new_c, _ = _refine_chirp_local(rx_fix_m, new_c, chirp_ref, stealth=stealth)
                 return decode_audio_to_bytes(
                     rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                     chirp_hint=(new_c, chirp_snr),
                     _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
-                    _sco_pass=1,
+                    _sco_pass=_sco_pass + 1,
                     _warp_applied=_warp_applied or used_nl,
+                    _coarse_done=_coarse_done,
                 )
             evm_fail_db = round(float(10.0 * math.log10(max(float(np.median(evm_samples)), 1e-12))), 2) if evm_samples else None
             xt_note = f" XT={xtalk_db}dB" if xtalk_db is not None else ""
@@ -3943,8 +4316,14 @@ def _resolve_sounddevice_input(device: str) -> tuple[Optional[int], str]:
     raise ValueError(f"No PortAudio input device matching {device!r}; run `speedcast_modem.py devices` to list inputs.")
 
 
-def _iter_live_chunks(device: str, backend: str, chunk_samples: int, max_seconds: float):
-    """Yield ~0.5s 48 kHz float64 mono chunks via native CoreAudio (sounddevice) or ffmpeg avfoundation."""
+def _iter_live_chunks(
+    device: str,
+    backend: str,
+    chunk_samples: int,
+    max_seconds: float,
+    ctrl: Optional[dict] = None,
+):
+    """Yield 48 kHz float64 chunks via self-healing CoreAudio (sounddevice) or ffmpeg avfoundation."""
     use_sd = False
     if backend == "sounddevice":
         use_sd = True
@@ -3966,44 +4345,93 @@ def _iter_live_chunks(device: str, backend: str, chunk_samples: int, max_seconds
 
     if use_sd:
         import sounddevice as sd
-        dev_idx, dev_name = _resolve_sounddevice_input(device)
-        devs = sd.query_devices()
-        max_ch = int(devs[dev_idx]["max_input_channels"]) if dev_idx is not None else 1
-        n_ch = 2 if max_ch >= 2 else 1
-        q: queue.Queue[np.ndarray] = queue.Queue()
-        overflows = 0
-
-        def cb(indata, frames, time_info, status):
-            nonlocal overflows
-            if status.input_overflow:
-                overflows += 1
-            if n_ch == 2:
-                q.put(indata[:, :2].astype(np.float64, copy=True))
-            else:
-                q.put(indata[:, 0].astype(np.float64, copy=True))
-
-        t_lbl = "continuous" if max_seconds <= 0 else f"timeout {max_seconds:.0f}s"
-        print(f"[live] Listening on CoreAudio/sounddevice [{dev_idx}] {dev_name!r} @ 48 kHz {n_ch}ch PCM ({t_lbl})...", file=sys.stderr, flush=True)
-        buf_parts: list[np.ndarray] = []
-        buf_len = 0
         yielded = 0
         limit_samples = int(max_seconds * FS) if max_seconds > 0 else 0
-        with sd.InputStream(device=dev_idx, samplerate=FS, channels=n_ch, dtype="float32", blocksize=1024, callback=cb):
-            while limit_samples <= 0 or yielded < limit_samples:
-                try:
-                    blk = q.get(timeout=1.0)
-                except queue.Empty:
-                    continue
-                buf_parts.append(blk)
-                buf_len += len(blk)
-                if buf_len >= chunk_samples:
-                    chunk = np.vstack(buf_parts) if n_ch == 2 else np.concatenate(buf_parts)
-                    buf_parts.clear()
-                    buf_len = 0
-                    yielded += len(chunk)
-                    if overflows > 0:
-                        print(f"[live] WARNING: CoreAudio input_overflow count={overflows}", file=sys.stderr)
-                    yield chunk
+        t_lbl = "continuous" if max_seconds <= 0 else f"timeout {max_seconds:.0f}s"
+        first_open = True
+
+        while limit_samples <= 0 or yielded < limit_samples:
+            dev_idx, dev_name = _resolve_sounddevice_input(device)
+            devs = sd.query_devices()
+            max_ch = int(devs[dev_idx]["max_input_channels"]) if dev_idx is not None else 1
+            n_ch = 2 if max_ch >= 2 else 1
+            q: queue.Queue[np.ndarray] = queue.Queue()
+            fault_state = {"count": 0, "adc_jumps": 0, "last_status": "", "prev_adc": 0.0}
+            opened_mono = time.monotonic()
+            if ctrl is not None:
+                ctrl["faults"] = 0
+                ctrl["adc_jumps"] = 0
+                ctrl["last_status"] = ""
+                ctrl["opened_at"] = opened_mono
+                ctrl["reopen_reason"] = None
+                ctrl["stream_reopened"] = not first_open
+
+            def cb(indata, frames, time_info, status):
+                if status:
+                    fault_state["count"] += 1
+                    fault_state["last_status"] = str(status).strip()
+                adc_t = float(getattr(time_info, "inputBufferAdcTime", 0.0) or 0.0)
+                if adc_t > 0.0:
+                    prev = fault_state["prev_adc"]
+                    if prev > 0.0 and abs((adc_t - prev) - (frames / FS)) > 0.025:
+                        fault_state["adc_jumps"] += 1
+                    fault_state["prev_adc"] = adc_t
+                if n_ch == 2:
+                    q.put(indata[:, :2].astype(np.float64, copy=True))
+                else:
+                    q.put(indata[:, 0].astype(np.float64, copy=True))
+
+            if first_open:
+                print(
+                    f"[live] Listening on CoreAudio/sounddevice [{dev_idx}] {dev_name!r} @ 48 kHz {n_ch}ch PCM ({t_lbl})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                first_open = False
+            buf_parts: list[np.ndarray] = []
+            buf_len = 0
+            empty_timeouts = 0
+            reopen_reason: Optional[str] = None
+            with sd.InputStream(device=dev_idx, samplerate=FS, channels=n_ch, dtype="float32", blocksize=1024, callback=cb):
+                while limit_samples <= 0 or yielded < limit_samples:
+                    try:
+                        blk = q.get(timeout=1.0)
+                        empty_timeouts = 0
+                    except queue.Empty:
+                        empty_timeouts += 1
+                        if empty_timeouts >= 3 and max_seconds <= 0:
+                            reopen_reason = "CoreAudio callback stall (3s)"
+                            break
+                        continue
+                    buf_parts.append(blk)
+                    buf_len += len(blk)
+                    if buf_len >= chunk_samples:
+                        chunk = np.vstack(buf_parts) if n_ch == 2 else np.concatenate(buf_parts)
+                        buf_parts.clear()
+                        buf_len = 0
+                        yielded += len(chunk)
+                        if ctrl is not None:
+                            ctrl["faults"] = fault_state["count"]
+                            ctrl["adc_jumps"] = fault_state["adc_jumps"]
+                            ctrl["last_status"] = fault_state["last_status"]
+                            ctrl["stream_age_s"] = time.monotonic() - opened_mono
+                        elif fault_state["count"] > 0:
+                            print(
+                                f"[live] WARNING: CoreAudio status={fault_state['last_status']!r} count={fault_state['count']}",
+                                file=sys.stderr,
+                            )
+                            fault_state["count"] = 0
+                        yield chunk
+                        if ctrl is not None and ctrl.get("reopen_reason"):
+                            reopen_reason = str(ctrl["reopen_reason"])
+                            ctrl["reopen_reason"] = None
+                            break
+            if reopen_reason is not None and max_seconds <= 0:
+                ts_r = time.strftime("%H:%M:%S")
+                print(f"[{ts_r}] [live] Refreshing CoreAudio stream ({reopen_reason})...", file=sys.stderr, flush=True)
+                time.sleep(0.02)
+                continue
+            break
         return
 
     if shutil.which("ffmpeg") is None:
@@ -4061,10 +4489,12 @@ def listen_daemon_mac_b(
     max_bytes = max(1, int(max_clip_kb)) * 1024
     # 64 ms chunks (3 CoreAudio callbacks) cut chirp-lock and packet-tail latency by ~7.8x vs 500 ms.
     chunk_samples = 3072
+    scan_keep = int(1.2 * FS)
     chirp_ref = _build_chirp(15200.0, 19500.0) if stealth else _build_chirp(CHIRP_F0, CHIRP_F1)
     chirp_analytic = signal.hilbert(chirp_ref)
     chirp_norm = float(np.linalg.norm(chirp_ref)) + 1e-12
-    ring: Optional[np.ndarray] = None
+    ring_buf: Optional[np.ndarray] = None
+    ring_fill = 0
     locked = False
     locked_chunks: list[np.ndarray] = []
     locked_len = 0
@@ -4072,11 +4502,47 @@ def listen_daemon_mac_b(
     chirp_snr = 0.0
     target_samples: Optional[int] = None
     rx_count = 0
+    consec_fails = 0
+    last_active_mono = time.monotonic()
     last_clip_sha: Optional[str] = None
     last_clip_ts = 0.0
+    stream_ctrl: dict = {"faults": 0, "adc_jumps": 0, "last_status": "", "stream_age_s": 0.0, "reopen_reason": None, "stream_reopened": False}
 
     def _cat(arrs: list[np.ndarray]) -> np.ndarray:
         return np.vstack(arrs) if arrs[0].ndim == 2 else np.concatenate(arrs)
+
+    def _ring_reset(tail_arr: Optional[np.ndarray] = None) -> None:
+        nonlocal ring_buf, ring_fill
+        if tail_arr is None or len(tail_arr) == 0:
+            ring_fill = 0
+            return
+        t_cut = tail_arr[-scan_keep:]
+        shape = (scan_keep, t_cut.shape[1]) if t_cut.ndim == 2 else (scan_keep,)
+        if ring_buf is None or ring_buf.shape != shape:
+            ring_buf = np.zeros(shape, dtype=np.float64)
+        n_t = len(t_cut)
+        ring_buf[:n_t] = t_cut
+        ring_fill = n_t
+
+    def _ring_append(x_arr: np.ndarray) -> np.ndarray:
+        nonlocal ring_buf, ring_fill
+        shape = (scan_keep, x_arr.shape[1]) if x_arr.ndim == 2 else (scan_keep,)
+        if ring_buf is None or ring_buf.shape != shape:
+            ring_buf = np.zeros(shape, dtype=np.float64)
+            ring_fill = 0
+        n_x = len(x_arr)
+        if n_x >= scan_keep:
+            ring_buf[:] = x_arr[-scan_keep:]
+            ring_fill = scan_keep
+        elif ring_fill + n_x <= scan_keep:
+            ring_buf[ring_fill : ring_fill + n_x] = x_arr
+            ring_fill += n_x
+        else:
+            keep_old = scan_keep - n_x
+            ring_buf[:keep_old] = ring_buf[ring_fill - keep_old : ring_fill]
+            ring_buf[keep_old:] = x_arr
+            ring_fill = scan_keep
+        return ring_buf[:ring_fill]
 
     print(
         f"[listen] Ready (clip-only RAM pbcopy, zero disk writes, max={max_clip_kb} KB; Ctrl+C to stop)",
@@ -4084,14 +4550,35 @@ def listen_daemon_mac_b(
         flush=True,
     )
     try:
-        for x in _iter_live_chunks(device, backend, chunk_samples, max_seconds=0.0):
+        for x in _iter_live_chunks(device, backend, chunk_samples, max_seconds=0.0, ctrl=stream_ctrl):
+            if stream_ctrl.get("stream_reopened"):
+                stream_ctrl["stream_reopened"] = False
+                locked = False
+                _ring_reset(None)
+                last_active_mono = time.monotonic()
+
             if not locked:
-                scan_keep = int(1.2 * FS)
-                ring = x[-scan_keep:] if ring is None else _cat([ring, x])[-scan_keep:]
+                ring = _ring_append(x)
+                # Fast idle energy gate: near-0% CPU when cable is silent, zero latency loss on signal!
+                x_peak = float(np.max(np.abs(x)))
+                now_m = time.monotonic()
+                if x_peak >= 1e-3:
+                    last_active_mono = now_m
+                else:
+                    # Self-healing CoreAudio stream supervision strictly during quiet idle windows
+                    # (~25 ms reopen << 500 ms cold wake tone, zero chance of clipping any live packet!).
+                    if stream_ctrl["faults"] > 0 or stream_ctrl["adc_jumps"] > 0:
+                        detail = stream_ctrl["last_status"] or f"adc_jumps={stream_ctrl['adc_jumps']}"
+                        stream_ctrl["reopen_reason"] = f"CoreAudio fault: {detail}"
+                        _ring_reset(None)
+                        continue
+                    if stream_ctrl["stream_age_s"] >= 300.0 and (now_m - last_active_mono) >= 30.0:
+                        stream_ctrl["reopen_reason"] = "5-min idle stream health refresh"
+                        _ring_reset(None)
+                        continue
                 if len(ring) < CHIRP_LEN + 4096:
                     continue
                 ring_mono = ring.mean(axis=1) if ring.ndim == 2 else ring
-                # Fast idle energy gate: near-0% CPU when cable is silent, zero latency loss on signal!
                 if float(np.max(np.abs(ring_mono[-(CHIRP_LEN + chunk_samples + 512) :]))) < 1e-3:
                     continue
                 c_idx, snr = _find_chirp_start(ring_mono, chirp_ref, stealth=stealth)
@@ -4114,6 +4601,7 @@ def listen_daemon_mac_b(
 
             locked_chunks.append(x)
             locked_len += len(x)
+            last_active_mono = time.monotonic()
 
             # Probe header early (~320 ms covers chirp + 4 train + hdr for CP<=256; retries cleanly up to 2.5 s)
             if target_samples is None and (locked_len - chirp_rel_idx) >= int(0.32 * FS):
@@ -4128,9 +4616,13 @@ def listen_daemon_mac_b(
                     hdr_err = e
                 if target_samples is None and (locked_len - chirp_rel_idx) >= int(2.5 * FS):
                     ts = time.strftime("%H:%M:%S")
+                    consec_fails += 1
                     print(f"[{ts}] HDR FAIL (chirp SNR={chirp_snr:.1f}): {hdr_err}", file=sys.stderr, flush=True)
                     locked = False
-                    ring = None
+                    _ring_reset(None)
+                    if consec_fails >= 2:
+                        consec_fails = 0
+                        stream_ctrl["reopen_reason"] = "2 consecutive HDR/decode failures"
                     continue
 
             if target_samples is not None and locked_len >= target_samples:
@@ -4141,6 +4633,7 @@ def listen_daemon_mac_b(
                     payload, stats = decode_audio_to_bytes(
                         buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr)
                     )
+                    consec_fails = 0
                     raw_name = stats.get("filename") or ""
                     is_ping_envelope = raw_name == "__ping__.txt" or (
                         not raw_name and payload.startswith(b"WIRECAST_PING|")
@@ -4161,19 +4654,21 @@ def listen_daemon_mac_b(
                         except Exception:
                             pass
                         xt_part = f" · XT {stats['crosstalk_db']} dB" if stats["crosstalk_db"] is not None else ""
+                        ppm_val = float(stats.get("est_clock_drift_ppm", 0.0))
+                        ppm_part = f" · ppm {ppm_val:+.1f}" + (" (HIGH DRIFT — use 1K-QAM)" if abs(ppm_val) > 200.0 else "")
                         vol_part = f" · Vol {kv['vol']}" if "vol" in kv else ""
                         route_part = f" · {kv['route']}" if "route" in kv else ""
                         max_s = f"(max={stats['max_rs_cw_errs']}/{stats['rs_max_t']})" if "max_rs_cw_errs" in stats else ""
                         print(
                             f"[{ts}] PING OK · {rms_db:.1f} dBFS ({zone_lbl}) · "
-                            f"EVM {stats['pilot_evm_db']} dB{xt_part} · "
+                            f"EVM {stats['pilot_evm_db']} dB{xt_part}{ppm_part} · "
                             f"RS {stats['payload_rs_corrected_bytes']}/{stats['payload_rs_erasures_declared']}{max_s}"
                             f"{vol_part}{route_part} [{stats['profile']}]",
                             flush=True,
                         )
                         tail = buf[target_samples:]
                         locked = False
-                        ring = tail[-int(1.2 * FS) :] if len(tail) > 0 else None
+                        _ring_reset(tail)
                         continue
 
                     if len(payload) > max_bytes:
@@ -4206,11 +4701,15 @@ def listen_daemon_mac_b(
                         flush=True,
                     )
                 except Exception as e:
+                    consec_fails += 1
                     print(f"[{ts}] FAIL/REJECT #{rx_count}: {e}", file=sys.stderr, flush=True)
+                    if consec_fails >= 2:
+                        consec_fails = 0
+                        stream_ctrl["reopen_reason"] = "2 consecutive decode failures"
                 # Keep trailing tail samples beyond this packet in case a second packet starts immediately!
                 tail = buf[target_samples:]
                 locked = False
-                ring = tail[-int(1.2 * FS) :] if len(tail) > 0 else None
+                _ring_reset(None if stream_ctrl.get("reopen_reason") else tail)
     except KeyboardInterrupt:
         print(f"\n[listen] Stopped after {rx_count} packet(s).", file=sys.stderr)
 
@@ -4388,6 +4887,9 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
         ("PAS-4M +3x180ms Dual -51dB",  "pas-4m",     64.0,   +19.0, -4.0, False, None, True),
         ("PAS-Turbo +200ms Row87 1/f",  "pas-turbo",  64.5,   +19.0, -3.0, False, None, True),
         ("PAS-Turbo +3x180ms Dual-51d", "pas-turbo",  64.5,   +19.0, -4.0, False, None, True),
+        ("1024-QAM +2800ppm +DPLL",     "linein-max", 45.0, +2800.0, -1.0, False, None, True),
+        ("4096-QAM +3000ppm CP=32",     "linein-4k",  55.0, +3000.0,  0.0, False, None, True),
+        ("16384-QAM +3000ppm CP=32",    "linein-16k", 64.0, +3000.0,  0.0, False, None, True),
     ]
 
     header_fmt = "{:<15} {:<28} {:<11} {:>6} {:>7} {:>9} {:>10} {:>7} {:>5} {:>8}"
@@ -4401,7 +4903,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
 
     for s_idx, (sname, payload) in enumerate(strata):
         for sc_idx, (sc_name, prof, snr_db, ppm, drive, knock, cal_ov, is_st) in enumerate(scenarios):
-            if not sname.startswith("S2_") and sc_idx in (0, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30):
+            if not sname.startswith("S2_") and sc_idx in (0, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33):
                 continue
             total += 1
             n_cp_tx = PROFILE_DEFAULT_CP.get(prof, DEFAULT_N_CP)
