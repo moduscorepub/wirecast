@@ -1,13 +1,17 @@
 // pas_ldpc_sf3.c (KT_SF3) — Quad-Slot QC-LDPC (4M / 16M / 64M / 256M-QAM) + <=128-Bucket Prefix-CCDM
 //                           + Exact FP64-Inner-Metric Log-MAP BICM-ID Demapper + Exact phi(x) Layered Sum-Product BP
+//                           + Thread-Safe Batch pthread CW-Parallel Decoders
 // Zero external dependencies; compiles cleanly under -Wall -Wextra -Werror:
 //   clang -O3 -mcpu=native -Wall -Wextra -Werror -fno-math-errno -fno-trapping-math \
-//         -shared -fPIC pas_ldpc_sf3.c -o libpas_ldpc_sf3.dylib -lm
+//         -shared -fPIC pas_ldpc.c -o libpas_ldpc.dylib -lm -lpthread
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 
 #define MB 8
 #define MAX_Z_LIFT 1024
@@ -28,10 +32,9 @@
 
 static double g_jac_lut[JAC_N + 1];
 static float g_phi_lut[PHI_LUT_LEN];
-static int g_luts_ready = 0;
+static pthread_once_t g_luts_once = PTHREAD_ONCE_INIT;
 
-static void init_math_luts(void) {
-    if (g_luts_ready) return;
+static void init_math_luts_impl(void) {
     for (int i = 0; i <= JAC_N; i++) {
         double d = ((double)i * JAC_MAX) / (double)JAC_N;
         g_jac_lut[i] = log1p(exp(-d));
@@ -46,7 +49,10 @@ static void init_math_luts(void) {
         else                val = -log(tanh(0.5 * x));
         g_phi_lut[idx] = (float)val;
     }
-    g_luts_ready = 1;
+}
+
+static void init_math_luts(void) {
+    pthread_once(&g_luts_once, init_math_luts_impl);
 }
 
 static inline double jac_add_d(double a, double b) {
@@ -238,9 +244,7 @@ void ldpc_encode(const uint8_t *sys_bits, uint8_t *parity_bits) {
     ldpc_encode_slot(0, sys_bits, parity_bits);
 }
 
-int32_t ldpc_syndrome_weight_slot(int32_t slot, const uint8_t *hard_bits) {
-    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -1;
-    const QCContext *qc = &g_qc[slot];
+static int32_t ldpc_syndrome_weight_qc(const QCContext *qc, const uint8_t *hard_bits) {
     const int32_t Z = qc->z_lift;
     int32_t fails = 0;
     uint8_t syn[MAX_Z_LIFT];
@@ -258,6 +262,11 @@ int32_t ldpc_syndrome_weight_slot(int32_t slot, const uint8_t *hard_bits) {
         for (int j = 0; j < Z; j++) fails += (syn[j] & 1u);
     }
     return fails;
+}
+
+int32_t ldpc_syndrome_weight_slot(int32_t slot, const uint8_t *hard_bits) {
+    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -1;
+    return ldpc_syndrome_weight_qc(&g_qc[slot], hard_bits);
 }
 
 static int32_t ldpc_syndrome_nonzero_slot(const QCContext *qc, const uint8_t *hard_bits) {
@@ -291,15 +300,14 @@ int32_t ldpc_get_post_slot(int32_t slot, float *post_out) {
     return g_qc[slot].n_code;
 }
 
-// Layered Normalized Min-Sum Soft-LDPC Decoder (v0.8 compatible fast path, contiguous r_msg)
-int32_t ldpc_decode_nms_slot(int32_t slot, const float *llr_in, uint8_t *hard_out, int32_t max_iter, float alpha) {
-    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -99999;
-    QCContext *qc = &g_qc[slot];
+// Pure thread-safe Layered Normalized Min-Sum Soft-LDPC core (caller owns L and r_msg scratch)
+static int32_t ldpc_decode_nms_core(
+    const QCContext *qc, const float *llr_in, uint8_t *hard_out,
+    float *L, float *r_msg, int32_t max_iter, float alpha
+) {
     const int32_t Z = qc->z_lift;
     const int32_t n_code = qc->n_code;
 
-    float *L = qc->L_buf;
-    float *r_msg = qc->r_msg;
     for (int i = 0; i < n_code; i++) {
         float v = llr_in[i];
         if (isnan(v)) v = 0.0f;
@@ -311,6 +319,7 @@ int32_t ldpc_decode_nms_slot(int32_t slot, const float *llr_in, uint8_t *hard_ou
 
     for (int i = 0; i < n_code; i++) hard_out[i] = (L[i] < 0.0f) ? 1 : 0;
     if (!ldpc_syndrome_nonzero_slot(qc, hard_out)) return 1;
+    if (max_iter <= 0) return -ldpc_syndrome_weight_qc(qc, hard_out);
 
     int32_t result = -1;
     for (int it = 1; it <= max_iter; it++) {
@@ -369,27 +378,32 @@ int32_t ldpc_decode_nms_slot(int32_t slot, const float *llr_in, uint8_t *hard_ou
 
         for (int i = 0; i < n_code; i++) hard_out[i] = (L[i] < 0.0f) ? 1 : 0;
         if (!ldpc_syndrome_nonzero_slot(qc, hard_out)) { result = it; break; }
-        if (it == max_iter) result = -ldpc_syndrome_weight_slot(slot, hard_out);
+        if (it == max_iter) result = -ldpc_syndrome_weight_qc(qc, hard_out);
     }
     return result;
+}
+
+// Layered Normalized Min-Sum Soft-LDPC Decoder (v0.8 compatible fast path, contiguous r_msg)
+int32_t ldpc_decode_nms_slot(int32_t slot, const float *llr_in, uint8_t *hard_out, int32_t max_iter, float alpha) {
+    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -99999;
+    QCContext *qc = &g_qc[slot];
+    return ldpc_decode_nms_core(qc, llr_in, hard_out, qc->L_buf, qc->r_msg, max_iter, alpha);
 }
 
 int32_t ldpc_decode_nms(const float *llr_in, uint8_t *hard_out, int32_t max_iter, float alpha) {
     return ldpc_decode_nms_slot(0, llr_in, hard_out, max_iter, alpha);
 }
 
-// Exact Layered Sum-Product (Box-Plus phi(x)) Soft-LDPC Decoder (~0.3-0.5 dB closer to Shannon than NMS!)
+// Pure thread-safe Exact Layered Sum-Product (Box-Plus phi(x)) core (caller owns L and r_msg scratch)
 // Erasure-safe & FP32-cancellation-free: tracks max_phi separately + accumulates remaining edges in FP64.
-int32_t ldpc_decode_sp_slot(int32_t slot, const float *llr_in, uint8_t *hard_out, int32_t max_iter, float damp) {
-    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -99999;
-    init_math_luts();
-    QCContext *qc = &g_qc[slot];
+static int32_t ldpc_decode_sp_core(
+    const QCContext *qc, const float *llr_in, uint8_t *hard_out,
+    float *L, float *r_msg, int32_t max_iter, float damp
+) {
     const int32_t Z = qc->z_lift;
     const int32_t n_code = qc->n_code;
     const int use_damp = (damp < 0.9999f) ? 1 : 0;
 
-    float *L = qc->L_buf;
-    float *r_msg = qc->r_msg;
     for (int i = 0; i < n_code; i++) {
         float v = llr_in[i];
         if (isnan(v)) v = 0.0f;
@@ -401,6 +415,7 @@ int32_t ldpc_decode_sp_slot(int32_t slot, const float *llr_in, uint8_t *hard_out
 
     for (int i = 0; i < n_code; i++) hard_out[i] = (L[i] < 0.0f) ? 1 : 0;
     if (!ldpc_syndrome_nonzero_slot(qc, hard_out)) return 1;
+    if (max_iter <= 0) return -ldpc_syndrome_weight_qc(qc, hard_out);
 
     int32_t result = -1;
     for (int it = 1; it <= max_iter; it++) {
@@ -488,9 +503,17 @@ int32_t ldpc_decode_sp_slot(int32_t slot, const float *llr_in, uint8_t *hard_out
 
         for (int i = 0; i < n_code; i++) hard_out[i] = (L[i] < 0.0f) ? 1 : 0;
         if (!ldpc_syndrome_nonzero_slot(qc, hard_out)) { result = it; break; }
-        if (it == max_iter) result = -ldpc_syndrome_weight_slot(slot, hard_out);
+        if (it == max_iter) result = -ldpc_syndrome_weight_qc(qc, hard_out);
     }
     return result;
+}
+
+// Exact Layered Sum-Product (Box-Plus phi(x)) Soft-LDPC Decoder (~0.3-0.5 dB closer to Shannon than NMS!)
+int32_t ldpc_decode_sp_slot(int32_t slot, const float *llr_in, uint8_t *hard_out, int32_t max_iter, float damp) {
+    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot]) return -99999;
+    init_math_luts();
+    QCContext *qc = &g_qc[slot];
+    return ldpc_decode_sp_core(qc, llr_in, hard_out, qc->L_buf, qc->r_msg, max_iter, damp);
 }
 
 // -----------------------------------------------------------------------------
@@ -889,4 +912,457 @@ void pam16384_demap_llr(const float *y_norm, const float *sigma2,
 void pam16384_hard_slice(const float *y_norm, const float *d_scale, const uint8_t *band_id,
                          const float *log_prior_bands, int32_t lsb_bits, int32_t n_syms, float *x_hat) {
     pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, 13, lsb_bits, n_syms, x_hat);
+}
+
+// -----------------------------------------------------------------------------
+// Thread-Safe Batch pthread CW-Parallel LDPC & Fused Demap+BICM-ID Decoders
+// Zero shared mutable state across threads: strictly per-thread L_buf / r_msg / llr / ext.
+// Dynamic work-stealing via C11 atomic_fetch_add eliminates tail stragglers on mixed easy/hard CWs.
+// -----------------------------------------------------------------------------
+static int32_t resolve_batch_threads(int32_t req_threads, int32_t n_active) {
+    if (n_active <= 1) return 1;
+    int32_t nt = req_threads;
+    if (nt <= 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu < 1) ncpu = 4;
+        if (ncpu > 16) ncpu = 16;
+        nt = (int32_t)ncpu;
+    }
+    if (nt > 32) nt = 32;
+    if (nt > n_active) nt = n_active;
+    if (nt < 1) nt = 1;
+    return nt;
+}
+
+typedef struct {
+    const QCContext *qc;
+    const int32_t *active_cws;
+    int32_t n_active;
+    _Atomic int32_t next_idx;
+    const float *llr_batch;
+    uint8_t *hard_batch;
+    float *post_batch;
+    int32_t *status_out;
+    int32_t max_iter;
+    float param;
+    int32_t use_sp;
+} LdpcBatchShared;
+
+typedef struct {
+    LdpcBatchShared *shared;
+    float *L_buf;
+    float *r_msg;
+    int32_t ok_cnt;
+    uint8_t _pad[64];
+} LdpcBatchWorker;
+
+static void *ldpc_batch_worker_fn(void *arg) {
+    LdpcBatchWorker *w = (LdpcBatchWorker *)arg;
+    LdpcBatchShared *sh = w->shared;
+    const QCContext *qc = sh->qc;
+    const size_t n_code = (size_t)qc->n_code;
+    int32_t ok = 0;
+
+    for (;;) {
+        int32_t pos = atomic_fetch_add_explicit(&sh->next_idx, 1, memory_order_relaxed);
+        if (pos >= sh->n_active) break;
+        int32_t cw = sh->active_cws[pos];
+        const float *llr_in = sh->llr_batch + (size_t)cw * n_code;
+        uint8_t *hard_out = sh->hard_batch + (size_t)cw * n_code;
+        int32_t st = sh->use_sp
+            ? ldpc_decode_sp_core(qc, llr_in, hard_out, w->L_buf, w->r_msg, sh->max_iter, sh->param)
+            : ldpc_decode_nms_core(qc, llr_in, hard_out, w->L_buf, w->r_msg, sh->max_iter, sh->param);
+        sh->status_out[cw] = st;
+        if (sh->post_batch != NULL) {
+            memcpy(sh->post_batch + (size_t)cw * n_code, w->L_buf, n_code * sizeof(float));
+        }
+        if (st > 0) ok++;
+    }
+    w->ok_cnt = ok;
+    return NULL;
+}
+
+static int32_t ldpc_decode_llr_batch_impl(
+    int32_t slot, int32_t n_cws, const float *llr_batch, uint8_t *hard_batch,
+    float *post_batch, int32_t *status_out, const uint8_t *skip_mask,
+    int32_t max_iter, float param, int32_t use_sp, int32_t n_threads
+) {
+    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot] || n_cws < 0) return -1;
+    if (n_cws == 0) return 0;
+    if (!llr_batch || !hard_batch || !status_out) return -1;
+    init_math_luts();
+
+    const QCContext *qc = &g_qc[slot];
+    int32_t *active_cws = (int32_t *)malloc((size_t)n_cws * sizeof(int32_t));
+    if (!active_cws) return -1;
+    int32_t n_active = 0;
+    for (int32_t ci = 0; ci < n_cws; ci++) {
+        if (!skip_mask || skip_mask[ci] == 0) {
+            active_cws[n_active++] = ci;
+        }
+    }
+    if (n_active == 0) {
+        free(active_cws);
+        return 0;
+    }
+
+    int32_t nt = resolve_batch_threads(n_threads, n_active);
+    LdpcBatchShared shared;
+    shared.qc = qc;
+    shared.active_cws = active_cws;
+    shared.n_active = n_active;
+    atomic_init(&shared.next_idx, 0);
+    shared.llr_batch = llr_batch;
+    shared.hard_batch = hard_batch;
+    shared.post_batch = post_batch;
+    shared.status_out = status_out;
+    shared.max_iter = max_iter;
+    shared.param = param;
+    shared.use_sp = use_sp;
+
+    LdpcBatchWorker *workers = (LdpcBatchWorker *)calloc((size_t)nt, sizeof(LdpcBatchWorker));
+    if (!workers) {
+        free(active_cws);
+        return -1;
+    }
+
+    int alloc_ok = 1;
+    for (int32_t t = 0; t < nt; t++) {
+        workers[t].shared = &shared;
+        workers[t].L_buf = (float *)malloc((size_t)qc->n_code * sizeof(float));
+        workers[t].r_msg = (float *)malloc((size_t)qc->total_edges * sizeof(float));
+        if (!workers[t].L_buf || !workers[t].r_msg) {
+            alloc_ok = 0;
+            break;
+        }
+    }
+    if (!alloc_ok) {
+        for (int32_t t = 0; t < nt; t++) {
+            free(workers[t].L_buf);
+            free(workers[t].r_msg);
+        }
+        free(workers);
+        free(active_cws);
+        return -1;
+    }
+
+    if (nt == 1) {
+        ldpc_batch_worker_fn(&workers[0]);
+    } else {
+        pthread_t threads[32];
+        int32_t spawned = 0;
+        for (int32_t t = 1; t < nt; t++) {
+            if (pthread_create(&threads[t], NULL, ldpc_batch_worker_fn, &workers[t]) == 0) {
+                spawned++;
+            } else {
+                break;
+            }
+        }
+        ldpc_batch_worker_fn(&workers[0]);
+        for (int32_t t = 1; t <= spawned; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+
+    int32_t total_ok = 0;
+    for (int32_t t = 0; t < nt; t++) {
+        total_ok += workers[t].ok_cnt;
+        free(workers[t].L_buf);
+        free(workers[t].r_msg);
+    }
+    free(workers);
+    free(active_cws);
+    return total_ok;
+}
+
+int32_t ldpc_decode_nms_batch_slot(
+    int32_t slot, int32_t n_cws, const float *llr_batch, uint8_t *hard_batch,
+    int32_t *status_out, const uint8_t *skip_mask, int32_t max_iter, float alpha, int32_t n_threads
+) {
+    return ldpc_decode_llr_batch_impl(
+        slot, n_cws, llr_batch, hard_batch, NULL, status_out, skip_mask, max_iter, alpha, 0, n_threads
+    );
+}
+
+int32_t ldpc_decode_sp_batch_slot(
+    int32_t slot, int32_t n_cws, const float *llr_batch, uint8_t *hard_batch,
+    float *post_batch, int32_t *status_out, const uint8_t *skip_mask,
+    int32_t max_iter, float damp, int32_t n_threads
+) {
+    return ldpc_decode_llr_batch_impl(
+        slot, n_cws, llr_batch, hard_batch, post_batch, status_out, skip_mask, max_iter, damp, 1, n_threads
+    );
+}
+
+typedef struct {
+    const QCContext *qc;
+    const int32_t *active_cws;
+    int32_t n_active;
+    _Atomic int32_t next_idx;
+    const float *y_batch;
+    const float *sigma2_batch;
+    const float *d_scale;
+    const uint8_t *band_id;
+    const float *log_prior_bands;
+    int32_t amp_bits;
+    int32_t lsb_bits;
+    int32_t bit_plane;
+    int32_t exact_logmap;
+    int32_t use_sp;
+    int32_t bicm_passes;
+    int32_t max_iter;
+    float param;
+    uint8_t *hard_batch;
+    int32_t *status_out;
+    float *mean_post_conf_out;
+} BicmBatchShared;
+
+typedef struct {
+    BicmBatchShared *shared;
+    float *L_buf;
+    float *r_msg;
+    float *llr_buf;
+    float *llr_ldpc_buf;
+    float *ext_buf;
+    int32_t ok_cnt;
+    uint8_t _pad[64];
+} BicmBatchWorker;
+
+static inline void transpose_llr_to_bitplane(
+    const float *llr, float *llr_ldpc, int32_t m_code, int32_t amp_bits, int32_t k_code
+) {
+    for (int32_t s = 0; s < m_code; s++) {
+        const float *src = llr + (size_t)s * (size_t)amp_bits;
+        for (int32_t p = 0; p < amp_bits; p++) {
+            llr_ldpc[(size_t)p * (size_t)m_code + (size_t)s] = src[amp_bits - 1 - p];
+        }
+    }
+    memcpy(llr_ldpc + k_code, llr + k_code, (size_t)m_code * sizeof(float));
+}
+
+static void *bicm_batch_worker_fn(void *arg) {
+    BicmBatchWorker *w = (BicmBatchWorker *)arg;
+    BicmBatchShared *sh = w->shared;
+    const QCContext *qc = sh->qc;
+    const int32_t m_code = qc->m_code;
+    const int32_t k_code = qc->k_code;
+    const int32_t n_code = qc->n_code;
+    const int32_t amp_bits = sh->amp_bits;
+    const int32_t lsb_bits = sh->lsb_bits;
+    const int32_t bit_plane = sh->bit_plane;
+    const int32_t exact_logmap = sh->exact_logmap;
+    const int32_t use_sp = sh->use_sp;
+    const int32_t bicm_passes = sh->bicm_passes;
+    const int32_t max_iter = sh->max_iter;
+    const float param = sh->param;
+    const int32_t p1_it = (bicm_passes >= 2) ? ((max_iter / 2 > 12) ? (max_iter / 2) : 12) : max_iter;
+
+    float *L = w->L_buf;
+    float *r_msg = w->r_msg;
+    float *llr = w->llr_buf;
+    float *llr_ldpc = bit_plane ? w->llr_ldpc_buf : w->llr_buf;
+    float *ext = w->ext_buf;
+    int32_t ok = 0;
+
+    for (;;) {
+        int32_t pos = atomic_fetch_add_explicit(&sh->next_idx, 1, memory_order_relaxed);
+        if (pos >= sh->n_active) break;
+        int32_t cw = sh->active_cws[pos];
+
+        const float *y_cw = sh->y_batch + (size_t)cw * (size_t)m_code;
+        const float *s2_cw = sh->sigma2_batch + (size_t)cw * (size_t)m_code;
+        uint8_t *hard_cw = sh->hard_batch + (size_t)cw * (size_t)n_code;
+
+        // Pass 1: Exact FP64-inner Log-MAP demap -> optional bit-plane transpose -> SP-BP / NMS
+        pam_demap_logmap_bicm_lsb(
+            y_cw, s2_cw, sh->d_scale, sh->band_id, sh->log_prior_bands, NULL,
+            amp_bits, lsb_bits, m_code, exact_logmap, llr
+        );
+        if (bit_plane) {
+            transpose_llr_to_bitplane(llr, llr_ldpc, m_code, amp_bits, k_code);
+        }
+        int32_t st = use_sp
+            ? ldpc_decode_sp_core(qc, llr_ldpc, hard_cw, L, r_msg, p1_it, param)
+            : ldpc_decode_nms_core(qc, llr_ldpc, hard_cw, L, r_msg, p1_it, param);
+
+        // Optional Pass 2+: BICM-ID turbo feedback (fires ONLY if Pass 1 failed -> 0 overhead when clean!)
+        for (int32_t pass = 1; pass < bicm_passes && st <= 0; pass++) {
+            if (bit_plane) {
+                for (int32_t s = 0; s < m_code; s++) {
+                    float *dst = ext + (size_t)s * (size_t)amp_bits;
+                    for (int32_t b = 0; b < amp_bits; b++) {
+                        size_t idx = (size_t)(amp_bits - 1 - b) * (size_t)m_code + (size_t)s;
+                        double ev = (double)(L[idx] - llr_ldpc[idx]) * 0.70;
+                        if (ev > 14.0) ev = 14.0;
+                        else if (ev < -14.0) ev = -14.0;
+                        dst[b] = (float)ev;
+                    }
+                }
+                for (int32_t s = 0; s < m_code; s++) {
+                    size_t idx = (size_t)k_code + (size_t)s;
+                    double ev = (double)(L[idx] - llr_ldpc[idx]) * 0.70;
+                    if (ev > 14.0) ev = 14.0;
+                    else if (ev < -14.0) ev = -14.0;
+                    ext[idx] = (float)ev;
+                }
+            } else {
+                for (int32_t i = 0; i < n_code; i++) {
+                    double ev = (double)(L[i] - llr[i]) * 0.70;
+                    if (ev > 14.0) ev = 14.0;
+                    else if (ev < -14.0) ev = -14.0;
+                    ext[i] = (float)ev;
+                }
+            }
+            pam_demap_logmap_bicm_lsb(
+                y_cw, s2_cw, sh->d_scale, sh->band_id, sh->log_prior_bands, ext,
+                amp_bits, lsb_bits, m_code, exact_logmap, llr
+            );
+            if (bit_plane) {
+                transpose_llr_to_bitplane(llr, llr_ldpc, m_code, amp_bits, k_code);
+            }
+            st = use_sp
+                ? ldpc_decode_sp_core(qc, llr_ldpc, hard_cw, L, r_msg, max_iter, param)
+                : ldpc_decode_nms_core(qc, llr_ldpc, hard_cw, L, r_msg, max_iter, param);
+            if (st > 0) st += p1_it;
+        }
+
+        sh->status_out[cw] = st;
+        if (st > 0) ok++;
+        if (sh->mean_post_conf_out != NULL) {
+            if (st > 0) {
+                double sum_abs = 0.0;
+                for (int32_t i = 0; i < n_code; i++) sum_abs += fabs((double)L[i]);
+                sh->mean_post_conf_out[cw] = (float)(sum_abs / (double)n_code);
+            } else {
+                sh->mean_post_conf_out[cw] = 0.0f;
+            }
+        }
+    }
+
+    w->ok_cnt = ok;
+    return NULL;
+}
+
+int32_t ldpc_decode_sp_bicm_batch_slot(
+    int32_t slot, int32_t n_cws,
+    const float *y_batch, const float *sigma2_batch,
+    const float *d_scale, const uint8_t *band_id, const float *log_prior_bands,
+    int32_t amp_bits, int32_t lsb_bits, int32_t bit_plane, int32_t exact_logmap,
+    int32_t use_sp, int32_t bicm_passes, int32_t max_iter, float param,
+    const uint8_t *skip_mask, int32_t n_threads,
+    uint8_t *hard_batch, int32_t *status_out, float *mean_post_conf_out
+) {
+    if (slot < 0 || slot >= MAX_SLOTS || !g_qc_ready[slot] || n_cws < 0) return -1;
+    if (n_cws == 0) return 0;
+    if (!y_batch || !sigma2_batch || !d_scale || !band_id || !log_prior_bands || !hard_batch || !status_out) return -1;
+    if (amp_bits < 10 || amp_bits > 13 || lsb_bits < 5 || lsb_bits > 8 || bicm_passes < 1) return -1;
+    const int32_t msb_bits = amp_bits - lsb_bits;
+    if (msb_bits < 1 || msb_bits > 7) return -1;
+
+    const QCContext *qc = &g_qc[slot];
+    if (qc->k_code != qc->m_code * amp_bits) return -1;
+    init_math_luts();
+
+    int32_t *active_cws = (int32_t *)malloc((size_t)n_cws * sizeof(int32_t));
+    if (!active_cws) return -1;
+    int32_t n_active = 0;
+    for (int32_t ci = 0; ci < n_cws; ci++) {
+        if (!skip_mask || skip_mask[ci] == 0) {
+            active_cws[n_active++] = ci;
+        }
+    }
+    if (n_active == 0) {
+        free(active_cws);
+        return 0;
+    }
+
+    int32_t nt = resolve_batch_threads(n_threads, n_active);
+    BicmBatchShared shared;
+    shared.qc = qc;
+    shared.active_cws = active_cws;
+    shared.n_active = n_active;
+    atomic_init(&shared.next_idx, 0);
+    shared.y_batch = y_batch;
+    shared.sigma2_batch = sigma2_batch;
+    shared.d_scale = d_scale;
+    shared.band_id = band_id;
+    shared.log_prior_bands = log_prior_bands;
+    shared.amp_bits = amp_bits;
+    shared.lsb_bits = lsb_bits;
+    shared.bit_plane = bit_plane ? 1 : 0;
+    shared.exact_logmap = exact_logmap ? 1 : 0;
+    shared.use_sp = use_sp ? 1 : 0;
+    shared.bicm_passes = bicm_passes;
+    shared.max_iter = max_iter;
+    shared.param = param;
+    shared.hard_batch = hard_batch;
+    shared.status_out = status_out;
+    shared.mean_post_conf_out = mean_post_conf_out;
+
+    BicmBatchWorker *workers = (BicmBatchWorker *)calloc((size_t)nt, sizeof(BicmBatchWorker));
+    if (!workers) {
+        free(active_cws);
+        return -1;
+    }
+
+    int alloc_ok = 1;
+    const size_t n_code_sz = (size_t)qc->n_code;
+    const size_t edges_sz = (size_t)qc->total_edges;
+    for (int32_t t = 0; t < nt; t++) {
+        workers[t].shared = &shared;
+        workers[t].L_buf = (float *)malloc(n_code_sz * sizeof(float));
+        workers[t].r_msg = (float *)malloc(edges_sz * sizeof(float));
+        workers[t].llr_buf = (float *)malloc(n_code_sz * sizeof(float));
+        workers[t].llr_ldpc_buf = shared.bit_plane ? (float *)malloc(n_code_sz * sizeof(float)) : NULL;
+        workers[t].ext_buf = (bicm_passes >= 2) ? (float *)malloc(n_code_sz * sizeof(float)) : NULL;
+        if (!workers[t].L_buf || !workers[t].r_msg || !workers[t].llr_buf ||
+            (shared.bit_plane && !workers[t].llr_ldpc_buf) ||
+            (bicm_passes >= 2 && !workers[t].ext_buf)) {
+            alloc_ok = 0;
+            break;
+        }
+    }
+    if (!alloc_ok) {
+        for (int32_t t = 0; t < nt; t++) {
+            free(workers[t].L_buf);
+            free(workers[t].r_msg);
+            free(workers[t].llr_buf);
+            free(workers[t].llr_ldpc_buf);
+            free(workers[t].ext_buf);
+        }
+        free(workers);
+        free(active_cws);
+        return -1;
+    }
+
+    if (nt == 1) {
+        bicm_batch_worker_fn(&workers[0]);
+    } else {
+        pthread_t threads[32];
+        int32_t spawned = 0;
+        for (int32_t t = 1; t < nt; t++) {
+            if (pthread_create(&threads[t], NULL, bicm_batch_worker_fn, &workers[t]) == 0) {
+                spawned++;
+            } else {
+                break;
+            }
+        }
+        bicm_batch_worker_fn(&workers[0]);
+        for (int32_t t = 1; t <= spawned; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+
+    int32_t total_ok = 0;
+    for (int32_t t = 0; t < nt; t++) {
+        total_ok += workers[t].ok_cnt;
+        free(workers[t].L_buf);
+        free(workers[t].r_msg);
+        free(workers[t].llr_buf);
+        free(workers[t].llr_ldpc_buf);
+        free(workers[t].ext_buf);
+    }
+    free(workers);
+    free(active_cws);
+    return total_ok;
 }

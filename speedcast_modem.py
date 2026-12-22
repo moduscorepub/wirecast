@@ -1259,11 +1259,11 @@ def _load_pas_c_lib() -> ctypes.CDLL:
         cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
         if not cc:
             raise RuntimeError("No C compiler (clang/cc/gcc) found to compile pas_ldpc.c")
-        flags = [cc, "-O3", "-fno-math-errno", "-fno-trapping-math", "-shared", "-fPIC"]
+        flags = [cc, "-O3", "-Wall", "-Wextra", "-Werror", "-fno-math-errno", "-fno-trapping-math", "-shared", "-fPIC"]
         if sys.platform == "darwin":
             flags.append("-mcpu=native")
         out_tmp = lib_path.with_suffix(f".{os.getpid()}.tmp{ext}")
-        subprocess.run(flags + [str(src), "-o", str(out_tmp), "-lm"], check=True)
+        subprocess.run(flags + [str(src), "-o", str(out_tmp), "-lm", "-lpthread"], check=True)
         os.replace(out_tmp, lib_path)
 
     lib = ctypes.CDLL(str(lib_path))
@@ -1278,6 +1278,25 @@ def _load_pas_c_lib() -> ctypes.CDLL:
     lib.ldpc_syndrome_weight_slot.restype = ctypes.c_int32
     lib.ldpc_decode_nms_slot.argtypes = [ctypes.c_int32, c_f32p, c_u8p, ctypes.c_int32, ctypes.c_float]
     lib.ldpc_decode_nms_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_nms_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, c_f32p, c_u8p, c_i32p, c_u8p,
+        ctypes.c_int32, ctypes.c_float, ctypes.c_int32,
+    ]
+    lib.ldpc_decode_nms_batch_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_sp_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, c_f32p, c_u8p, c_f32p, c_i32p, c_u8p,
+        ctypes.c_int32, ctypes.c_float, ctypes.c_int32,
+    ]
+    lib.ldpc_decode_sp_batch_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_sp_bicm_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32,
+        c_f32p, c_f32p, c_f32p, c_u8p, c_f32p,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        c_u8p, ctypes.c_int32,
+        c_u8p, c_i32p, c_f32p,
+    ]
+    lib.ldpc_decode_sp_bicm_batch_slot.restype = ctypes.c_int32
     lib.ccdm_encode.argtypes = [c_u8p, ctypes.c_int32, c_i32p, ctypes.c_int32, ctypes.c_int32, c_u8p]
     lib.ccdm_decode.argtypes = [c_u8p, ctypes.c_int32, c_i32p, ctypes.c_int32, c_u8p, ctypes.c_int32]
     lib.ccdm_decode.restype = ctypes.c_int32
@@ -1518,6 +1537,126 @@ class _PasLdpcCodec:
             )
         return out, status, ccdm_errs, x_hat
 
+    def decode_cws_batch(
+        self,
+        y_batch: np.ndarray,
+        sigma2_batch: np.ndarray,
+        skip_mask: Optional[np.ndarray] = None,
+        max_iter: int = 30,
+        alpha: float = 0.75,
+        n_threads: int = 0,
+        return_post_conf: bool = False,
+    ) -> tuple:
+        """Thread-safe C99 pthread batch decoder for 4M/16M NMS PAS codewords (respects skip_mask)."""
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_f32p = ctypes.POINTER(ctypes.c_float)
+
+        y_f = np.ascontiguousarray(y_batch, dtype=np.float32)
+        s2_f = np.ascontiguousarray(sigma2_batch, dtype=np.float32)
+        n_cws = int(y_f.shape[0])
+        skip_u8 = np.ascontiguousarray(skip_mask, dtype=np.uint8) if skip_mask is not None else None
+
+        hard_batch = np.empty((n_cws, self.n_code), dtype=np.uint8)
+        status_arr = np.zeros(n_cws, dtype=np.int32)
+        post_conf_arr = np.zeros(n_cws, dtype=np.float32)
+        out_batch = np.zeros((n_cws, self.k_info_cw), dtype=np.uint8)
+        ccdm_errs_arr = np.zeros(n_cws, dtype=np.int32)
+        xhat_batch = np.empty((n_cws, _PAS_M_CODE), dtype=np.float32)
+
+        active_indices = np.arange(n_cws, dtype=np.int32) if skip_u8 is None else np.flatnonzero(skip_u8 == 0)
+        if len(active_indices) > 0:
+            rc = int(self.lib.ldpc_decode_sp_bicm_batch_slot(
+                self.slot,
+                n_cws,
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                self.amp_bits,
+                5,
+                0,
+                1,
+                0,
+                1,
+                int(max_iter),
+                ctypes.c_float(alpha),
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                int(n_threads),
+                hard_batch.ctypes.data_as(c_u8p),
+                status_arr.ctypes.data_as(c_i32p),
+                post_conf_arr.ctypes.data_as(c_f32p) if return_post_conf else c_f32p(),
+            ))
+            if rc < 0:
+                raise RuntimeError(f"ldpc_decode_sp_bicm_batch_slot failed for slot {self.slot} (rc={rc})")
+
+            slicer = self.lib.pam4096_hard_slice if self.is_16m else self.lib.pam2048_hard_slice
+            n_bands = len(self.bands)
+            for ci_raw in active_indices:
+                ci = int(ci_raw)
+                st = int(status_arr[ci])
+                if st > 0:
+                    hard = hard_batch[ci]
+                    sb2d = hard[: self.k_code].reshape(_PAS_M_CODE, self.amp_bits)
+                    g_amp = np.zeros(_PAS_M_CODE, dtype=np.int32)
+                    for bit_i in range(self.amp_bits):
+                        g_amp |= sb2d[:, bit_i].astype(np.int32) << (self.amp_bits - 1 - bit_i)
+                    g_msb = g_amp >> 5
+                    bkt_all = g_msb ^ (g_msb >> 1)
+                    bkt_all ^= bkt_all >> 2
+                    bkt_all ^= bkt_all >> 4
+                    bkt_all = bkt_all.astype(np.uint8)
+
+                    out = out_batch[ci]
+                    ce = 0
+                    out_pos = 0
+                    sym_pos = 0
+                    for b in self.bands:
+                        n, kc = b["n_syms"], b["k_ccdm"]
+                        bkt_sl = np.ascontiguousarray(bkt_all[sym_pos : sym_pos + n], dtype=np.uint8)
+                        ccdm_out = np.zeros(kc, dtype=np.uint8)
+                        rc_c = int(self.lib.ccdm_decode(
+                            bkt_sl.ctypes.data_as(c_u8p), n,
+                            b["counts"].ctypes.data_as(c_i32p), self.n_buckets,
+                            ccdm_out.ctypes.data_as(c_u8p), kc,
+                        ))
+                        if rc_c != 0:
+                            ce += 1
+                        out[out_pos : out_pos + kc] = ccdm_out
+                        out_pos += kc
+                        out[out_pos : out_pos + 5 * n] = sb2d[sym_pos : sym_pos + n, self.msb_bits : self.amp_bits].reshape(-1)
+                        out_pos += 5 * n
+                        sym_pos += n
+                    ccdm_errs_arr[ci] = ce
+                    if ce == 0:
+                        u = _pas_gray_to_bin10(g_amp)
+                        mag = (2 * u + 1).astype(np.float32)
+                        sgn = np.where(hard[self.k_code :] == 0, 1.0, -1.0).astype(np.float32)
+                        xhat_batch[ci] = sgn * mag * self.d_scale_vec
+                    else:
+                        slicer(
+                            y_f[ci].ctypes.data_as(c_f32p),
+                            self.d_scale_vec.ctypes.data_as(c_f32p),
+                            self.band_id.ctypes.data_as(c_u8p),
+                            self.log_prior_mat.ctypes.data_as(c_f32p),
+                            _PAS_M_CODE,
+                            xhat_batch[ci].ctypes.data_as(c_f32p),
+                        )
+                else:
+                    ccdm_errs_arr[ci] = n_bands
+                    slicer(
+                        y_f[ci].ctypes.data_as(c_f32p),
+                        self.d_scale_vec.ctypes.data_as(c_f32p),
+                        self.band_id.ctypes.data_as(c_u8p),
+                        self.log_prior_mat.ctypes.data_as(c_f32p),
+                        _PAS_M_CODE,
+                        xhat_batch[ci].ctypes.data_as(c_f32p),
+                    )
+        if return_post_conf:
+            return out_batch, status_arr, ccdm_errs_arr, xhat_batch, post_conf_arr
+        return out_batch, status_arr, ccdm_errs_arr, xhat_batch
+
 
 def _get_pas_codec(band_specs: tuple[tuple[int, float], ...], pas_mode: str = "4m"):
     key = (pas_mode, band_specs)
@@ -1727,8 +1866,16 @@ def _pas_packet_layout(prof: ModemProfile, stereo: bool, rs_stream_len: int) -> 
     lanes = 2 if stereo else 1
 
     car_idxs, alloc, band_specs, codec = _pas_band_specs(prof)
+    outer_info: Optional[dict] = None
+    is_data_cw: Optional[np.ndarray] = None
     if prof.rs_nsym == 0:
-        n_cws = _pas_outer_layout(prof, rs_stream_len)["n_cws"]
+        outer_info = _pas_outer_layout(prof, rs_stream_len)
+        n_cws = outer_info["n_cws"]
+        is_data_cw = np.zeros(n_cws, dtype=bool)
+        cw_off = 0
+        for k_s, p_s, _ in outer_info["stripes"]:
+            is_data_cw[cw_off : cw_off + k_s] = True
+            cw_off += k_s + p_s
     else:
         n_stream_bits = rs_stream_len * 8
         n_cws = max(1, math.ceil(n_stream_bits / codec.k_info_cw))
@@ -1787,6 +1934,9 @@ def _pas_packet_layout(prof: ModemProfile, stereo: bool, rs_stream_len: int) -> 
         "total_info_bits": n_cws * codec.k_info_cw,
         "perms": perms,
         "tail_vals": tail_vals,
+        "has_cauchy_crc": (outer_info is not None),
+        "cw_bytes": int(outer_info["cw_bytes"]) if outer_info is not None else 0,
+        "is_data_cw": is_data_cw,
     }
 
 
@@ -1825,16 +1975,42 @@ def _pas_encode_symbols(data_bits: np.ndarray, layout: dict) -> np.ndarray:
     return X_grid
 
 
+def _verify_cauchy_data_cw_crc(bits_cw: np.ndarray, ci: int, cw_bytes: int) -> bool:
+    """Verify exact PRBS-descrambled CRC-32 of a Cauchy outer-coded data CW (returns True iff exact)."""
+    if cw_bytes <= 4 or len(bits_cw) < cw_bytes * 8:
+        return False
+    raw_b = np.packbits(bits_cw[: cw_bytes * 8])
+    mask = np.frombuffer(_prbs_bytes(cw_bytes, seed=0x534D2026 ^ ci), dtype=np.uint8)
+    dec_b = (raw_b ^ mask).tobytes()
+    (crc_rx,) = struct.unpack(">I", dec_b[-4:])
+    return (zlib.crc32(dec_b[:-4]) & 0xFFFFFFFF) == crc_rx
+
+
+def _true_peak_4x_dbfs(sig: np.ndarray) -> float:
+    """Compute exact 4x-oversampled continuous-time true peak in dBFS (mono or stereo)."""
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.size == 0:
+        return -240.0
+    try:
+        pk4 = float(_get_shannon_phy().true_peak_4x(arr))
+    except Exception:
+        up = signal.resample_poly(arr, 4, 1, axis=0)
+        pk4 = float(np.max(np.abs(up)))
+    return round(float(20.0 * math.log10(pk4 + 1e-12)), 2)
+
+
 def _pas_decode_symbols(
     eq_grid: np.ndarray,
     nvar_grid: np.ndarray,
     layout: dict,
     max_iter: int = 30,
-    frozen_cws: Optional[dict[int, tuple[np.ndarray, int, np.ndarray, float]]] = None,
+    frozen_cws: Optional[dict[int, tuple]] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float]:
-    """Decode equalized PAS-4M/16M/64M/256M grid -> (bits, rel, csi, erased_mask, X_hat, cw_ok, avg_iters).
-    Supports FL2 verified-CW freezing: already-verified CWs (syndrome==0, ccdm==0, mean|post|>4.0) are
-    skipped on Pass-2/3 unless their residual MSE degrades >3x, cutting Pass-2/3 latency by 50-80%."""
+    """Decode equalized PAS-4M/16M/64M/256M grid via C99 pthread batch decoder ->
+    (bits, rel, csi, erased_mask, X_hat, cw_ok, avg_iters).
+    Implements strict verified-CW freezing: once a CW achieves syndrome==0, ccdm_errs==0, and
+    (when Cauchy CRC-32 is present on data CWs) valid per-CW CRC-32, it is permanently frozen
+    (skip_mask[cw]=1) and skipped on all subsequent passes (DD-CE, Pass-2/3, MF-Warp, NLC, Pass-1B)."""
     codec = layout["codec"]
     m_code: int = int(codec.m_code)
     n_cws: int = layout["n_cws"]
@@ -1845,6 +2021,9 @@ def _pas_decode_symbols(
     car_idxs: list[np.ndarray] = layout["car_idxs"]
     perms: list[np.ndarray] = layout["perms"]
     tail_vals: list[np.ndarray] = layout["tail_vals"]
+    has_cauchy_crc: bool = bool(layout.get("has_cauchy_crc", False))
+    cw_bytes: int = int(layout.get("cw_bytes", 0))
+    is_data_cw: Optional[np.ndarray] = layout.get("is_data_cw")
     k_cw = codec.k_info_cw
     is_v1_sp = getattr(codec, "pas_mode", "4m") in ("64m", "256m")
 
@@ -1909,42 +2088,98 @@ def _pas_decode_symbols(
     erased_out = np.zeros(n_cws * k_cw, dtype=bool)
     xhat_cws = np.empty((n_cws, m_code), dtype=np.float32)
 
+    skip_mask = np.zeros(n_cws, dtype=np.uint8)
+    if frozen_cws is not None and len(frozen_cws) > 0:
+        for ci in range(n_cws):
+            entry = frozen_cws.get(ci)
+            if entry is None:
+                continue
+            if len(entry) >= 5:
+                _, _, xh_f, mse_base, crc_ver = entry
+            else:
+                _, _, xh_f, mse_base = entry
+                crc_ver = False
+            if crc_ver:
+                skip_mask[ci] = 1
+            else:
+                mse_cur = float(np.mean((y_cws[ci] - xh_f) ** 2))
+                if mse_cur <= max(3.0 * mse_base, 1e-4):
+                    skip_mask[ci] = 1
+                else:
+                    del frozen_cws[ci]
+
+    out_b = None
+    st_b = None
+    ce_b = None
+    xh_b = None
+    pc_b = None
+    if int(np.sum(skip_mask == 0)) > 0:
+        if is_v1_sp:
+            if frozen_cws is not None:
+                out_b, st_b, ce_b, xh_b, pc_b = codec.decode_cws_batch(
+                    y_cws, s2_cws, skip_mask=skip_mask, max_iter=max_iter,
+                    use_sp=True, exact_logmap=True, bicm_passes=2, return_post_conf=True,
+                )
+            else:
+                out_b, st_b, ce_b, xh_b = codec.decode_cws_batch(
+                    y_cws, s2_cws, skip_mask=skip_mask, max_iter=max_iter,
+                    use_sp=True, exact_logmap=True, bicm_passes=2,
+                )
+        else:
+            if frozen_cws is not None:
+                out_b, st_b, ce_b, xh_b, pc_b = codec.decode_cws_batch(
+                    y_cws, s2_cws, skip_mask=skip_mask, max_iter=max_iter, alpha=0.75, return_post_conf=True,
+                )
+            else:
+                out_b, st_b, ce_b, xh_b = codec.decode_cws_batch(
+                    y_cws, s2_cws, skip_mask=skip_mask, max_iter=max_iter, alpha=0.75,
+                )
+
+    c_f32p = ctypes.POINTER(ctypes.c_float)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
     cw_ok = 0
     iter_sum = 0
     for ci in range(n_cws):
-        reused = False
-        if frozen_cws is not None and ci in frozen_cws:
-            b_f, st_f, xh_f, mse_base = frozen_cws[ci]
-            mse_cur = float(np.mean((y_cws[ci] - xh_f) ** 2))
-            if mse_cur <= max(3.0 * mse_base, 1e-4):
-                b_cw, st, ce, xh_cw = b_f, st_f, 0, xh_f
-                reused = True
-            else:
-                del frozen_cws[ci]
-        if not reused:
-            if is_v1_sp:
-                if frozen_cws is not None:
-                    b_cw, st, ce, xh_cw, post_conf = codec.decode_cw(
-                        y_cws[ci], s2_cws[ci], max_iter=max_iter,
-                        use_sp=True, exact_logmap=True, bicm_passes=2, return_post_conf=True,
-                    )
-                    if st > 0 and ce == 0 and post_conf > 4.0:
+        if skip_mask[ci] != 0 and frozen_cws is not None:
+            entry = frozen_cws[ci]
+            b_cw, st, xh_cw = entry[0], int(entry[1]), entry[2]
+            cw_valid = True
+        else:
+            assert out_b is not None and st_b is not None and ce_b is not None and xh_b is not None
+            b_cw = out_b[ci]
+            st = int(st_b[ci])
+            ce = int(ce_b[ci])
+            xh_cw = xh_b[ci]
+            cw_valid = (st > 0 and ce == 0)
+            if cw_valid:
+                if has_cauchy_crc and is_data_cw is not None and bool(is_data_cw[ci]):
+                    if _verify_cauchy_data_cw_crc(b_cw, ci, cw_bytes):
+                        if frozen_cws is not None:
+                            mse_b = float(np.mean((y_cws[ci] - xh_cw) ** 2))
+                            frozen_cws[ci] = (b_cw.copy(), st, xh_cw.copy(), mse_b, True)
+                    else:
+                        # Caught undetected LDPC false convergence via per-CW CRC-32: mark erased & re-slice!
+                        cw_valid = False
+                        xh_sl = np.empty(m_code, dtype=np.float32)
+                        codec.lib.pam_hard_slice_generic_lsb(
+                            y_cws[ci].ctypes.data_as(c_f32p), codec.d_scale_vec.ctypes.data_as(c_f32p),
+                            codec.band_id.ctypes.data_as(c_u8p), codec.log_prior_mat.ctypes.data_as(c_f32p),
+                            codec.amp_bits, getattr(codec, "lsb_bits", 5), m_code, xh_sl.ctypes.data_as(c_f32p),
+                        )
+                        xh_cw = xh_sl
+                elif frozen_cws is not None:
+                    pc = float(pc_b[ci]) if pc_b is not None else 0.0
+                    if pc > 4.0:
                         mse_b = float(np.mean((y_cws[ci] - xh_cw) ** 2))
-                        frozen_cws[ci] = (b_cw.copy(), st, xh_cw.copy(), mse_b)
-                else:
-                    b_cw, st, ce, xh_cw = codec.decode_cw(
-                        y_cws[ci], s2_cws[ci], max_iter=max_iter,
-                        use_sp=True, exact_logmap=True, bicm_passes=2,
-                    )
-            else:
-                b_cw, st, ce, xh_cw = codec.decode_cw(y_cws[ci], s2_cws[ci], max_iter=max_iter, alpha=0.75)
+                        frozen_cws[ci] = (b_cw.copy(), st, xh_cw.copy(), mse_b, False)
+
         sl = slice(ci * k_cw, (ci + 1) * k_cw)
         bits_out[sl] = b_cw
         xhat_cws[ci] = xh_cw
-        if st > 0 and ce == 0:
+        if cw_valid:
             cw_ok += 1
             iter_sum += st
-            q = 10.0 + 10.0 / float(st)
+            q = 10.0 + 10.0 / float(max(st, 1))
             rel_out[sl] = q
             csi_out[sl] = q
         else:
@@ -2802,6 +3037,8 @@ def encode_bytes_to_audio(
                 body *= pk4_lim / pk4_cur
                 pk4_cur = pk4_lim
             tx_pk4_dbfs = round(float(20.0 * math.log10(pk4_cur + 1e-12)), 2)
+    if tx_pk4_dbfs is None:
+        tx_pk4_dbfs = _true_peak_4x_dbfs(body)
     wake_len = WARM_WAKE_TONE_LEN if warm_wake else WAKE_TONE_LEN
     wake = _to_ch(_build_wake_tone(stealth=stealth_mode, tone_samples=wake_len))
     wav = np.vstack([wake, body]) if stereo else np.concatenate([wake, body])
@@ -2839,9 +3076,9 @@ def encode_bytes_to_audio(
         "net_wall_kbps": round((len(comp_bytes) * 8.0) / (total_wav_s * 1000.0), 2),
         "encode_ms": round(encode_ms, 1),
         "sha256": sha.hex(),
+        "tx_pk4_dbfs": tx_pk4_dbfs,
+        "tx_peak_4x_dbfs": tx_pk4_dbfs,
     }
-    if tx_pk4_dbfs is not None:
-        meta["tx_peak_4x_dbfs"] = tx_pk4_dbfs
     return wav, meta
 
 
@@ -4170,6 +4407,7 @@ def _decode_dmt_payload(
     stealth: bool = False,
     high_ppm_hint: bool = False,
     aic_pilot: bool = False,
+    frozen_cws_ext: Optional[dict[int, tuple]] = None,
 ) -> tuple[
     Optional[np.ndarray],
     Optional[np.ndarray],
@@ -4219,7 +4457,9 @@ def _decode_dmt_payload(
     else:
         T_vec = _train_freq_vector(pay_bins, n_fft=n_fft)
 
-    frozen_cws: Optional[dict[int, tuple[np.ndarray, int, np.ndarray, float]]] = {} if is_v1_sp else None
+    frozen_cws: Optional[dict[int, tuple]] = (
+        frozen_cws_ext if (frozen_cws_ext is not None and prof.is_pas) else ({} if prof.is_pas else None)
+    )
 
     def _decode_grid(eq_g: np.ndarray, nv_g: np.ndarray, max_iter: int = 30):
         if prof.is_pas:
@@ -5332,8 +5572,13 @@ def _decode_dmt_payload(
                             raw_YR[:] = yR_mf
                             rx_work = rx_mf_full
                             dd_gain_db = round(float(10.0 * math.log10((float(np.median(pre_dd_fb[4])) + 1e-12) / (float(np.median(evms1)) + 1e-12))), 2)
-                            # One extra DD-CE polish if Pass-2 MF warp unlocked more CWs!
-                            if lmm is not None and new_ok_m > cur_ok_m and new_ok_m < lmm[1]:
+                            # One extra DD-CE polish if Pass-2 MF warp unlocked more CWs (skip if Cauchy already recovers!)
+                            if (
+                                lmm is not None
+                                and new_ok_m > cur_ok_m
+                                and new_ok_m < lmm[1]
+                                and not (is_256m and _pas_cauchy_recoverable(prof, rs_stream_len, erm))
+                            ):
                                 bm2, rm2, cm2, erm2, xhm2, lmm2, evmsm2, rots_m2, cL_m2, cR_m2, knocksm2, xtm2, Hm2 = _run_mimo_dd_ce(
                                     X_hat, evms1, rots_best, cL_best, cR_best, xtalk_db, dd_it_st,
                                     yL_src=yL_mf, yR_src=yR_mf, H_pre=H_best, vp_verified=False,
@@ -5466,17 +5711,25 @@ def _decode_dmt_payload(
                     vp_verified=(ldpc_meta is not None and ldpc_meta[0] == ldpc_meta[1]),
                 )
                 bn1, rn1, cn1, ern1, xhn1, lmn1 = _decode_grid(eq_n1, nv_n1, max_iter=dd_it_st)
-                bn, rn, cn, ern, xhn, lmn, evmsn, rots_n2, cL_n2, cR_n2, knocksn, xtn, H_n2 = _run_mimo_dd_ce(
-                    xhn1, evms_n1, rots_n1, cL_n1, cR_n1, xtalk_db, dd_it_st,
-                    yL_src=yL_nlc, yR_src=yR_nlc, H_pre=H_seed,
-                    vp_verified=(lmn1 is not None and lmn1[0] == lmn1[1]),
+                n1_rec_256m = is_256m and (
+                    (lmn1 is not None and lmn1[0] == lmn1[1])
+                    or _pas_cauchy_recoverable(prof, rs_stream_len, ern1)
                 )
-                n1_ok = lmn1[0] if lmn1 is not None else 0
-                n2_ok = lmn[0] if lmn is not None else 0
-                # On sparse-pilot 64m, never let 0/N hard-sliced DD-CE overwrite clean 484-bin H_seed!
-                if n1_ok > n2_ok or (n1_ok == n2_ok and (n2_ok == 0 and prof.pas_mode == "64m" or float(np.median(evms_n1)) < float(np.median(evmsn)))):
+                if n1_rec_256m:
                     bn, rn, cn, ern, xhn, lmn, evmsn, knocksn, xtn = bn1, rn1, cn1, ern1, xhn1, lmn1, evms_n1, kn_n1, xtalk_db
                     rots_n2, cL_n2, cR_n2, H_n2 = rots_n1, cL_n1, cR_n1, H_seed
+                else:
+                    bn, rn, cn, ern, xhn, lmn, evmsn, rots_n2, cL_n2, cR_n2, knocksn, xtn, H_n2 = _run_mimo_dd_ce(
+                        xhn1, evms_n1, rots_n1, cL_n1, cR_n1, xtalk_db, dd_it_st,
+                        yL_src=yL_nlc, yR_src=yR_nlc, H_pre=H_seed,
+                        vp_verified=(lmn1 is not None and lmn1[0] == lmn1[1]),
+                    )
+                    n1_ok = lmn1[0] if lmn1 is not None else 0
+                    n2_ok = lmn[0] if lmn is not None else 0
+                    # On sparse-pilot 64m, never let 0/N hard-sliced DD-CE overwrite clean 484-bin H_seed!
+                    if n1_ok > n2_ok or (n1_ok == n2_ok and (n2_ok == 0 and prof.pas_mode == "64m" or float(np.median(evms_n1)) < float(np.median(evmsn)))):
+                        bn, rn, cn, ern, xhn, lmn, evmsn, knocksn, xtn = bn1, rn1, cn1, ern1, xhn1, lmn1, evms_n1, kn_n1, xtalk_db
+                        rots_n2, cL_n2, cR_n2, H_n2 = rots_n1, cL_n1, cR_n1, H_seed
                 cur_ok = ldpc_meta[0] if ldpc_meta is not None else 0
                 new_ok = lmn[0] if lmn is not None else 0
                 if new_ok > cur_ok or (new_ok == cur_ok and float(np.median(evmsn)) < float(np.median(evms1)) * 0.98):
@@ -5494,7 +5747,7 @@ def _decode_dmt_payload(
                             pre_teq_trL, pre_teq_trR = tr_out_nlc[2], tr_out_nlc[3]
                     H_nlc, rots_nlc, cL_nlc, cR_nlc, evms_nlc, xh_nlc = H_n2, rots_n2, cL_n2, cR_n2, evms1, X_hat
                     H_best, rots_best, cL_best, cR_best = H_n2, rots_n2, cL_n2, cR_n2
-                    if lmn is not None and lmn[0] == lmn[1]:
+                    if lmn is not None and (lmn[0] == lmn[1] or (is_256m and _pas_cauchy_recoverable(prof, rs_stream_len, ern))):
                         break
                 else:
                     break
@@ -5504,7 +5757,8 @@ def _decode_dmt_payload(
             cur_ok_v = ldpc_meta[0] if ldpc_meta is not None else 0
             tot_cws_v = ldpc_meta[1] if ldpc_meta is not None else 0
             rx_pk_db = float(20.0 * math.log10(float(np.max(np.abs(rx_work))) + 1e-12))
-            if is_v1_sp and (cur_ok_v < tot_cws_v or nlc_gain_db > 0.0 or (not is_256m and rx_pk_db > -2.5)):
+            is_256m_rec3 = is_256m and (cur_ok_v == tot_cws_v or _pas_cauchy_recoverable(prof, rs_stream_len, erased))
+            if is_v1_sp and not is_256m_rec3 and (cur_ok_v < tot_cws_v or nlc_gain_db > 0.0 or (not is_256m and rx_pk_db > -2.5)):
                 try:
                     spv1 = _get_shannon_phy()
                     v_src_L = yL_cur
@@ -5524,16 +5778,24 @@ def _decode_dmt_payload(
                             X_vp=(X_hat if prof.pilot_step >= 32 else None), vp_verified=v_ver,
                         )
                         bv1, rv1, cv1, erv1, xhv1, lmv1 = _decode_grid(eq_v1, nv_v1, max_iter=dd_it_st)
-                        bv, rv, cv, erv, xhv, lmv, evmsv, rots_v2, cL_v2, cR_v2, knocksv, xtv, H_v2 = _run_mimo_dd_ce(
-                            xhv1, evms_v1, rots_v1, cL_v1, cR_v1, xtalk_db, dd_it_st,
-                            yL_src=yL_v, yR_src=yR_v, H_pre=H_best,
-                            vp_verified=(lmv1 is not None and lmv1[0] == lmv1[1]),
+                        v1_rec_256m = is_256m and (
+                            (lmv1 is not None and lmv1[0] == lmv1[1])
+                            or _pas_cauchy_recoverable(prof, rs_stream_len, erv1)
                         )
-                        v1_ok = lmv1[0] if lmv1 is not None else 0
-                        v2_ok = lmv[0] if lmv is not None else 0
-                        if v1_ok > v2_ok or (v1_ok == v2_ok and float(np.median(evms_v1)) < float(np.median(evmsv))):
+                        if v1_rec_256m:
                             bv, rv, cv, erv, xhv, lmv, evmsv, knocksv, xtv = bv1, rv1, cv1, erv1, xhv1, lmv1, evms_v1, kn_v1, xtalk_db
                             rots_v2, cL_v2, cR_v2, H_v2 = rots_v1, cL_v1, cR_v1, H_best
+                        else:
+                            bv, rv, cv, erv, xhv, lmv, evmsv, rots_v2, cL_v2, cR_v2, knocksv, xtv, H_v2 = _run_mimo_dd_ce(
+                                xhv1, evms_v1, rots_v1, cL_v1, cR_v1, xtalk_db, dd_it_st,
+                                yL_src=yL_v, yR_src=yR_v, H_pre=H_best,
+                                vp_verified=(lmv1 is not None and lmv1[0] == lmv1[1]),
+                            )
+                            v1_ok = lmv1[0] if lmv1 is not None else 0
+                            v2_ok = lmv[0] if lmv is not None else 0
+                            if v1_ok > v2_ok or (v1_ok == v2_ok and float(np.median(evms_v1)) < float(np.median(evmsv))):
+                                bv, rv, cv, erv, xhv, lmv, evmsv, knocksv, xtv = bv1, rv1, cv1, erv1, xhv1, lmv1, evms_v1, kn_v1, xtalk_db
+                                rots_v2, cL_v2, cR_v2, H_v2 = rots_v1, cL_v1, cR_v1, H_best
                         cur_ok_now = ldpc_meta[0] if ldpc_meta is not None else 0
                         new_ok_v = lmv[0] if lmv is not None else 0
                         if new_ok_v > cur_ok_now or (new_ok_v == cur_ok_now and float(np.median(evmsv)) < float(np.median(evms1)) * 0.98):
@@ -5543,7 +5805,10 @@ def _decode_dmt_payload(
                             nlc_gain_db = round(float(10.0 * math.log10((evm_pre_nlc + 1e-12) / (float(np.median(evms1)) + 1e-12))), 2)
                             dd_gain_db = round(float(10.0 * math.log10((float(np.median(pre_dd_fb[4])) + 1e-12) / (float(np.median(evms1)) + 1e-12))), 2)
                             H_best, rots_best, cL_best, cR_best = H_v2, rots_v2, cL_v2, cR_v2
-                            if lmv is not None and lmv[0] == lmv[1] and _v_it == 0 and cur_ok_now == lmv[1]:
+                            if lmv is not None and (
+                                (is_256m and (lmv[0] == lmv[1] or _pas_cauchy_recoverable(prof, rs_stream_len, erv)))
+                                or (lmv[0] == lmv[1] and _v_it == 0 and cur_ok_now == lmv[1])
+                            ):
                                 break
                         else:
                             break
@@ -5563,6 +5828,8 @@ def decode_audio_to_bytes(
     _warp_applied: bool = False,
     _coarse_done: bool = False,
     _aic_wide_pilot: bool = False,
+    _rx_pk4_dbfs: Optional[float] = None,
+    _frozen_seed: Optional[dict[int, tuple]] = None,
 ) -> tuple[bytes, dict]:
     t0 = time.perf_counter()
     rx = np.asarray(rx, dtype=np.float64)
@@ -5584,6 +5851,8 @@ def decode_audio_to_bytes(
     hdr, _, _, pos_after_hdr, n_cp, coarse_ppm = _probe_header_any_cp(
         rx, chirp_idx, cp_candidates, stealth=stealth, allow_wide_ppm=(_sco_pass == 0 and not _coarse_done)
     )
+    if _rx_pk4_dbfs is None:
+        _rx_pk4_dbfs = _true_peak_4x_dbfs(rx)
     if coarse_ppm != 0.0 and not _coarse_done:
         rx_fix, new_c = _resample_sco(rx, chirp_idx, coarse_ppm)
         rx_fix_m = rx_fix.mean(axis=1) if rx_fix.ndim > 1 else rx_fix
@@ -5593,6 +5862,7 @@ def decode_audio_to_bytes(
             chirp_hint=(new_c, max(chirp_snr, new_snr)),
             _sco_ppm_applied=_sco_ppm_applied + coarse_ppm,
             _sco_pass=0, _warp_applied=False, _coarse_done=True,
+            _rx_pk4_dbfs=_rx_pk4_dbfs,
         )
     high_ppm_hint = _coarse_done or abs(_sco_ppm_applied) > 200.0
 
@@ -5759,6 +6029,9 @@ def decode_audio_to_bytes(
             pass
 
     if prof.is_coded_ofdm:
+        pas_frozen_cws: Optional[dict[int, tuple]] = (
+            dict(_frozen_seed) if (_frozen_seed is not None and prof.is_pas) else ({} if prof.is_pas else None)
+        )
         (
             dmt_b, dmt_r, dmt_c, est_ppm, lin_res_rms, timing_pts,
             evm_samples, xtalk_db, knocks_detected, dd_ce_gain_db, dmt_pre_dd_fb,
@@ -5769,6 +6042,7 @@ def decode_audio_to_bytes(
             allow_sco_abort=(_sco_pass < 2 and not (has_aic_pilot and _warp_applied)),
             sco_pass=_sco_pass,
             stealth=stealth, high_ppm_hint=high_ppm_hint, aic_pilot=has_aic_pilot,
+            frozen_cws_ext=pas_frozen_cws,
         )
         if dmt_b is None and _sco_pass < 2:
             if abs(est_ppm) > 200.0 and not _coarse_done:
@@ -5781,6 +6055,7 @@ def decode_audio_to_bytes(
                     chirp_hint=(new_c, max(chirp_snr, new_snr)),
                     _sco_ppm_applied=_sco_ppm_applied + est_ppm,
                     _sco_pass=0, _warp_applied=False, _coarse_done=True,
+                    _rx_pk4_dbfs=_rx_pk4_dbfs,
                 )
             rx_fix, new_c, warp_ppm, _, used_nl = _resample_sco_warp(
                 rx, chirp_idx, timing_pts, sym_step=prof.n_fft + n_cp, fallback_ppm=est_ppm,
@@ -5795,6 +6070,7 @@ def decode_audio_to_bytes(
                 _sco_pass=_sco_pass + 1,
                 _warp_applied=_warp_applied or used_nl,
                 _coarse_done=_coarse_done,
+                _rx_pk4_dbfs=_rx_pk4_dbfs,
             )
         # Pass-1B Wideband 185 Hz Data-Free Pilot Retry: if narrow 90/118 Hz pilot missed 120..180 Hz DPLL
         # excursions on N>=4096 (where the +-185 Hz AIC guard well is -109 dBc deep), re-warp 100% data-free!
@@ -5806,11 +6082,18 @@ def decode_audio_to_bytes(
             and ldpc_meta[0] < ldpc_meta[1]
             and not _pas_cauchy_recoverable(prof, rs_stream_len, dmt_direct_erased)
         ):
+            crc_frozen = (
+                {ci: v for ci, v in pas_frozen_cws.items() if len(v) >= 5 and v[4]}
+                if pas_frozen_cws is not None
+                else None
+            )
             try:
                 return decode_audio_to_bytes(
                     rx_raw_p1, stealth=stealth, cal_overrides=cal_overrides,
                     chirp_hint=(chirp_idx_raw_p1, chirp_snr),
                     _aic_wide_pilot=True,
+                    _rx_pk4_dbfs=_rx_pk4_dbfs,
+                    _frozen_seed=crc_frozen,
                 )
             except Exception:
                 pass
@@ -6239,6 +6522,7 @@ def decode_audio_to_bytes(
                         _sco_pass=_sco_pass + 1,
                         _warp_applied=_warp_applied or used_nl,
                         _coarse_done=_coarse_done,
+                        _rx_pk4_dbfs=_rx_pk4_dbfs,
                     )
                 evm_fail_db = round(float(10.0 * math.log10(max(float(np.median(evm_samples)), 1e-12))), 2) if evm_samples else None
                 xt_note = f" XT={xtalk_db}dB" if xtalk_db is not None else ""
@@ -6324,6 +6608,7 @@ def decode_audio_to_bytes(
                         _sco_pass=_sco_pass + 1,
                         _warp_applied=_warp_applied or used_nl,
                         _coarse_done=_coarse_done,
+                        _rx_pk4_dbfs=_rx_pk4_dbfs,
                     )
                 evm_fail_db = round(float(10.0 * math.log10(max(float(np.median(evm_samples)), 1e-12))), 2) if evm_samples else None
                 xt_note = f" XT={xtalk_db}dB" if xtalk_db is not None else ""
@@ -6370,10 +6655,14 @@ def decode_audio_to_bytes(
         "chirp_start_sample": chirp_idx,
         "chirp_peak_snr": round(chirp_snr, 1),
         "pilot_evm_db": med_evm_db,
+        "evm_db": med_evm_db,
         "teq_gain_db": teq_gain_db,
         "dd_ce_gain_db": dd_ce_gain_db,
         "nlc_gain_db": nlc_gain_db,
         "crosstalk_db": xtalk_db,
+        "xtalk_db": xtalk_db,
+        "rx_pk4_dbfs": _rx_pk4_dbfs,
+        "rx_peak_4x_dbfs": _rx_pk4_dbfs,
         "header_rs_errs": hdr["header_rs_errs"],
         "payload_rs_corrected_bytes": total_rs_corr,
         "payload_rs_erasures_declared": total_erasures,

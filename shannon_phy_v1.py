@@ -138,7 +138,7 @@ def load_pas_v1_lib() -> ctypes.CDLL:
         if sys.platform == "darwin":
             flags.append("-mcpu=native")
         out_tmp = lib_path.with_suffix(f".{os.getpid()}.tmp{ext}")
-        subprocess.run(flags + [str(src), "-o", str(out_tmp), "-lm"], check=True)
+        subprocess.run(flags + [str(src), "-o", str(out_tmp), "-lm", "-lpthread"], check=True)
         os.replace(out_tmp, lib_path)
 
     lib = ctypes.CDLL(str(lib_path))
@@ -157,6 +157,25 @@ def load_pas_v1_lib() -> ctypes.CDLL:
     lib.ldpc_decode_nms_slot.restype = ctypes.c_int32
     lib.ldpc_decode_sp_slot.argtypes = [ctypes.c_int32, c_f32p, c_u8p, ctypes.c_int32, ctypes.c_float]
     lib.ldpc_decode_sp_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_nms_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, c_f32p, c_u8p, c_i32p, c_u8p,
+        ctypes.c_int32, ctypes.c_float, ctypes.c_int32,
+    ]
+    lib.ldpc_decode_nms_batch_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_sp_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, c_f32p, c_u8p, c_f32p, c_i32p, c_u8p,
+        ctypes.c_int32, ctypes.c_float, ctypes.c_int32,
+    ]
+    lib.ldpc_decode_sp_batch_slot.restype = ctypes.c_int32
+    lib.ldpc_decode_sp_bicm_batch_slot.argtypes = [
+        ctypes.c_int32, ctypes.c_int32,
+        c_f32p, c_f32p, c_f32p, c_u8p, c_f32p,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        c_u8p, ctypes.c_int32,
+        c_u8p, c_i32p, c_f32p,
+    ]
+    lib.ldpc_decode_sp_bicm_batch_slot.restype = ctypes.c_int32
     lib.ccdm_encode.argtypes = [c_u8p, ctypes.c_int32, c_i32p, ctypes.c_int32, ctypes.c_int32, c_u8p]
     lib.ccdm_decode.argtypes = [c_u8p, ctypes.c_int32, c_i32p, ctypes.c_int32, c_u8p, ctypes.c_int32]
     lib.ccdm_decode.restype = ctypes.c_int32
@@ -484,6 +503,146 @@ class PasLdpcV1:
         if return_post_conf:
             return out, status, ccdm_errs, x_hat, mean_post_conf
         return out, status, ccdm_errs, x_hat
+
+    def decode_cws_batch(
+        self,
+        y_batch: np.ndarray,
+        sigma2_batch: np.ndarray,
+        skip_mask: Optional[np.ndarray] = None,
+        max_iter: int = 80,
+        use_sp: bool = True,
+        exact_logmap: bool = True,
+        bicm_passes: int = 2,
+        damp: float = 0.98,
+        alpha: float = 0.75,
+        n_threads: int = 0,
+        return_post_conf: bool = False,
+    ) -> tuple:
+        """Thread-safe C99 pthread batch decoder across N independent codewords (respects skip_mask)."""
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_f32p = ctypes.POINTER(ctypes.c_float)
+
+        y_f = np.ascontiguousarray(y_batch, dtype=np.float32)
+        s2_f = np.ascontiguousarray(sigma2_batch, dtype=np.float32)
+        if y_f.ndim != 2 or y_f.shape[1] != self.m_code:
+            raise ValueError(f"y_batch shape {y_f.shape} must be (n_cws, {self.m_code})")
+        if s2_f.shape != y_f.shape:
+            raise ValueError(f"sigma2_batch shape {s2_f.shape} != y_batch shape {y_f.shape}")
+        n_cws = int(y_f.shape[0])
+
+        skip_u8: Optional[np.ndarray] = None
+        if skip_mask is not None:
+            skip_u8 = np.ascontiguousarray(skip_mask, dtype=np.uint8)
+            if skip_u8.shape != (n_cws,):
+                raise ValueError(f"skip_mask shape {skip_u8.shape} != ({n_cws},)")
+
+        hard_batch = np.empty((n_cws, self.n_code), dtype=np.uint8)
+        status_arr = np.zeros(n_cws, dtype=np.int32)
+        post_conf_arr = np.zeros(n_cws, dtype=np.float32)
+        out_batch = np.zeros((n_cws, self.k_info_cw), dtype=np.uint8)
+        ccdm_errs_arr = np.zeros(n_cws, dtype=np.int32)
+        xhat_batch = np.empty((n_cws, self.m_code), dtype=np.float32)
+
+        active_indices = np.arange(n_cws, dtype=np.int32) if skip_u8 is None else np.flatnonzero(skip_u8 == 0)
+        if len(active_indices) > 0:
+            rc = int(self.lib.ldpc_decode_sp_bicm_batch_slot(
+                self.slot,
+                n_cws,
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                self.amp_bits,
+                self.lsb_bits,
+                1 if self.bit_plane else 0,
+                1 if exact_logmap else 0,
+                1 if use_sp else 0,
+                max(1, int(bicm_passes)),
+                int(max_iter),
+                ctypes.c_float(damp if use_sp else alpha),
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                int(n_threads),
+                hard_batch.ctypes.data_as(c_u8p),
+                status_arr.ctypes.data_as(c_i32p),
+                post_conf_arr.ctypes.data_as(c_f32p) if return_post_conf else c_f32p(),
+            ))
+            if rc < 0:
+                raise RuntimeError(f"ldpc_decode_sp_bicm_batch_slot failed (rc={rc})")
+
+            lsb_w = self.lsb_bits
+            msb_w = self.msb_bits
+            n_bands = len(self.bands)
+            for ci_raw in active_indices:
+                ci = int(ci_raw)
+                st = int(status_arr[ci])
+                if st > 0:
+                    hard = hard_batch[ci]
+                    if self.bit_plane:
+                        sb2d = np.ascontiguousarray(hard[: self.k_code].reshape(self.amp_bits, self.m_code).T[:, ::-1])
+                    else:
+                        sb2d = hard[: self.k_code].reshape(self.m_code, self.amp_bits)
+                    g_amp = np.zeros(self.m_code, dtype=np.int32)
+                    for bit_i in range(self.amp_bits):
+                        g_amp |= sb2d[:, bit_i].astype(np.int32) << (self.amp_bits - 1 - bit_i)
+                    g_msb = g_amp >> lsb_w
+                    bkt_all = g_msb ^ (g_msb >> 1)
+                    bkt_all ^= bkt_all >> 2
+                    bkt_all ^= bkt_all >> 4
+                    bkt_all = bkt_all.astype(np.uint8)
+
+                    out = out_batch[ci]
+                    ce = 0
+                    out_pos = 0
+                    sym_pos = 0
+                    for b in self.bands:
+                        n, kc = b["n_syms"], b["k_ccdm"]
+                        if b.get("uniform", False):
+                            bkt_sl = bkt_all[sym_pos : sym_pos + n].astype(np.int32)
+                            mb_out = np.empty((n, msb_w), dtype=np.uint8)
+                            for bi_m in range(msb_w):
+                                mb_out[:, bi_m] = ((bkt_sl >> (msb_w - 1 - bi_m)) & 1).astype(np.uint8)
+                            out[out_pos : out_pos + kc] = mb_out.reshape(-1)
+                            out_pos += kc
+                        else:
+                            bkt_sl = np.ascontiguousarray(bkt_all[sym_pos : sym_pos + n], dtype=np.uint8)
+                            ccdm_out = np.zeros(kc, dtype=np.uint8)
+                            rc_c = int(self.lib.ccdm_decode(
+                                bkt_sl.ctypes.data_as(c_u8p), n,
+                                b["counts"].ctypes.data_as(c_i32p), self.n_buckets,
+                                ccdm_out.ctypes.data_as(c_u8p), kc,
+                            ))
+                            if rc_c != 0:
+                                ce += 1
+                            out[out_pos : out_pos + kc] = ccdm_out
+                            out_pos += kc
+                        out[out_pos : out_pos + lsb_w * n] = sb2d[sym_pos : sym_pos + n, msb_w : self.amp_bits].reshape(-1)
+                        out_pos += lsb_w * n
+                        sym_pos += n
+                    ccdm_errs_arr[ci] = ce
+                    if ce == 0:
+                        u = _gray_to_bin(g_amp)
+                        mag = (2 * u + 1).astype(np.float32)
+                        sgn = np.where(hard[self.k_code :] == 0, 1.0, -1.0).astype(np.float32)
+                        xhat_batch[ci] = sgn * mag * self.d_scale_vec
+                    else:
+                        self.lib.pam_hard_slice_generic_lsb(
+                            y_f[ci].ctypes.data_as(c_f32p), self.d_scale_vec.ctypes.data_as(c_f32p),
+                            self.band_id.ctypes.data_as(c_u8p), self.log_prior_mat.ctypes.data_as(c_f32p),
+                            self.amp_bits, lsb_w, self.m_code, xhat_batch[ci].ctypes.data_as(c_f32p),
+                        )
+                else:
+                    ccdm_errs_arr[ci] = n_bands
+                    self.lib.pam_hard_slice_generic_lsb(
+                        y_f[ci].ctypes.data_as(c_f32p), self.d_scale_vec.ctypes.data_as(c_f32p),
+                        self.band_id.ctypes.data_as(c_u8p), self.log_prior_mat.ctypes.data_as(c_f32p),
+                        self.amp_bits, lsb_w, self.m_code, xhat_batch[ci].ctypes.data_as(c_f32p),
+                    )
+
+        if return_post_conf:
+            return out_batch, status_arr, ccdm_errs_arr, xhat_batch, post_conf_arr
+        return out_batch, status_arr, ccdm_errs_arr, xhat_batch
 
 
 # =============================================================================
