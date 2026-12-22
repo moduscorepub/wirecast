@@ -1,8 +1,8 @@
-// pas_ldpc.c (v1.0) — Tri-Slot QC-LDPC (4M / 16M / 64M-QAM) + 128-Bucket Prefix-CCDM
-//                     + Exact Log-MAP BICM-ID Demapper + Exact phi(x) Layered Sum-Product BP
+// pas_ldpc_sf3.c (KT_SF3) — Quad-Slot QC-LDPC (4M / 16M / 64M / 256M-QAM) + <=128-Bucket Prefix-CCDM
+//                           + Exact FP64-Inner-Metric Log-MAP BICM-ID Demapper + Exact phi(x) Layered Sum-Product BP
 // Zero external dependencies; compiles cleanly under -Wall -Wextra -Werror:
 //   clang -O3 -mcpu=native -Wall -Wextra -Werror -fno-math-errno -fno-trapping-math \
-//         -shared -fPIC pas_ldpc.c -o libpas_ldpc.dylib -lm
+//         -shared -fPIC pas_ldpc_sf3.c -o libpas_ldpc_sf3.dylib -lm
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,28 +13,28 @@
 #define MAX_Z_LIFT 1024
 #define RMID 4                   // Dual-diagonal column-0 middle tap
 #define PA_SHIFT 1               // Dual-diagonal column-0 cyclic shift (girth >= 6)
-#define MAX_ROW_WT 64            // Fits KB=96 irregular (max ~48 data + 3 parity = 51)
-#define MAX_SLOTS 4              // 0: 4M (KB=80,Z=384), 1: 16M (KB=88,Z=384), 2: 64M (KB=96,Z=768)
+#define MAX_ROW_WT 64            // Fits KB=104 BitPlane-Reg3 (39 data + 3 parity = 42 <= 60)
+#define MAX_SLOTS 4              // 0: 4M (KB=80,Z=384), 1: 16M (KB=88,Z=384), 2: 64M (KB=96,Z=768), 3: 256M (KB=104,Z=768/1024)
 
 // -----------------------------------------------------------------------------
-// Fast L1-Cache LUTs for Exact Jacobian Log-Sum-Exp & Exact Sum-Product phi(x)
+// Fast L1-Cache LUTs for Exact FP64 Jacobian Log-Sum-Exp & Exact Sum-Product phi(x)
 // -----------------------------------------------------------------------------
-#define JAC_N 1024
-#define JAC_MAX 12.0f
+#define JAC_N 2048
+#define JAC_MAX 18.0
 #define PHI_EXP_MIN (-16)        // 2^-16 = 1.5258789e-5
 #define PHI_EXP_MAX 5            // 2^5   = 32.0
 #define PHI_OCTAVES (PHI_EXP_MAX - PHI_EXP_MIN) // 21 octaves
 #define PHI_LUT_LEN (PHI_OCTAVES * 256 + 1)     // 5,377 floats (~21.5 KB)
 
-static float g_jac_lut[JAC_N + 1];
+static double g_jac_lut[JAC_N + 1];
 static float g_phi_lut[PHI_LUT_LEN];
 static int g_luts_ready = 0;
 
 static void init_math_luts(void) {
     if (g_luts_ready) return;
     for (int i = 0; i <= JAC_N; i++) {
-        double d = ((double)i * (double)JAC_MAX) / (double)JAC_N;
-        g_jac_lut[i] = (float)log1p(exp(-d));
+        double d = ((double)i * JAC_MAX) / (double)JAC_N;
+        g_jac_lut[i] = log1p(exp(-d));
     }
     for (int idx = 0; idx < PHI_LUT_LEN; idx++) {
         int oct = idx >> 8;
@@ -49,18 +49,15 @@ static void init_math_luts(void) {
     g_luts_ready = 1;
 }
 
-static inline float jac_add(float a, float b) {
-    if (!isfinite(a)) return isfinite(b) ? b : -1e30f;
-    if (!isfinite(b)) return a;
-    if (a < -1e20f) return b;
-    if (b < -1e20f) return a;
-    float m = (a > b) ? a : b;
-    float d = (a > b) ? (a - b) : (b - a);
+static inline double jac_add_d(double a, double b) {
+    if (a < -1e200) return b;
+    double m = (a > b) ? a : b;
+    double d = fabs(a - b);
     if (!(d < JAC_MAX)) return m;
-    float pos = d * ((float)JAC_N / JAC_MAX);
+    double pos = d * ((double)JAC_N / JAC_MAX);
     int idx = (int)pos;
-    if (idx >= JAC_N) return m;
-    float frac = pos - (float)idx;
+    if (idx < 0 || idx >= JAC_N) return m;
+    double frac = pos - (double)idx;
     return m + g_jac_lut[idx] + frac * (g_jac_lut[idx + 1] - g_jac_lut[idx]);
 }
 
@@ -497,7 +494,7 @@ int32_t ldpc_decode_sp_slot(int32_t slot, const float *llr_in, uint8_t *hard_out
 }
 
 // -----------------------------------------------------------------------------
-// Exact 64-bit Arithmetic CCDM for A <= 128 MSB Buckets (32=4M, 64=16M, 128=64M!)
+// Exact 64-bit Arithmetic CCDM for A <= 128 MSB Buckets (32 / 64 / 128 buckets!)
 // -----------------------------------------------------------------------------
 #define AC_PREC 30
 #define AC_FULL (1ULL << AC_PREC)
@@ -648,83 +645,88 @@ int32_t ccdm_decode(const uint8_t *syms_in, int32_t n_syms,
 }
 
 // -----------------------------------------------------------------------------
-// Unified Exact Log-MAP + BICM-ID Demapper & Hard Slicer (2048 / 4096 / 8192-PAM)
-//   amp_bits = 10 -> 2048-PAM ( 4M-QAM,  32 buckets)
-//   amp_bits = 11 -> 4096-PAM (16M-QAM,  64 buckets)
-//   amp_bits = 12 -> 8192-PAM (64M-QAM, 128 buckets)
+// Unified Exact FP64-Inner-Metric Log-MAP + BICM-ID Demapper & Hard Slicer
+//   amp_bits = 10 ->  2048-PAM (  4M-QAM), lsb_bits in [5..8] (<= 32 buckets)
+//   amp_bits = 11 ->  4096-PAM ( 16M-QAM), lsb_bits in [5..8] (<= 64 buckets)
+//   amp_bits = 12 ->  8192-PAM ( 64M-QAM), lsb_bits in [5..8] (<=128 buckets)
+//   amp_bits = 13 -> 16384-PAM (256M-QAM), lsb_bits in [6..8] (32/64/128 buckets)
 // -----------------------------------------------------------------------------
-void pam_demap_logmap_bicm(const float *y_norm, const float *sigma2,
-                           const float *d_scale, const uint8_t *band_id,
-                           const float *log_prior_bands,
-                           const float *ext_llr, // NULL on Pass 1; LDPC extrinsic LLR on Pass 2 BICM-ID
-                           int32_t amp_bits, int32_t n_syms, int32_t exact_logmap,
-                           float *llr_cw) {
+void pam_demap_logmap_bicm_lsb(const float *y_norm, const float *sigma2,
+                               const float *d_scale, const uint8_t *band_id,
+                               const float *log_prior_bands,
+                               const float *ext_llr, // NULL on Pass 1; LDPC extrinsic LLR on Pass 2 BICM-ID
+                               int32_t amp_bits, int32_t lsb_bits, int32_t n_syms,
+                               int32_t exact_logmap, float *llr_cw) {
     init_math_luts();
-    if (amp_bits < 10 || amp_bits > 12 || n_syms <= 0) return;
+    if (amp_bits < 10 || amp_bits > 13 || lsb_bits < 5 || lsb_bits > 8 || n_syms <= 0) return;
+    const int32_t msb_bits = amp_bits - lsb_bits;
+    if (msb_bits < 1 || msb_bits > 7) return; // Keeps n_buckets <= 128
 
     const int32_t k_code = n_syms * amp_bits;
-    const int32_t n_levels = 1 << (amp_bits + 1); // 2048, 4096, 8192
+    const int32_t n_levels = 1 << (amp_bits + 1); // 2048, 4096, 8192, 16384
     const int32_t max_k = n_levels - 1;
-    const int32_t n_buckets = 1 << (amp_bits - 5); // 32, 64, 128
-    const int32_t max_win = (amp_bits == 12) ? 512 : ((amp_bits == 11) ? 256 : 128);
-    const float LLR_CLIP = (amp_bits >= 11) ? 26.0f : 24.0f;
+    const int32_t n_buckets = 1 << msb_bits;      // <= 128
+    const int32_t max_win = 1 << (amp_bits - 3);  // 128, 256, 512, 1024
+    const double LLR_CLIP = (amp_bits >= 11) ? 26.0 : 24.0;
 
     for (int s = 0; s < n_syms; s++) {
-        float yv = y_norm[s];
-        float s2 = sigma2[s];
-        float ds = d_scale[s];
+        double yv = (double)y_norm[s];
+        double s2 = (double)sigma2[s];
+        double ds = (double)d_scale[s];
 
-        if (!isfinite(yv) || !isfinite(s2) || !isfinite(ds) || s2 < 0.0f || s2 > 0.05f || ds <= 0.0f) {
+        if (!isfinite(yv) || !isfinite(s2) || !isfinite(ds) || s2 < 0.0 || s2 > 0.05 || ds <= 0.0) {
             for (int b = 0; b < amp_bits; b++) llr_cw[s * amp_bits + b] = 0.0f;
             llr_cw[k_code + s] = 0.0f;
             continue;
         }
-        if (s2 < 1e-13f) s2 = 1e-13f;
+        if (s2 < 1e-13) s2 = 1e-13;
 
-        float y_int = yv / ds;
-        float inv_2s2 = (ds * ds) / (2.0f * s2);
+        // Exact FP64 inner metric: eliminates FP32 ULP quantization (2^-9 at +-16383)
+        // and catastrophic cancellation in acc[b][0] - acc[b][1] up through SNR >= 82 dB.
+        double y_int = yv / ds;
+        double inv_2s2 = (ds * ds) / (2.0 * s2);
         const float *lp = log_prior_bands + ((int)band_id[s]) * n_buckets;
 
-        float e_in[13];
+        double e_in[14];
         if (ext_llr != NULL) {
             for (int b = 0; b < amp_bits; b++) {
-                float ev = ext_llr[s * amp_bits + b];
-                if (!isfinite(ev)) ev = isnan(ev) ? 0.0f : (ev > 0.0f ? 16.0f : -16.0f);
-                e_in[b] = (ev > 16.0f) ? 16.0f : ((ev < -16.0f) ? -16.0f : ev);
+                double ev = (double)ext_llr[s * amp_bits + b];
+                if (!isfinite(ev)) ev = isnan(ev) ? 0.0 : (ev > 0.0 ? 16.0 : -16.0);
+                e_in[b] = (ev > 16.0) ? 16.0 : ((ev < -16.0) ? -16.0 : ev);
             }
-            float es = ext_llr[k_code + s];
-            if (!isfinite(es)) es = isnan(es) ? 0.0f : (es > 0.0f ? 16.0f : -16.0f);
-            e_in[amp_bits] = (es > 16.0f) ? 16.0f : ((es < -16.0f) ? -16.0f : es);
+            double es = (double)ext_llr[k_code + s];
+            if (!isfinite(es)) es = isnan(es) ? 0.0 : (es > 0.0 ? 16.0 : -16.0);
+            e_in[amp_bits] = (es > 16.0) ? 16.0 : ((es < -16.0) ? -16.0 : es);
         } else {
-            for (int b = 0; b <= amp_bits; b++) e_in[b] = 0.0f;
+            for (int b = 0; b <= amp_bits; b++) e_in[b] = 0.0;
         }
 
-        float wf = ceilf(3.0f * sqrtf(s2) / ds) + 4.0f;
-        int win = (wf < 16.0f) ? 16 : ((wf > (float)max_win) ? max_win : (int)wf);
+        double wf = ceil(4.2 * sqrt(s2) / ds) + 4.0;
+        int win = (wf < 16.0) ? 16 : ((wf > (double)max_win) ? max_win : (int)wf);
 
-        float kf = floorf((y_int + (float)max_k) * 0.5f + 0.5f);
-        int k0 = (kf < 0.0f) ? 0 : ((kf > (float)max_k) ? max_k : (int)kf);
+        double kf = floor((y_int + (double)max_k) * 0.5 + 0.5);
+        int k0 = (kf < 0.0) ? 0 : ((kf > (double)max_k) ? max_k : (int)kf);
 
         int k_lo = k0 - win; if (k_lo < 0) k_lo = 0;
         int k_hi = k0 + win; if (k_hi > max_k) k_hi = max_k;
 
-        float acc[13][2];
-        for (int b = 0; b <= amp_bits; b++) { acc[b][0] = -1e30f; acc[b][1] = -1e30f; }
+        double acc[14][2];
+        for (int b = 0; b <= amp_bits; b++) { acc[b][0] = -1e300; acc[b][1] = -1e300; }
 
         int best_k = -1;
-        float best_metric = -1e30f;
+        double best_metric = -1e300;
 
         for (int k = k_lo; k <= k_hi; k++) {
             int a = 2 * k - max_k;
             int sgn = (a < 0) ? 1 : 0;
             int mag = sgn ? -a : a;
             int u = (mag - 1) >> 1;
-            int bucket = u >> 5;
-            float prior = lp[bucket];
-            if (prior < -1e20f) continue;
+            int bucket = u >> lsb_bits;
+            double prior = (double)lp[bucket];
+            if (prior < -1e20) continue;
 
-            float diff = y_int - (float)a;
-            float m = -diff * diff * inv_2s2 + prior;
+            double diff = y_int - (double)a;
+            double m = -diff * diff * inv_2s2 + prior;
             int g = u ^ (u >> 1);
 
             if (ext_llr != NULL) {
@@ -739,9 +741,9 @@ void pam_demap_logmap_bicm(const float *y_norm, const float *sigma2,
             if (exact_logmap) {
                 for (int b = 0; b < amp_bits; b++) {
                     int bit = (g >> (amp_bits - 1 - b)) & 1;
-                    acc[b][bit] = jac_add(acc[b][bit], m);
+                    acc[b][bit] = jac_add_d(acc[b][bit], m);
                 }
-                acc[amp_bits][sgn] = jac_add(acc[amp_bits][sgn], m);
+                acc[amp_bits][sgn] = jac_add_d(acc[amp_bits][sgn], m);
             } else {
                 for (int b = 0; b < amp_bits; b++) {
                     int bit = (g >> (amp_bits - 1 - b)) & 1;
@@ -762,13 +764,13 @@ void pam_demap_logmap_bicm(const float *y_norm, const float *sigma2,
         int u_best = ((sgn_best ? -a_best : a_best) - 1) >> 1;
         int g_best = u_best ^ (u_best >> 1);
 
-        float edge_dist = (float)(2 * win) * ds;
-        float fallback_mag = (edge_dist * edge_dist) / (2.0f * s2);
+        double edge_dist = (double)(2 * win) * ds;
+        double fallback_mag = (edge_dist * edge_dist) / (2.0 * s2);
         if (fallback_mag > LLR_CLIP) fallback_mag = LLR_CLIP;
 
         for (int b = 0; b < amp_bits; b++) {
-            float llr;
-            if (acc[b][0] > -1e20f && acc[b][1] > -1e20f) {
+            double llr;
+            if (acc[b][0] > -1e200 && acc[b][1] > -1e200) {
                 llr = (acc[b][0] - acc[b][1]) - e_in[b];
             } else {
                 int bit = (g_best >> (amp_bits - 1 - b)) & 1;
@@ -776,82 +778,115 @@ void pam_demap_logmap_bicm(const float *y_norm, const float *sigma2,
             }
             if (llr > LLR_CLIP) llr = LLR_CLIP;
             else if (llr < -LLR_CLIP) llr = -LLR_CLIP;
-            llr_cw[s * amp_bits + b] = llr;
+            llr_cw[s * amp_bits + b] = (float)llr;
         }
 
-        float llr_s;
-        if (acc[amp_bits][0] > -1e20f && acc[amp_bits][1] > -1e20f) {
+        double llr_s;
+        if (acc[amp_bits][0] > -1e200 && acc[amp_bits][1] > -1e200) {
             llr_s = (acc[amp_bits][0] - acc[amp_bits][1]) - e_in[amp_bits];
         } else {
             llr_s = sgn_best ? -fallback_mag : fallback_mag;
         }
         if (llr_s > LLR_CLIP) llr_s = LLR_CLIP;
         else if (llr_s < -LLR_CLIP) llr_s = -LLR_CLIP;
-        llr_cw[k_code + s] = llr_s;
+        llr_cw[k_code + s] = (float)llr_s;
+    }
+}
+
+void pam_demap_logmap_bicm(const float *y_norm, const float *sigma2,
+                           const float *d_scale, const uint8_t *band_id,
+                           const float *log_prior_bands,
+                           const float *ext_llr,
+                           int32_t amp_bits, int32_t n_syms, int32_t exact_logmap,
+                           float *llr_cw) {
+    int32_t lsb_bits = (amp_bits == 13) ? 8 : 5;
+    pam_demap_logmap_bicm_lsb(y_norm, sigma2, d_scale, band_id, log_prior_bands,
+                              ext_llr, amp_bits, lsb_bits, n_syms, exact_logmap, llr_cw);
+}
+
+void pam_hard_slice_generic_lsb(const float *y_norm, const float *d_scale, const uint8_t *band_id,
+                                const float *log_prior_bands, int32_t amp_bits, int32_t lsb_bits,
+                                int32_t n_syms, float *x_hat) {
+    if (amp_bits < 10 || amp_bits > 13 || lsb_bits < 5 || lsb_bits > 8 || n_syms <= 0) return;
+    const int32_t msb_bits = amp_bits - lsb_bits;
+    if (msb_bits < 1 || msb_bits > 7) return;
+    const int32_t max_k = (1 << (amp_bits + 1)) - 1;
+    const int32_t n_buckets = 1 << msb_bits;
+    const int32_t lsb_mask = (1 << lsb_bits) - 1;
+
+    for (int s = 0; s < n_syms; s++) {
+        double yv = (double)y_norm[s];
+        double ds = (double)d_scale[s];
+        if (!isfinite(yv) || !isfinite(ds) || ds <= 0.0) { x_hat[s] = 0.0f; continue; }
+        const float *lp = log_prior_bands + ((int)band_id[s]) * n_buckets;
+        double y_int = yv / ds;
+        double kf = floor((y_int + (double)max_k) * 0.5 + 0.5);
+        int k0 = (kf < 0.0) ? 0 : ((kf > (double)max_k) ? max_k : (int)kf);
+        int a = 2 * k0 - max_k;
+        int sgn = (a < 0) ? 1 : 0;
+        int mag = sgn ? -a : a;
+        int u = (mag - 1) >> 1;
+        int bkt = u >> lsb_bits;
+        if (lp[bkt] < -1e20f) {
+            while (bkt > 0 && lp[bkt] < -1e20f) bkt--;
+            u = (bkt << lsb_bits) | lsb_mask;
+            mag = 2 * u + 1;
+            a = sgn ? -mag : mag;
+        }
+        x_hat[s] = (float)((double)a * ds);
     }
 }
 
 void pam_hard_slice_generic(const float *y_norm, const float *d_scale, const uint8_t *band_id,
                             const float *log_prior_bands, int32_t amp_bits, int32_t n_syms, float *x_hat) {
-    if (amp_bits < 10 || amp_bits > 12 || n_syms <= 0) return;
-    const int32_t max_k = (1 << (amp_bits + 1)) - 1;
-    const int32_t n_buckets = 1 << (amp_bits - 5);
-
-    for (int s = 0; s < n_syms; s++) {
-        float yv = y_norm[s];
-        float ds = d_scale[s];
-        if (!isfinite(yv) || !isfinite(ds) || ds <= 0.0f) { x_hat[s] = 0.0f; continue; }
-        const float *lp = log_prior_bands + ((int)band_id[s]) * n_buckets;
-        float y_int = yv / ds;
-        float kf = floorf((y_int + (float)max_k) * 0.5f + 0.5f);
-        int k0 = (kf < 0.0f) ? 0 : ((kf > (float)max_k) ? max_k : (int)kf);
-        int a = 2 * k0 - max_k;
-        int sgn = (a < 0) ? 1 : 0;
-        int mag = sgn ? -a : a;
-        int u = (mag - 1) >> 1;
-        int bkt = u >> 5;
-        if (lp[bkt] < -1e20f) {
-            while (bkt > 0 && lp[bkt] < -1e20f) bkt--;
-            u = (bkt << 5) | 31;
-            mag = 2 * u + 1;
-            a = sgn ? -mag : mag;
-        }
-        x_hat[s] = (float)a * ds;
-    }
+    int32_t lsb_bits = (amp_bits == 13) ? 8 : 5;
+    pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, amp_bits, lsb_bits, n_syms, x_hat);
 }
 
-// Backward-compatible v0.7/v0.8 entrypoints (automatically upgraded to Exact Log-MAP!)
+// Backward-compatible v0.7/v0.8/v1.0 entrypoints + v1.1 16384-PAM wrappers
 void pam2048_demap_llr(const float *y_norm, const float *sigma2,
                        const float *d_scale, const uint8_t *band_id,
                        const float *log_prior_bands, int32_t n_syms, float *llr_cw) {
-    pam_demap_logmap_bicm(y_norm, sigma2, d_scale, band_id, log_prior_bands, NULL, 10, n_syms, 1, llr_cw);
+    pam_demap_logmap_bicm_lsb(y_norm, sigma2, d_scale, band_id, log_prior_bands, NULL, 10, 5, n_syms, 1, llr_cw);
 }
 
 void pam2048_hard_slice(const float *y_norm, const float *d_scale, const uint8_t *band_id,
                         const float *log_prior_bands, int32_t n_syms, float *x_hat) {
-    pam_hard_slice_generic(y_norm, d_scale, band_id, log_prior_bands, 10, n_syms, x_hat);
+    pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, 10, 5, n_syms, x_hat);
 }
 
 void pam4096_demap_llr(const float *y_norm, const float *sigma2,
                        const float *d_scale, const uint8_t *band_id,
                        const float *log_prior_bands, int32_t n_syms, int32_t k_code, float *llr_cw) {
     (void)k_code;
-    pam_demap_logmap_bicm(y_norm, sigma2, d_scale, band_id, log_prior_bands, NULL, 11, n_syms, 1, llr_cw);
+    pam_demap_logmap_bicm_lsb(y_norm, sigma2, d_scale, band_id, log_prior_bands, NULL, 11, 5, n_syms, 1, llr_cw);
 }
 
 void pam4096_hard_slice(const float *y_norm, const float *d_scale, const uint8_t *band_id,
                         const float *log_prior_bands, int32_t n_syms, float *x_hat) {
-    pam_hard_slice_generic(y_norm, d_scale, band_id, log_prior_bands, 11, n_syms, x_hat);
+    pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, 11, 5, n_syms, x_hat);
 }
 
 void pam8192_demap_llr(const float *y_norm, const float *sigma2,
                        const float *d_scale, const uint8_t *band_id,
                        const float *log_prior_bands, const float *ext_llr,
                        int32_t n_syms, float *llr_cw) {
-    pam_demap_logmap_bicm(y_norm, sigma2, d_scale, band_id, log_prior_bands, ext_llr, 12, n_syms, 1, llr_cw);
+    pam_demap_logmap_bicm_lsb(y_norm, sigma2, d_scale, band_id, log_prior_bands, ext_llr, 12, 5, n_syms, 1, llr_cw);
 }
 
 void pam8192_hard_slice(const float *y_norm, const float *d_scale, const uint8_t *band_id,
                         const float *log_prior_bands, int32_t n_syms, float *x_hat) {
-    pam_hard_slice_generic(y_norm, d_scale, band_id, log_prior_bands, 12, n_syms, x_hat);
+    pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, 12, 5, n_syms, x_hat);
+}
+
+void pam16384_demap_llr(const float *y_norm, const float *sigma2,
+                        const float *d_scale, const uint8_t *band_id,
+                        const float *log_prior_bands, const float *ext_llr,
+                        int32_t lsb_bits, int32_t n_syms, float *llr_cw) {
+    pam_demap_logmap_bicm_lsb(y_norm, sigma2, d_scale, band_id, log_prior_bands, ext_llr, 13, lsb_bits, n_syms, 1, llr_cw);
+}
+
+void pam16384_hard_slice(const float *y_norm, const float *d_scale, const uint8_t *band_id,
+                         const float *log_prior_bands, int32_t lsb_bits, int32_t n_syms, float *x_hat) {
+    pam_hard_slice_generic_lsb(y_norm, d_scale, band_id, log_prior_bands, 13, lsb_bits, n_syms, x_hat);
 }

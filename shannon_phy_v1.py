@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""shannon_phy_v1.py — v1.0 Shannon-Limit PHY Engine for Wirecast/Speedcast.
+"""shannon_phy_v1.py — v1.1a+ Shannon-Limit PHY Engine for Wirecast/Speedcast.
 
 Modules (importable directly into speedcast_modem.py):
-  1. PasLdpcV1                : Tri-slot C99 4M / 16M / 64M-QAM (8192-PAM, Z=768 irregular)
-                                + Exact Log-MAP + Exact phi(x) Sum-Product BP + 2-pass BICM-ID
-  2. CodewordErasureOuterCode : ~2% GF(2^8) Cauchy MDS codeword-level erasure code (replaces RS(255,239))
+  1. PasLdpcV1                : Quad-slot C99 4M / 16M / 64M / 256M-QAM (16384-PAM, Z=1024, R=13/14)
+                                + FP64-inner Exact Log-MAP + Exact phi(x) Sum-Product BP + 2-pass BICM-ID
+  2. CodewordErasureOuterCode : ~1.5-2% GF(2^8) Cauchy MDS codeword-level erasure code (replaces RS(255,239))
   3. fit_mmse_teq             : 32-tap RX MSSNR Time-Domain Equalizer (shortens causal tail for CP=16)
   4. volterra_4x_data_aided_nlc : Pass-2 full-band 4x anti-aliased Volterra + cross-memory NLC
-  5. Overdrive Sweep CLI      : Full-Nyquist (bins 4..496) -18..-6 dBFS live hardware ceiling probe
+  5. SF1 Sub-Symbol Warp DSP  : true_peak_4x + Orthogonal AIC Guard-Well + Brickwall 22.5 kHz Clock Pilot
+                                + Pass-2 187.5 Hz Joint L+R 257-tap Matched-Filter Warp
+  6. Overdrive Sweep CLI      : Full-Nyquist (bins 4..496) -18..-6 dBFS live hardware ceiling probe (w/ 4x true peak & h256)
 
 CLI Usage:
-  Run full v1.0 kill-test + Shannon gap audit:
+  Run full v1.1a+ kill-test + Shannon gap audit:
     uv run --with numpy --with scipy python3 shannon_phy_v1.py selftest
 
   Generate live -18..-6 dBFS overdrive sweep WAV (48/96/192 kHz):
     uv run --with numpy --with scipy python3 shannon_phy_v1.py sweep-gen -o sweep_48k.wav --fs 48000
 
-  Analyze captured overdrive sweep WAV -> auto-emit pas-shannon JSON:
+  Analyze captured overdrive sweep WAV -> auto-emit pas-shannon / pas-256m JSON:
     uv run --with numpy --with scipy python3 shannon_phy_v1.py sweep-analyze sweep_rx.wav --fs 48000 --save-json cal_shannon.json
 """
 from __future__ import annotations
@@ -39,7 +41,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy import linalg, signal
+from scipy import interpolate, linalg, signal
 
 # =============================================================================
 # 1. C99 v1.0 Shared Library Loader & Irregular Z=768 Protograph Builder
@@ -47,9 +49,10 @@ from scipy import linalg, signal
 
 _MB = 8
 _SLOT_SPECS = {
-    "4m":  {"slot": 0, "kb": 80, "z": 384, "amp_bits": 10, "buckets": 32,  "seed": 20260401, "irreg": False, "bit_plane": False},
-    "16m": {"slot": 1, "kb": 88, "z": 384, "amp_bits": 11, "buckets": 64,  "seed": 20260416, "irreg": False, "bit_plane": False},
-    "64m": {"slot": 2, "kb": 96, "z": 768, "amp_bits": 12, "buckets": 128, "seed": 20260640, "irreg": True,  "bit_plane": True},
+    "4m":   {"slot": 0, "kb": 80,  "z": 384,  "amp_bits": 10, "lsb_bits": 5, "buckets": 32,  "seed": 20260401, "irreg": False, "bit_plane": False},
+    "16m":  {"slot": 1, "kb": 88,  "z": 384,  "amp_bits": 11, "lsb_bits": 5, "buckets": 64,  "seed": 20260416, "irreg": False, "bit_plane": False},
+    "64m":  {"slot": 2, "kb": 96,  "z": 768,  "amp_bits": 12, "lsb_bits": 5, "buckets": 128, "seed": 20260640, "irreg": True,  "bit_plane": True},
+    "256m": {"slot": 3, "kb": 104, "z": 1024, "amp_bits": 13, "lsb_bits": 8, "buckets": 32,  "seed": 20262560, "irreg": True,  "bit_plane": True},
 }
 
 _LIB_V1: Optional[ctypes.CDLL] = None
@@ -69,9 +72,11 @@ def build_qc_base_matrix(kb: int, z_lift: int, seed: int, irregular: bool = Fals
     for r in range(_MB - 1):
         used_diffs[(r, r + 1)].add(0)
 
-    if irregular and kb == 96:
-        # 12 bit-plane groups x 8 cols each = 96 cols; each group has exact row weight 3 (zero noisy-LSB clustering)
-        groups = [(list(range(bp * 8, (bp + 1) * 8)), [3] * 8) for bp in range(12)]
+    if irregular and kb % _MB == 0 and kb >= 80:
+        # Generalized BitPlane-Reg3: (kb // 8) bit-plane groups x 8 cols each; each group has exact row weight 3
+        # (12x8 for 64M-QAM Slot 2, 13x8 for 256M-QAM Slot 3; zero noisy-LSB clustering, girth >= 6)
+        n_bp = kb // _MB
+        groups = [(list(range(bp * _MB, (bp + 1) * _MB)), [3] * _MB) for bp in range(n_bp)]
     else:
         groups = [(list(range(kb)), [4] * 16 + [3] * (kb - 16))]
 
@@ -159,8 +164,15 @@ def load_pas_v1_lib() -> ctypes.CDLL:
         c_f32p, c_f32p, c_f32p, c_u8p, c_f32p, c_f32p,
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_f32p,
     ]
+    lib.pam_demap_logmap_bicm_lsb.argtypes = [
+        c_f32p, c_f32p, c_f32p, c_u8p, c_f32p, c_f32p,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_f32p,
+    ]
     lib.pam_hard_slice_generic.argtypes = [
         c_f32p, c_f32p, c_u8p, c_f32p, ctypes.c_int32, ctypes.c_int32, c_f32p,
+    ]
+    lib.pam_hard_slice_generic_lsb.argtypes = [
+        c_f32p, c_f32p, c_u8p, c_f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_f32p,
     ]
 
     for mode, sp in _SLOT_SPECS.items():
@@ -175,11 +187,31 @@ def load_pas_v1_lib() -> ctypes.CDLL:
     return lib
 
 
-def _design_pas_band_v1(n_syms: int, target_h_msb: float, n_buckets: int) -> dict:
+def _design_pas_band_v1(n_syms: int, target_h_msb: float, n_buckets: int, lsb_bits: int = 5) -> dict:
+    bkt_span = 1 << lsb_bits
+    msb_bits = int(round(math.log2(n_buckets)))
     e2_b = np.array(
-        [np.mean((2 * np.arange(32 * b, 32 * (b + 1)) + 1) ** 2) for b in range(n_buckets)],
+        [np.mean((2 * np.arange(bkt_span * b, bkt_span * (b + 1)) + 1) ** 2) for b in range(n_buckets)],
         dtype=np.float64,
     )
+
+    # nu=0 exact uniform bypass when target_h_msb >= msb_bits (zero CCDM type-class rate loss!)
+    if target_h_msb >= float(msb_bits) - 1e-6:
+        p_emp = np.full(n_buckets, 1.0 / float(n_buckets), dtype=np.float64)
+        cnt = np.full(n_buckets, n_syms // n_buckets, dtype=np.int32)
+        rem = n_syms - int(cnt.sum())
+        if rem > 0:
+            cnt[:rem] += 1
+        d_scale = float(1.0 / math.sqrt(float(np.sum(p_emp * e2_b))))
+        log_prior = np.full(n_buckets, -math.log(float(n_buckets)), dtype=np.float32)
+        return {
+            "counts": np.ascontiguousarray(cnt, dtype=np.int32),
+            "n_syms": n_syms,
+            "k_ccdm": n_syms * msb_bits,
+            "d_scale": d_scale,
+            "log_prior": np.ascontiguousarray(log_prior, dtype=np.float32),
+            "uniform": True,
+        }
 
     def _ent(nu: float) -> tuple[float, np.ndarray]:
         logw = -nu * e2_b
@@ -217,6 +249,7 @@ def _design_pas_band_v1(n_syms: int, target_h_msb: float, n_buckets: int) -> dic
         "k_ccdm": k_ccdm,
         "d_scale": d_scale,
         "log_prior": np.ascontiguousarray(log_prior, dtype=np.float32),
+        "uniform": False,
     }
 
 
@@ -230,9 +263,9 @@ def _gray_to_bin(g: np.ndarray) -> np.ndarray:
 
 
 class PasLdpcV1:
-    """Tri-mode Prefix-PAS + C99 Exact Sum-Product BP + BICM-ID engine ('4m', '16m', '64m')."""
+    """Quad-mode Prefix-PAS + C99 Exact FP64-Metric Sum-Product BP + BICM-ID engine ('4m', '16m', '64m', '256m')."""
 
-    def __init__(self, band_specs: tuple[tuple[int, float], ...], pas_mode: str = "64m"):
+    def __init__(self, band_specs: tuple[tuple[int, float], ...], pas_mode: str = "64m", lsb_bits: Optional[int] = None):
         sp = _SLOT_SPECS[pas_mode]
         self.lib = load_pas_v1_lib()
         self.pas_mode = pas_mode
@@ -242,13 +275,15 @@ class PasLdpcV1:
         self.k_code = sp["kb"] * self.z_lift
         self.n_code = self.k_code + self.m_code
         self.amp_bits = sp["amp_bits"]
-        self.msb_bits = self.amp_bits - 5
-        self.n_buckets = sp["buckets"]
+        self.lsb_bits = int(sp["lsb_bits"] if lsb_bits is None else lsb_bits)
+        self.msb_bits = self.amp_bits - self.lsb_bits
+        self.n_buckets = 1 << self.msb_bits
         self.bit_plane = bool(sp["bit_plane"])
+        assert 5 <= self.lsb_bits <= 8 and 1 <= self.msb_bits <= 7
         assert sum(n for n, _ in band_specs) == self.m_code, f"Band sum must equal m_code={self.m_code}"
 
-        self.bands = [_design_pas_band_v1(n, h, self.n_buckets) for n, h in band_specs]
-        self.k_info_cw = sum(b["k_ccdm"] + 5 * b["n_syms"] for b in self.bands)
+        self.bands = [_design_pas_band_v1(n, h, self.n_buckets, lsb_bits=self.lsb_bits) for n, h in band_specs]
+        self.k_info_cw = sum(b["k_ccdm"] + self.lsb_bits * b["n_syms"] for b in self.bands)
 
         self.band_id = np.empty(self.m_code, dtype=np.uint8)
         self.d_scale_vec = np.empty(self.m_code, dtype=np.float32)
@@ -268,30 +303,37 @@ class PasLdpcV1:
         sys_bits = np.empty(self.k_code, dtype=np.uint8)
         buckets_all = np.empty(self.m_code, dtype=np.uint8)
         lsbs_all = np.empty(self.m_code, dtype=np.int32)
+        lsb_w = self.lsb_bits
+        msb_w = self.msb_bits
+        lsb_shifts = np.arange(lsb_w - 1, -1, -1, dtype=np.int32)
+        msb_shifts = np.arange(msb_w - 1, -1, -1, dtype=np.int32)
 
         in_pos = 0
         sym_pos = 0
         for b in self.bands:
             n, kc = b["n_syms"], b["k_ccdm"]
-            ccdm_in = np.ascontiguousarray(info_bits[in_pos : in_pos + kc], dtype=np.uint8)
-            in_pos += kc
-            bkt = np.empty(n, dtype=np.uint8)
-            self.lib.ccdm_encode(
-                ccdm_in.ctypes.data_as(c_u8p), kc,
-                b["counts"].ctypes.data_as(c_i32p), self.n_buckets, n,
-                bkt.ctypes.data_as(c_u8p),
-            )
+            if b.get("uniform", False):
+                mb = info_bits[in_pos : in_pos + kc].reshape(n, msb_w).astype(np.int32)
+                bkt = np.sum(mb << msb_shifts[None, :], axis=1).astype(np.uint8)
+                in_pos += kc
+            else:
+                ccdm_in = np.ascontiguousarray(info_bits[in_pos : in_pos + kc], dtype=np.uint8)
+                in_pos += kc
+                bkt = np.empty(n, dtype=np.uint8)
+                self.lib.ccdm_encode(
+                    ccdm_in.ctypes.data_as(c_u8p), kc,
+                    b["counts"].ctypes.data_as(c_i32p), self.n_buckets, n,
+                    bkt.ctypes.data_as(c_u8p),
+                )
             buckets_all[sym_pos : sym_pos + n] = bkt
-            lb = info_bits[in_pos : in_pos + 5 * n].reshape(n, 5).astype(np.int32)
-            in_pos += 5 * n
-            lsbs_all[sym_pos : sym_pos + n] = (
-                (lb[:, 0] << 4) | (lb[:, 1] << 3) | (lb[:, 2] << 2) | (lb[:, 3] << 1) | lb[:, 4]
-            )
+            lb = info_bits[in_pos : in_pos + lsb_w * n].reshape(n, lsb_w).astype(np.int32)
+            in_pos += lsb_w * n
+            lsbs_all[sym_pos : sym_pos + n] = np.sum(lb << lsb_shifts[None, :], axis=1)
             sym_pos += n
 
         b_i = buckets_all.astype(np.int32)
         g_msb = b_i ^ (b_i >> 1)
-        g_amp = (g_msb << 5) | lsbs_all
+        g_amp = (g_msb << lsb_w) | lsbs_all
         sb2d = np.empty((self.m_code, self.amp_bits), dtype=np.uint8)
         for bit_i in range(self.amp_bits):
             sb2d[:, bit_i] = ((g_amp >> (self.amp_bits - 1 - bit_i)) & 1).astype(np.uint8)
@@ -318,7 +360,8 @@ class PasLdpcV1:
         bicm_passes: int = 2,
         damp: float = 0.98,
         alpha: float = 0.75,
-    ) -> tuple[np.ndarray, int, int, np.ndarray]:
+        return_post_conf: bool = False,
+    ) -> tuple:
         c_u8p = ctypes.POINTER(ctypes.c_uint8)
         c_i32p = ctypes.POINTER(ctypes.c_int32)
         c_f32p = ctypes.POINTER(ctypes.c_float)
@@ -329,13 +372,15 @@ class PasLdpcV1:
         llr_ldpc = np.empty(self.n_code, dtype=np.float32) if self.bit_plane else llr
         hard = np.empty(self.n_code, dtype=np.uint8)
         post = np.empty(self.n_code, dtype=np.float32)
+        lsb_w = self.lsb_bits
+        msb_w = self.msb_bits
 
-        # Pass 1: Channel Exact Log-MAP -> Layered SP (or NMS)
-        self.lib.pam_demap_logmap_bicm(
+        # Pass 1: Channel Exact FP64-Metric Log-MAP -> Layered SP (or NMS)
+        self.lib.pam_demap_logmap_bicm_lsb(
             y_f.ctypes.data_as(c_f32p), s2_f.ctypes.data_as(c_f32p),
             self.d_scale_vec.ctypes.data_as(c_f32p), self.band_id.ctypes.data_as(c_u8p),
             self.log_prior_mat.ctypes.data_as(c_f32p), None,
-            self.amp_bits, self.m_code, 1 if exact_logmap else 0, llr.ctypes.data_as(c_f32p),
+            self.amp_bits, lsb_w, self.m_code, 1 if exact_logmap else 0, llr.ctypes.data_as(c_f32p),
         )
         if self.bit_plane:
             llr_ldpc[: self.k_code] = llr[: self.k_code].reshape(self.m_code, self.amp_bits)[:, ::-1].T.reshape(-1)
@@ -358,11 +403,11 @@ class PasLdpcV1:
                 ext[self.k_code :] = ext_ldpc[self.k_code :]
             else:
                 ext = np.ascontiguousarray(ext_ldpc, dtype=np.float32)
-            self.lib.pam_demap_logmap_bicm(
+            self.lib.pam_demap_logmap_bicm_lsb(
                 y_f.ctypes.data_as(c_f32p), s2_f.ctypes.data_as(c_f32p),
                 self.d_scale_vec.ctypes.data_as(c_f32p), self.band_id.ctypes.data_as(c_u8p),
                 self.log_prior_mat.ctypes.data_as(c_f32p), ext.ctypes.data_as(c_f32p),
-                self.amp_bits, self.m_code, 1 if exact_logmap else 0, llr.ctypes.data_as(c_f32p),
+                self.amp_bits, lsb_w, self.m_code, 1 if exact_logmap else 0, llr.ctypes.data_as(c_f32p),
             )
             if self.bit_plane:
                 llr_ldpc[: self.k_code] = llr[: self.k_code].reshape(self.m_code, self.amp_bits)[:, ::-1].T.reshape(-1)
@@ -374,6 +419,11 @@ class PasLdpcV1:
             if status > 0:
                 status += p1_it
 
+        mean_post_conf = 0.0
+        if return_post_conf and status > 0:
+            self.lib.ldpc_get_post_slot(self.slot, post.ctypes.data_as(c_f32p))
+            mean_post_conf = float(np.mean(np.abs(post)))
+
         if self.bit_plane:
             sb2d = np.ascontiguousarray(hard[: self.k_code].reshape(self.amp_bits, self.m_code).T[:, ::-1])
         else:
@@ -381,7 +431,7 @@ class PasLdpcV1:
         g_amp = np.zeros(self.m_code, dtype=np.int32)
         for bit_i in range(self.amp_bits):
             g_amp |= sb2d[:, bit_i].astype(np.int32) << (self.amp_bits - 1 - bit_i)
-        g_msb = g_amp >> 5
+        g_msb = g_amp >> lsb_w
         bkt_all = g_msb ^ (g_msb >> 1)
         bkt_all ^= bkt_all >> 2
         bkt_all ^= bkt_all >> 4
@@ -394,19 +444,27 @@ class PasLdpcV1:
             sym_pos = 0
             for b in self.bands:
                 n, kc = b["n_syms"], b["k_ccdm"]
-                bkt_sl = np.ascontiguousarray(bkt_all[sym_pos : sym_pos + n], dtype=np.uint8)
-                ccdm_out = np.zeros(kc, dtype=np.uint8)
-                rc = int(self.lib.ccdm_decode(
-                    bkt_sl.ctypes.data_as(c_u8p), n,
-                    b["counts"].ctypes.data_as(c_i32p), self.n_buckets,
-                    ccdm_out.ctypes.data_as(c_u8p), kc,
-                ))
-                if rc != 0:
-                    ccdm_errs += 1
-                out[out_pos : out_pos + kc] = ccdm_out
-                out_pos += kc
-                out[out_pos : out_pos + 5 * n] = sb2d[sym_pos : sym_pos + n, self.msb_bits : self.amp_bits].reshape(-1)
-                out_pos += 5 * n
+                if b.get("uniform", False):
+                    bkt_sl = bkt_all[sym_pos : sym_pos + n].astype(np.int32)
+                    mb_out = np.empty((n, msb_w), dtype=np.uint8)
+                    for bi_m in range(msb_w):
+                        mb_out[:, bi_m] = ((bkt_sl >> (msb_w - 1 - bi_m)) & 1).astype(np.uint8)
+                    out[out_pos : out_pos + kc] = mb_out.reshape(-1)
+                    out_pos += kc
+                else:
+                    bkt_sl = np.ascontiguousarray(bkt_all[sym_pos : sym_pos + n], dtype=np.uint8)
+                    ccdm_out = np.zeros(kc, dtype=np.uint8)
+                    rc = int(self.lib.ccdm_decode(
+                        bkt_sl.ctypes.data_as(c_u8p), n,
+                        b["counts"].ctypes.data_as(c_i32p), self.n_buckets,
+                        ccdm_out.ctypes.data_as(c_u8p), kc,
+                    ))
+                    if rc != 0:
+                        ccdm_errs += 1
+                    out[out_pos : out_pos + kc] = ccdm_out
+                    out_pos += kc
+                out[out_pos : out_pos + lsb_w * n] = sb2d[sym_pos : sym_pos + n, msb_w : self.amp_bits].reshape(-1)
+                out_pos += lsb_w * n
                 sym_pos += n
         else:
             ccdm_errs = len(self.bands)
@@ -418,11 +476,13 @@ class PasLdpcV1:
             x_hat = sgn * mag * self.d_scale_vec
         else:
             x_hat = np.empty(self.m_code, dtype=np.float32)
-            self.lib.pam_hard_slice_generic(
+            self.lib.pam_hard_slice_generic_lsb(
                 y_f.ctypes.data_as(c_f32p), self.d_scale_vec.ctypes.data_as(c_f32p),
                 self.band_id.ctypes.data_as(c_u8p), self.log_prior_mat.ctypes.data_as(c_f32p),
-                self.amp_bits, self.m_code, x_hat.ctypes.data_as(c_f32p),
+                self.amp_bits, lsb_w, self.m_code, x_hat.ctypes.data_as(c_f32p),
             )
+        if return_post_conf:
+            return out, status, ccdm_errs, x_hat, mean_post_conf
         return out, status, ccdm_errs, x_hat
 
 
@@ -851,6 +911,382 @@ def volterra_4x_data_aided_nlc(
 
 
 # =============================================================================
+# 4b. v1.1a+ SF1 Sub-Symbol Clock-Warp & Peak-Guard DSP Primitives
+#     - true_peak_4x: exact 4x-oversampled continuous-time true peak
+#     - build_aic_guard_well: Orthogonal Active Interference Cancellation around 22.5 kHz pilot
+#     - extract_brickwall_clock_pilot: Pass-1 100% data-free brickwall LP clock-pilot pre-warp
+#     - subsymbol_matched_filter_warp: Pass-2 187.5 Hz joint L+R 257-tap Wiener matched-filter warp
+# =============================================================================
+
+_AIC_WELL_CACHE: dict[tuple, dict] = {}
+
+
+def true_peak_4x(sig: np.ndarray, max_samples: int = 0) -> float:
+    """Compute exact 4x-oversampled continuous-time true peak amplitude (linear, mono or stereo)."""
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    if max_samples > 0 and len(arr) > max_samples:
+        arr = arr[:max_samples]
+    n = len(arr)
+    chunk = 65536
+    ov = 64
+    if n <= chunk:
+        up = signal.resample_poly(arr, 4, 1, axis=0)
+        return float(np.max(np.abs(up)))
+    pk = 0.0
+    pos = 0
+    while pos < n:
+        lo = max(0, pos - ov)
+        hi = min(n, pos + chunk + ov)
+        up = signal.resample_poly(arr[lo:hi], 4, 1, axis=0)
+        trim_lo = (pos - lo) * 4
+        trim_hi = len(up) - (hi - min(n, pos + chunk)) * 4
+        val = float(np.max(np.abs(up[trim_lo:trim_hi])))
+        if val > pk:
+            pk = val
+        pos += chunk
+    return pk
+
+
+def build_aic_guard_well(
+    n_fft: int,
+    n_cp: int,
+    active_bins: np.ndarray,
+    fs: int = 48_000,
+    f_pil: float = 22_500.0,
+    g_half: int = 8,
+    f_notch_half: float = 115.0,
+    n_notch: int = 35,
+    ridge: float = 1e-6,
+) -> dict:
+    """Precompute Orthogonal Active Interference Cancellation (AIC) Guard-Well matrix for rectangular CP-OFDM.
+
+    Places cancellation tones strictly on empty integer guard bins around k_pil = round(f_pil * n_fft / fs)
+    disjoint from active_bins -> machine-epsilon orthogonality (self_ISI < 1e-11) on ALL active_bins at RX,
+    while crushing rectangular-window sinc sidelobes inside [f_pil - f_notch_half, f_pil + f_notch_half] to <-95 dBFS!
+    """
+    ab = np.asarray(active_bins, dtype=np.int32)
+    key = (
+        int(n_fft), int(n_cp), int(fs), round(float(f_pil), 3),
+        int(g_half), round(float(f_notch_half), 3), int(n_notch), float(ridge),
+        int(ab[0]), int(ab[-1]), int(len(ab)),
+    )
+    cached = _AIC_WELL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    k_pil = int(round(f_pil * n_fft / float(fs)))
+    raw_g = np.arange(max(1, k_pil - g_half), min(n_fft // 2, k_pil + g_half + 1), dtype=np.int32)
+    guard_bins = raw_g[~np.isin(raw_g, ab)]
+    if len(guard_bins) < 3:
+        raise ValueError(f"Insufficient disjoint AIC guard bins around k_pil={k_pil} (got {len(guard_bins)})")
+
+    f_grid = f_pil + np.linspace(-f_notch_half, f_notch_half, n_notch, dtype=np.float64)
+    w_m = 2.0 * math.pi * f_grid / float(fs)  # (M,)
+    n_idx = np.arange(-n_cp, n_fft, dtype=np.float64)  # CP-OFDM symbol samples [-n_cp .. n_fft-1]
+
+    def _dtft_real_basis(bins: np.ndarray) -> np.ndarray:
+        """Return (2*M, 2*len(bins)) real matrix mapping [Re(X); Im(X)] -> [Re(S(w_m)); Im(S(w_m))]."""
+        # Exact closed-form geometric series sum_{n=-n_cp}^{N-1} exp(j*d*n) / N (O(M*K), zero N-sample outer loop!)
+        L = float(n_fft + n_cp)
+        wk = (2.0 * math.pi / float(n_fft)) * bins.astype(np.float64)  # (K,)
+        dp = wk[None, :] - w_m[:, None]   # +freq exponent
+        dm = -wk[None, :] - w_m[:, None]  # -freq conjugate image exponent
+
+        def _geom(d: np.ndarray) -> np.ndarray:
+            half_d = 0.5 * d
+            s_den = np.sin(half_d)
+            small = np.abs(s_den) < 1e-12
+            safe_den = np.where(small, 1.0, s_den)
+            ratio = np.where(small, L, np.sin(0.5 * L * d) / safe_den)
+            phase = np.exp(1j * 0.5 * (n_fft - 1 - n_cp) * d)
+            return (ratio * phase) / float(n_fft)
+
+        Dp = _geom(dp)
+        Dm = _geom(dm)
+        # Re(X[k]) contributes Dp + Dm; Im(X[k]) contributes j*(Dp - Dm)
+        C_re = Dp + Dm
+        C_im = 1j * (Dp - Dm)
+        M_f = len(w_m)
+        K_b = len(bins)
+        A = np.empty((2 * M_f, 2 * K_b), dtype=np.float64)
+        A[:M_f, :K_b] = C_re.real
+        A[:M_f, K_b:] = C_im.real
+        A[M_f:, :K_b] = C_re.imag
+        A[M_f:, K_b:] = C_im.imag
+        return A
+
+    # Silence unused lint check on n_idx while keeping formula self-documenting
+    _ = n_idx
+    A_g = _dtft_real_basis(guard_bins)  # (2M, 2G)
+    A_d = _dtft_real_basis(ab)          # (2M, 2K)
+    GtG = A_g.T @ A_g
+    reg = float(ridge) * (float(np.mean(np.diag(GtG))) + 1e-18)
+    # Solve (A_g^T A_g + reg I) X_g = -A_g^T A_d X_d -> M_map = -(GtG + reg I)^{-1} (A_g^T A_d)
+    M_map = -linalg.solve(GtG + reg * np.eye(GtG.shape[0]), A_g.T @ A_d, assume_a="pos")  # (2G, 2K)
+
+    well = {
+        "n_fft": int(n_fft),
+        "n_cp": int(n_cp),
+        "fs": int(fs),
+        "f_pil": float(f_pil),
+        "k_pil": k_pil,
+        "guard_bins": guard_bins,
+        "M_map": np.ascontiguousarray(M_map, dtype=np.float64),  # (2G, 2K)
+        "n_guard": len(guard_bins),
+    }
+    _AIC_WELL_CACHE[key] = well
+    return well
+
+
+def apply_aic_guard_well_batch(X_active_batch: np.ndarray, well: dict) -> np.ndarray:
+    """Compute orthogonal AIC guard-bin spectra (S, n_guard) complex128 for a batch (S, K) in ONE BLAS DGEMM."""
+    S, K = X_active_batch.shape
+    xr = np.empty((S, 2 * K), dtype=np.float64)
+    xr[:, :K] = X_active_batch.real
+    xr[:, K:] = X_active_batch.imag
+    yg = xr @ well["M_map"].T  # (S, 2G)
+    G = well["n_guard"]
+    return yg[:, :G] + 1j * yg[:, G:]
+
+
+def extract_brickwall_clock_pilot(
+    rx: np.ndarray,
+    start_s: int,
+    seg_len: int,
+    fs: int = 48_000,
+    f_pil: float = 22_500.0,
+    f_pass: float = 90.0,
+    f_stop: float = 118.0,
+    ref_offset: int = 0,
+) -> tuple[np.ndarray, float, float, float]:
+    """Pass-1 100% data-free brickwall LP continuous clock-pilot extractor (stereo common-mode).
+
+    Detrends bulk SCO frequency offset + reflects boundaries before FFT brickwall LP so circular
+    Gibbs ringing is <0.1 ns even on short packets and +/-1000 ppm links.
+    Returns (d_pil_samples[seg_len], pil_floor_ns, est_ppm, pil_rx_dbfs).
+    """
+    arr = np.asarray(rx, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = np.column_stack([arr, arr])
+    lo = max(0, int(start_s))
+    hi = min(len(arr), int(start_s + seg_len))
+    seg = arr[lo:hi]
+    n_seg = len(seg)
+    if n_seg < 512:
+        return np.zeros(n_seg, dtype=np.float64), 999.0, 0.0, -120.0
+
+    t = np.arange(n_seg, dtype=np.float64) / float(fs)
+    mix = np.exp(-1j * 2.0 * math.pi * f_pil * t)
+    zL_raw = seg[:, 0] * mix
+    zR_raw = seg[:, 1] * mix
+
+    # Coarse interior bulk carrier frequency offset (handles large SCO without circular boundary phase jump!)
+    m_in_lo = min(n_seg // 8, 2048)
+    m_in_hi = max(m_in_lo + 256, n_seg - m_in_lo)
+    # 128-sample pre-decimated coarse phase diff removes adjacent wideband OFDM noise cleanly
+    dec = 32
+    n_dec = (m_in_hi - m_in_lo) // dec
+    if n_dec >= 16:
+        bL = zL_raw[m_in_lo : m_in_lo + n_dec * dec].reshape(n_dec, dec).mean(axis=1)
+        bR = zR_raw[m_in_lo : m_in_lo + n_dec * dec].reshape(n_dec, dec).mean(axis=1)
+        c_step = complex(np.vdot(bL[:-1], bL[1:]) + np.vdot(bR[:-1], bR[1:]))
+        w_bulk = float(np.angle(c_step)) / float(dec)  # rad/sample
+    else:
+        w_bulk = 0.0
+
+    derot = np.exp(-1j * w_bulk * np.arange(n_seg, dtype=np.float64))
+    zL0 = zL_raw * derot
+    zR0 = zR_raw * derot
+
+    # Symmetric edge-reflected FFT brickwall cosine-taper LP (zero circular Gibbs wrap!)
+    pad_n = min(4096, max(1024, n_seg // 2))
+    n_pad = 1 << (n_seg + 2 * pad_n - 1).bit_length()
+    f_bins = np.abs(np.fft.fftfreq(n_pad, 1.0 / float(fs)))
+    H_lp = np.zeros(n_pad, dtype=np.float64)
+    H_lp[f_bins <= f_pass] = 1.0
+    trans = (f_bins > f_pass) & (f_bins < f_stop)
+    H_lp[trans] = 0.5 * (1.0 + np.cos(math.pi * (f_bins[trans] - f_pass) / max(f_stop - f_pass, 1e-6)))
+
+    # Exact double-boxcar pre-filter nulls the -2*f_pil conjugate image (3 kHz @ 48k -> period 16)
+    # BEFORE mirror reflection so endpoint reflection creates zero conjugate-image slope corner!
+    f_img = abs(((2.0 * f_pil + float(fs) / 2.0) % float(fs)) - float(fs) / 2.0)
+    per = max(2, int(round(float(fs) / max(f_img, 1.0))))
+    k_box = np.ones(per, dtype=np.float64) / float(per)
+    k_tri = np.convolve(k_box, k_box)
+    h_tri = len(k_tri) // 2
+
+    def _lp_clean(z: np.ndarray) -> np.ndarray:
+        zf = signal.fftconvolve(z, k_tri, mode="same")
+        if h_tri > 0 and n_seg > 2 * h_tri + 4:
+            zf[:h_tri] = zf[h_tri]
+            zf[-h_tri:] = zf[-h_tri - 1]
+        zp = np.empty(n_pad, dtype=np.complex128)
+        # Even mirror reflection at both ends: C0-continuous on 1..90 Hz DPLL wander AND preserves
+        # the symmetric +-130 Hz AIC notch (eliminates right-edge constant-pad ringing into last OFDM symbol!)
+        zp[:pad_n] = zf[pad_n:0:-1]
+        zp[pad_n : pad_n + n_seg] = zf
+        zp[pad_n + n_seg : pad_n + n_seg + pad_n] = zf[-2 : -pad_n - 2 : -1]
+        rem = n_pad - (2 * pad_n + n_seg)
+        if rem > 0:
+            v_r = zp[pad_n + n_seg + pad_n - 1]
+            v_l = zp[0]
+            ramp = np.linspace(0.0, 1.0, rem + 2, dtype=np.float64)[1:-1]
+            zp[pad_n + n_seg + pad_n :] = v_r * (1.0 - ramp) + v_l * ramp
+        return np.fft.ifft(np.fft.fft(zp, n=n_pad) * H_lp, n=n_pad)[pad_n : pad_n + n_seg]
+
+    bbL = _lp_clean(zL0)
+    bbR = _lp_clean(zR0)
+
+    sl_in = slice(m_in_lo, m_in_hi)
+    ph_lr = float(np.angle(np.vdot(bbR[sl_in], bbL[sl_in])))
+    bb_sum = bbL + bbR * np.exp(1j * ph_lr)
+
+    # Total unwrapped phase including exact bulk SCO ramp w_bulk * n
+    ph_cm = np.unwrap(np.angle(bb_sum)) + w_bulk * np.arange(n_seg, dtype=np.float64)
+    phL_u = np.unwrap(np.angle(bbL[sl_in]))
+    phR_u = np.unwrap(np.angle(bbR[sl_in]))
+    diff_lr = phL_u - phR_u
+    pil_floor_ns = float(np.std(0.5 * (diff_lr - np.mean(diff_lr)) / (2.0 * math.pi * f_pil))) * 1e9
+
+    pil_rx_rms = float(np.sqrt(0.5 * (np.mean(np.abs(bbL[sl_in]) ** 2) + np.mean(np.abs(bbR[sl_in]) ** 2)))) * math.sqrt(2.0)
+    pil_rx_dbfs = round(float(20.0 * math.log10(pil_rx_rms + 1e-12)), 2)
+
+    ref_i = max(0, min(n_seg - 1, int(ref_offset)))
+    d_pil = -(ph_cm - ph_cm[ref_i]) / (2.0 * math.pi * f_pil / float(fs))
+    n_in = np.arange(m_in_lo, m_in_hi, dtype=np.float64)
+    est_ppm = float(np.polyfit(n_in, d_pil[sl_in], 1)[0] * 1e6) if len(n_in) >= 16 else 0.0
+    return d_pil, round(pil_floor_ns, 3), round(est_ppm, 2), pil_rx_dbfs
+
+
+def subsymbol_matched_filter_warp(
+    rx_seg: np.ndarray,
+    x_tx_L: np.ndarray,
+    x_tx_R: np.ndarray,
+    resample_fn,
+    win: int = 256,
+    fir_len: int = 257,
+    n_passes: int = 3,
+) -> tuple[np.ndarray, float, float]:
+    """Pass-2 187.5 Hz Joint L+R Time-Domain All-Data Matched-Filter Sub-Symbol Clock Warp.
+
+    Fits exact odd-length (257-tap, zero-shift!) Toeplitz Wiener FIR channels from reconstructed TX
+    time waveforms (x_tx_L, x_tx_R) -> rx_seg, estimates 50%-overlapping Hann-windowed (256-sample =
+    5.33 ms) common-mode sub-symbol timing residuals via exact spectral derivative matched filter, and
+    resamples rx_seg via resample_fn. Strictly zero-downside gated on residual variance drop >= 0.20 dB.
+    Returns (warped_rx_seg, fit_gain_db, residual_rms_samples).
+    """
+    n_tx = min(len(rx_seg), len(x_tx_L), len(x_tx_R))
+    if n_tx < max(4096, 4 * win) or rx_seg.ndim != 2 or rx_seg.shape[1] < 2:
+        return rx_seg, 0.0, 0.0
+
+    # Ensure odd fir_len for exact zero-sample mode='same' centering
+    fir_len = int(fir_len) | 1
+    half = fir_len // 2
+    n_p = 1 << (n_tx + fir_len).bit_length()
+    XL_f = np.fft.rfft(x_tx_L[:n_tx], n=n_p)
+    XR_f = np.fft.rfft(x_tx_R[:n_tx], n=n_p)
+    rxx_L = np.fft.irfft(XL_f * np.conj(XL_f), n=n_p)[:fir_len]
+    rxx_R = np.fft.irfft(XR_f * np.conj(XR_f), n=n_p)[:fir_len]
+    rxx_L[0] *= 1.0 + 1e-7
+    rxx_R[0] *= 1.0 + 1e-7
+
+    def _fit_wiener_yref(r_cur: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        YL_f = np.fft.rfft(r_cur[:n_tx, 0], n=n_p)
+        YR_f = np.fft.rfft(r_cur[:n_tx, 1], n=n_p)
+        ryx_Lf = np.fft.irfft(YL_f * np.conj(XL_f), n=n_p)
+        ryx_Rf = np.fft.irfft(YR_f * np.conj(XR_f), n=n_p)
+        ryx_L = np.concatenate([ryx_Lf[-half:], ryx_Lf[: half + 1]])
+        ryx_R = np.concatenate([ryx_Rf[-half:], ryx_Rf[: half + 1]])
+        h_L = linalg.solve_toeplitz(rxx_L, ryx_L)
+        h_R = linalg.solve_toeplitz(rxx_R, ryx_R)
+        yL0 = signal.fftconvolve(x_tx_L[:n_tx], h_L, mode="same")
+        yR0 = signal.fftconvolve(x_tx_R[:n_tx], h_R, mode="same")
+        # Short 17-tap 2x2 MIMO off-diagonal crosstalk cancellation (crushes TRS XT without short-packet overfit!)
+        half_xt = min(half, 8)
+        len_xt = 2 * half_xt + 1
+        eL0_f = np.fft.rfft(r_cur[:n_tx, 0] - yL0, n=n_p)
+        eR0_f = np.fft.rfft(r_cur[:n_tx, 1] - yR0, n=n_p)
+        ryx_LRf = np.fft.irfft(eL0_f * np.conj(XR_f), n=n_p)
+        ryx_RLf = np.fft.irfft(eR0_f * np.conj(XL_f), n=n_p)
+        h_LR = linalg.solve_toeplitz(rxx_R[:len_xt], np.concatenate([ryx_LRf[-half_xt:], ryx_LRf[: half_xt + 1]]))
+        h_RL = linalg.solve_toeplitz(rxx_L[:len_xt], np.concatenate([ryx_RLf[-half_xt:], ryx_RLf[: half_xt + 1]]))
+        yL = yL0 + signal.fftconvolve(x_tx_R[:n_tx], h_LR, mode="same")
+        yR = yR0 + signal.fftconvolve(x_tx_L[:n_tx], h_RL, mode="same")
+        sl = slice(max(half, 2 * win), n_tx - max(half, 2 * win))
+        sp = float(np.mean(r_cur[sl, 0] ** 2 + r_cur[sl, 1] ** 2) + 1e-18)
+        ep = float(np.mean((r_cur[sl, 0] - yL[sl]) ** 2 + (r_cur[sl, 1] - yR[sl]) ** 2) + 1e-18)
+        return yL, yR, 10.0 * math.log10(sp / ep)
+
+    cur = rx_seg.copy()
+    yL0, yR0, fit0_db = _fit_wiener_yref(cur)
+    if fit0_db < 15.0:
+        return rx_seg, 0.0, 0.0
+
+    best_cur = cur
+    best_fit_db = fit0_db
+    last_rms = 0.0
+    step_w = max(64, win // 2)
+    w_loc = signal.windows.hann(win, sym=False)
+    freqs_n = np.fft.rfftfreq(n_tx, d=1.0)
+    jw = 1j * 2.0 * math.pi * freqs_n
+
+    yL_ref, yR_ref = yL0, yR0
+    for _p in range(n_passes):
+        dyL = np.fft.irfft(jw * np.fft.rfft(yL_ref, n=n_tx), n=n_tx)
+        dyR = np.fft.irfft(jw * np.fft.rfft(yR_ref, n=n_tx), n=n_tx)
+
+        centers = []
+        deltas = []
+        for s0 in range(half, n_tx - half - win + 1, step_w):
+            s1 = s0 + win
+            eL = cur[s0:s1, 0] - yL_ref[s0:s1]
+            eR = cur[s0:s1, 1] - yR_ref[s0:s1]
+            dL = dyL[s0:s1]
+            dR = dyR[s0:s1]
+            num = float(np.sum(w_loc * (eL * dL + eR * dR)))
+            den = float(np.sum(w_loc * (dL * dL + dR * dR)) + 1e-18)
+            centers.append(float(s0) + 0.5 * float(win))
+            deltas.append(num / den)
+
+        if len(centers) < 6:
+            break
+        t_c = np.asarray(centers, dtype=np.float64)
+        d_c = np.asarray(deltas, dtype=np.float64)
+        # Robust median clamp against isolated knocked/erased windows
+        d_pad = np.pad(d_c, (1, 1), mode="edge")
+        d_med3 = np.median(np.vstack([d_pad[:-2], d_pad[1:-1], d_pad[2:]]), axis=0)
+        d_c = np.where(np.abs(d_c - d_med3) > 0.05, d_med3, d_c)
+        d_c = np.clip(d_c, -0.35, 0.35)
+        d_c = d_c - float(np.mean(d_c))  # Keep global sample anchor invariant!
+
+        cs_d = interpolate.CubicSpline(t_c, d_c, bc_type="natural", extrapolate=False)
+        n_all = np.arange(len(cur), dtype=np.float64)
+        d_all = cs_d(np.clip(n_all, t_c[0], t_c[-1]))
+        d_all = np.where(np.isfinite(d_all), d_all, 0.0)
+        # Exact sign: rx[n] = y_ref[n + d] => y_ref[m] = rx[m - d]
+        t_q = np.clip(n_all - d_all, 0.0, float(len(cur)) - 2.0)
+        dtq = np.diff(t_q[4:-4])
+        if len(dtq) == 0 or float(np.min(dtq)) < 0.99 or float(np.max(dtq)) > 1.01:
+            break
+
+        cand = np.column_stack([resample_fn(cur[:, 0], t_q), resample_fn(cur[:, 1], t_q)])
+        yL_n, yR_n, fit_n_db = _fit_wiener_yref(cand)
+        if fit_n_db > best_fit_db + 0.20:
+            best_cur = cand
+            cur = cand
+            best_fit_db = fit_n_db
+            yL_ref, yR_ref = yL_n, yR_n
+            last_rms = float(np.sqrt(np.mean(d_c * d_c)))
+        else:
+            break
+
+    gain_db = round(max(0.0, best_fit_db - fit0_db), 2)
+    return best_cur, gain_db, round(last_rms, 5)
+
+
+# =============================================================================
 # 5. Live Full-Nyquist Overdrive Sweep (-18..-6 dBFS, bins 4..496)
 # =============================================================================
 
@@ -974,7 +1410,11 @@ def analyze_overdrive_sweep(rx: np.ndarray, fs: int = 48_000, margin_db: float =
         seg_len = int(round((n_blk * n_sym) / alpha_est))
         seg_raw = rx[max(0, s0) : min(len(rx), s0 + seg_len)]
         clip_pct = round(100.0 * float(np.mean(np.abs(seg_raw) >= 0.995)), 4)
-        rx_rms_db = round(float(20.0 * math.log10(float(np.sqrt(np.mean(seg_raw ** 2))) + 1e-12)), 1)
+        rx_rms_lin = float(np.sqrt(np.mean(seg_raw ** 2))) + 1e-12
+        rx_rms_db = round(float(20.0 * math.log10(rx_rms_lin)), 2)
+        rx_pk_1x_db = round(float(20.0 * math.log10(float(np.max(np.abs(seg_raw))) + 1e-12)), 2)
+        rx_pk_4x_db = round(float(20.0 * math.log10(true_peak_4x(seg_raw, max_samples=16384) + 1e-12)), 2)
+        rx_papr_4x_db = round(rx_pk_4x_db - rx_rms_db, 2)
 
         # Estimate exact per-level tau_step via unwarped stride + 3-iter Gauss-Newton (<1e-7 sample error)
         Ys = np.empty((n_blk, 2, n_half + 1), dtype=np.complex128)
@@ -1036,6 +1476,7 @@ def analyze_overdrive_sweep(rx: np.ndarray, fs: int = 48_000, margin_db: float =
         # Compute exact Shannon capacity across all slices (actual vs thermal-if-Volterra-cancels-IMD)
         c_actual, c_therm = 0.0, 0.0
         bands_64m = []
+        bands_256m = []
         slice_snrs = []
         for f0, f1 in zip(edges_hz[:-1], edges_hz[1:]):
             b0 = max(g["bin_lo"], int(round(f0 / _DF)))
@@ -1050,15 +1491,30 @@ def analyze_overdrive_sweep(rx: np.ndarray, fs: int = 48_000, margin_db: float =
             c_therm += 2.0 * bw_khz * math.log2(1.0 + 10.0 ** (s_th / 10.0))
             # 64M-QAM (R=12/13, Z=768 Exact SP-BP): cliff ~ 31.3 + 6.0206 * H_msb dB
             h64 = round(float(np.clip((s_act - margin_db - 31.3) / 6.0206, 0.50, 6.85)), 2)
+            # 256M-QAM (R=13/14, Z=1024, 32-bucket lsb=8): cliff ~ 49.5 + 6.0206 * H_msb dB (max H_msb=5.00 uniform!)
+            h256 = round(float(np.clip((s_act - margin_db - 49.5) / 6.0206, 0.50, 4.98)), 2)
             bands_64m.append([b0, b1, h64])
-            slice_snrs.append({"hz": [round(b0 * _DF), round(b1 * _DF)], "snr_db": round(s_act, 1), "therm_db": round(s_th, 1), "h64": h64})
+            bands_256m.append([b0 * 2, b1 * 2, h256])  # Native N_FFT=2048 bin coordinates for pas-256m!
+            slice_snrs.append({
+                "hz": [round(b0 * _DF), round(b1 * _DF)],
+                "snr_db": round(s_act, 1),
+                "therm_db": round(s_th, 1),
+                "h64": h64,
+                "h256": h256,
+            })
 
         row = {
-            "tx_rms_dbfs": lvl_db, "rx_rms_dbfs": rx_rms_db, "clip_pct": clip_pct,
+            "tx_rms_dbfs": lvl_db,
+            "rx_rms_dbfs": rx_rms_db,
+            "rx_peak_1x_dbfs": rx_pk_1x_db,
+            "rx_peak_4x_dbfs": rx_pk_4x_db,
+            "rx_papr_4x_db": rx_papr_4x_db,
+            "clip_pct": clip_pct,
             "shannon_actual_kbps": round(c_actual, 1),
             "shannon_thermal_if_nlc_kbps": round(c_therm, 1),
             "recoverable_imd_kbps": round(max(0.0, c_therm - c_actual), 1),
             "pas_bands_64m": bands_64m,
+            "pas_bands_256m": bands_256m,
             "slices": slice_snrs,
         }
         sweep_rows.append(row)
@@ -1073,17 +1529,18 @@ def analyze_overdrive_sweep(rx: np.ndarray, fs: int = 48_000, margin_db: float =
 # =============================================================================
 
 def run_v1_selftest() -> int:
-    print("=" * 102)
-    print("SHANNON_PHY v1.0 — 64M-QAM (Z=768 IRREGULAR) + EXACT SP-BP + BICM-ID + CAUCHY CW + TEQ + 4x VOLTERRA")
-    print("=" * 102)
+    print("=" * 106)
+    print("SHANNON_PHY v1.1a+ — 256M-QAM (Z=1024 FP64-LLR) + 64M + CAUCHY CW + TEQ + 4x VOLTERRA + AIC & 187.5Hz WARP")
+    print("=" * 106)
     rng = np.random.default_rng(20261222)
 
-    # 1) Exact Shannon-Gap Benchmark: v0.8 (16M, Z=384, Max-Log NMS) vs v1.0 (64M, Z=768, Exact Log-MAP SP-BP + BICM-ID)
-    print("\n[1/4] Exact Shannon-Gap Cliff Comparison (Single-Band AWGN @ R_1D = 10.75 vs 11.20 info b/1D):")
-    for label, mode, h_msb, use_sp, exact_lm, bicm in [
-        ("v0.8 16M-QAM (Z=384, Max-Log NMS)",         "16m", 5.75, False, False, 1),
-        ("v1.0 16M-QAM (Z=384, Exact SP-BP+BICM)",    "16m", 5.75, True,  True,  2),
-        ("v1.0 64M-QAM (Z=768, Exact SP-BP+BICM)",    "64m", 6.20, True,  True,  2),
+    # 1) Exact Shannon-Gap Benchmark: v0.8 16M vs v1.0 16M vs v1.0 64M vs v1.1a+ 256M-QAM (Slot 3, Z=1024, 32-bkt, lsb=8)
+    print("\n[1/6] Exact Shannon-Gap Cliff Comparison (Single-Band AWGN across 16M / 64M / 256M-QAM):")
+    for label, mode, h_msb, use_sp, exact_lm, bicm, max_gap in [
+        ("v0.8 16M-QAM (Z=384, Max-Log NMS)",          "16m",  5.75, False, False, 1, 2.50),
+        ("v1.0 16M-QAM (Z=384, Exact SP-BP+BICM)",     "16m",  5.75, True,  True,  2, 1.75),
+        ("v1.0 64M-QAM (Z=768, Exact SP-BP+BICM)",     "64m",  6.20, True,  True,  2, 1.75),
+        ("v1.1 256M-QAM (Z=1024, 32b lsb8 SP-BP)",     "256m", 4.50, True,  True,  2, 1.50),
     ]:
         sp = _SLOT_SPECS[mode]
         m_code = _MB * sp["z"]
@@ -1092,7 +1549,6 @@ def run_v1_selftest() -> int:
         shannon_db = 10.0 * math.log10((2.0 ** (2.0 * r_1d)) - 1.0)
         info_bits = rng.integers(0, 2, size=codec.k_info_cw, dtype=np.uint8)
         x_tx = codec.encode_cw(info_bits)
-        # Sweep SNR upward in 0.25 dB steps from Shannon + 0.75 dB to find exact convergence cliff
         cliff_db, used_it, dec_ms = None, 0, 0.0
         for gap in np.arange(0.75, 3.25, 0.25):
             snr_db = shannon_db + float(gap)
@@ -1108,18 +1564,76 @@ def run_v1_selftest() -> int:
                 cliff_db = snr_db
                 used_it = st
                 break
-        assert cliff_db is not None, f"Failed to converge for {label}"
+        assert cliff_db is not None and (cliff_db - shannon_db) <= max_gap, f"Gap gate failed for {label}: {cliff_db}"
         print(
             f"  {label:<42} | R={r_1d*2:.2f} b/2D | Shannon={shannon_db:.2f} dB | "
             f"Pass={cliff_db:.2f} dB (gap={cliff_db - shannon_db:+.2f} dB, {used_it} it, {dec_ms:.1f} ms) | PASS"
         )
 
-    # 2) Cauchy MDS Codeword Erasure Outer Code (~2% overhead vs 7.84% RS(255,239))
-    print("\n[2/4] Syndrome-Driven ~2% Cauchy GF(2^8) Codeword Erasure Test (50 Data + 2 Parity CWs):")
+    # 2) FP64 Inner-Metric Log-MAP Exact Parity & Zero Sign-Flip Gate @ 82 dB (256M-QAM amp=13, lsb=8)
+    print("\n[2/6] FP64 Inner-Metric Log-MAP Parity vs Pure-Python FP64 Reference (256M-QAM @ 75 & 82 dB):")
+    c256 = PasLdpcV1(((8192, 4.50),), pas_mode="256m")
+    ds_val = float(c256.bands[0]["d_scale"])
+    lp_val = c256.bands[0]["log_prior"].astype(np.float64)
+    n_chk = 96
+    c_f32p = ctypes.POINTER(ctypes.c_float)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    for snr_chk in (75.0, 82.0):
+        s2_chk = 10.0 ** (-snr_chk / 10.0)
+        info_c = rng.integers(0, 2, size=c256.k_info_cw, dtype=np.uint8)
+        x_c = c256.encode_cw(info_c)[:n_chk]
+        y_c = np.ascontiguousarray(x_c + rng.normal(0.0, math.sqrt(s2_chk), size=n_chk).astype(np.float32), dtype=np.float32)
+        s2_v = np.ascontiguousarray(np.full(n_chk, s2_chk, dtype=np.float32), dtype=np.float32)
+        ds_v = np.ascontiguousarray(np.full(n_chk, ds_val, dtype=np.float32), dtype=np.float32)
+        bid_v = np.zeros(n_chk, dtype=np.uint8)
+        llr_c = np.empty(n_chk * 14, dtype=np.float32)
+        c256.lib.pam_demap_logmap_bicm_lsb(
+            y_c.ctypes.data_as(c_f32p), s2_v.ctypes.data_as(c_f32p), ds_v.ctypes.data_as(c_f32p),
+            bid_v.ctypes.data_as(c_u8p), c256.log_prior_mat.ctypes.data_as(c_f32p),
+            ctypes.POINTER(ctypes.c_float)(), 13, 8, n_chk, 1,
+            llr_c.ctypes.data_as(c_f32p),
+        )
+        # Pure FP64 log-sum-exp reference over exact local window
+        M_lv = 16384
+        max_err = 0.0
+        flips = 0
+        for s_i in range(n_chk):
+            yv = float(y_c[s_i])
+            s2d = float(s2_v[s_i])
+            dsd = float(ds_v[s_i])
+            yi = yv / dsd
+            inv2 = (dsd * dsd) / (2.0 * s2d)
+            k0 = int(np.clip(math.floor((yi + (M_lv - 1)) * 0.5 + 0.5), 0, M_lv - 1))
+            w_rad = max(24, min(256, int(math.ceil(3.5 * math.sqrt(s2d) / dsd)) + 8))
+            ks = np.arange(max(0, k0 - w_rad), min(M_lv - 1, k0 + w_rad) + 1, dtype=np.int64)
+            a_v = 2 * ks - (M_lv - 1)
+            sg = (a_v < 0).astype(np.int64)
+            u_v = (np.abs(a_v) - 1) >> 1
+            bkt = u_v >> 8
+            pr = lp_val[bkt]
+            ok_m = pr > -1e20
+            ks, a_v, sg, u_v, pr = ks[ok_m], a_v[ok_m], sg[ok_m], u_v[ok_m], pr[ok_m]
+            met = -((yi - a_v.astype(np.float64)) ** 2) * inv2 + pr
+            g_v = u_v ^ (u_v >> 1)
+            for b in range(13):
+                m1 = ((g_v >> (12 - b)) & 1) == 1
+                m0 = ~m1
+                if np.any(m0) and np.any(m1):
+                    l0 = float(np.max(met[m0]) + math.log(float(np.sum(np.exp(met[m0] - np.max(met[m0]))))))
+                    l1 = float(np.max(met[m1]) + math.log(float(np.sum(np.exp(met[m1] - np.max(met[m1]))))))
+                    ref_llr = float(np.clip(l0 - l1, -26.0, 26.0))
+                    got_llr = float(llr_c[s_i * 13 + b])
+                    max_err = max(max_err, abs(ref_llr - got_llr))
+                    if abs(ref_llr) > 0.1 and (ref_llr * got_llr < 0.0):
+                        flips += 1
+        assert max_err < 1e-4 and flips == 0, f"FP64 Log-MAP parity failed @ {snr_chk} dB: max_err={max_err}, flips={flips}"
+        print(f"  256M-QAM (amp=13, lsb=8) @ {snr_chk:.0f} dB | max_abs_err={max_err:.2e} (<1e-4) | sign_flips={flips} | PASS")
+
+    # 3) Cauchy MDS Codeword Erasure Outer Code (~2% overhead vs 7.84% RS(255,239))
+    print("\n[3/6] Syndrome-Driven ~2% Cauchy GF(2^8) Codeword Erasure Test (50 Data + 2 Parity CWs):")
     outer = CodewordErasureOuterCode(k_data_cws=50, n_parity_cws=2, cw_payload_bytes=8400)
     raw_blob = rng.bytes(50 * 8396 - 123)
     cws = outer.encode_stream(raw_blob)
-    # Wipe out 2 arbitrary data codewords completely (simulating severe USB glitch!)
     rx_cws = list(cws)
     ok_mask = [True] * len(cws)
     for kill in (7, 41):
@@ -1131,8 +1645,8 @@ def run_v1_selftest() -> int:
     assert rec_blob == raw_blob and n_rec == 2
     print(f"  Recovered {n_rec}/2 totally erased 8.4 KB CWs (overhead {2/52*100:.2f}%) in {dt_ms:.2f} ms | SHA-256 EXACT | PASS")
 
-    # 3) 32-Tap RX MSSNR Time-Domain Equalizer (Causal 4th-order DAC/ADC tail -> CP=16)
-    print("\n[3/4] 32-Tap RX MSSNR TEQ Shortening Test (Causal IIR Filter Tail -> CP=16):")
+    # 4) 32-Tap RX MSSNR Time-Domain Equalizer (Causal 4th-order DAC/ADC tail -> CP=16)
+    print("\n[4/6] 32-Tap RX MSSNR TEQ Shortening Test (Causal IIR Filter Tail -> CP=16):")
     sos = signal.butter(4, [120.0 / 24000.0, 22400.0 / 24000.0], btype="bandpass", output="sos")
     imp = np.zeros(1024); imp[0] = 1.0
     h_sim = signal.sosfilt(sos, imp)
@@ -1142,20 +1656,18 @@ def run_v1_selftest() -> int:
     assert gain_db > 5.0
     print(f"  32-tap TEQ shortened causal 4th-order bandpass tail into 12 taps: +{gain_db:.2f} dB SSNR gain | PASS")
 
-    # 4) Pass-2 Full-Band 4x Anti-Aliased Volterra + Cross-Memory NLC (with realistic -11 dBFS RMS & fractional SCO shift)
-    print("\n[4/4] Pass-2 Full-Band 4x Anti-Aliased Volterra + Cross-Memory NLC (-38 dB Hot-Drive Knee + Fractional SCO):")
+    # 5) Pass-2 Full-Band 4x Anti-Aliased Volterra + Cross-Memory NLC (with realistic -11 dBFS RMS & fractional SCO shift)
+    print("\n[5/6] Pass-2 Full-Band 4x Anti-Aliased Volterra + Cross-Memory NLC (-38 dB Hot-Drive Knee + Fractional SCO):")
     n_fft, n_syms = 1024, 24
     pay_bins = np.arange(16, 472, dtype=np.int32)
     pilot_local = np.arange(0, len(pay_bins), 64)
     data_local = np.array([i for i in range(len(pay_bins)) if i % 64 != 0], dtype=np.int32)
     pil_fn = lambda n, s: np.random.default_rng(10007 + s * 97).choice([-1.0, 1.0], size=n)
     X_hat = (rng.normal(0, 1, (n_syms * 2, len(data_local))) + 1j * rng.normal(0, 1, (n_syms * 2, len(data_local)))) / math.sqrt(2.0)
-    # Scale HLL/HRR by 10x so irfft(F4, 4096)*4 produces realistic -10.8 dBFS (~0.287 RMS) hot-drive time waveform
     HLL = np.full(len(pay_bins), 10.0, dtype=np.complex128)
     HRR = np.full(len(pay_bins), 8.5, dtype=np.complex128)
     HLR = np.full(len(pay_bins), 0.02 + 0.01j, dtype=np.complex128)
     HRL = np.full(len(pay_bins), -0.02 + 0.01j, dtype=np.complex128)
-    # Include fractional-sample SCO drift across symbols to verify shift invariance
     rots = [np.exp(1j * 2.0 * math.pi * pay_bins * (0.37 * (ds / float(n_syms))) / n_fft) for ds in range(n_syms)]
     cL = [1.0 + 0j] * n_syms
     cR = [1.0 + 0j] * n_syms
@@ -1168,7 +1680,6 @@ def run_v1_selftest() -> int:
         F4L[pay_bins] = (HLL * xL + HLR * xR) * np.conj(rots[ds])
         F4R[pay_bins] = (HRL * xL + HRR * xR) * np.conj(rots[ds])
         yL = np.fft.irfft(F4L, n=4096) * 4.0; yR = np.fft.irfft(F4R, n=4096) * 4.0
-        # Inject brutal nonlinear memory + stereo cross-IMD at 4x rate!
         yL_nl = yL + 0.015 * (yL ** 2) - 0.035 * (yL ** 3) + 0.012 * yL * (np.roll(yL, -4) ** 2) + 0.008 * yL * yR
         yR_nl = yR - 0.012 * (yR ** 2) - 0.030 * (yR ** 3) + 0.010 * yR * (np.roll(yR, +4) ** 2) + 0.008 * yR * yL
         yL_nl += rng.normal(0.0, 1e-4, len(yL_nl))
@@ -1181,7 +1692,86 @@ def run_v1_selftest() -> int:
     )
     assert nlc_db > 15.0, f"Expected nlc_db > 15.0, got {nlc_db}"
     print(f"  Full-band 4x Volterra + cross-memory NLC cancelled distortion by +{nlc_db:.2f} dB | PASS")
-    print("\nALL 4/4 v1.0 SHANNON-LIMIT SUBSYSTEMS VERIFIED.")
+
+    # 6) SF1 Orthogonal AIC Guard-Well + Brickwall 22.5 kHz Pilot + 187.5 Hz Matched-Filter Warp
+    print("\n[6/6] SF1 Orthogonal AIC Guard-Well + Pass-1 Brickwall Pilot + Pass-2 187.5 Hz Matched-Filter Warp:")
+    n_fft2, n_cp2, n_sym2, n_s2 = 2048, 16, 2064, 24
+    ab2 = np.arange(8, 944, dtype=np.int32)
+    well = build_aic_guard_well(n_fft2, n_cp2, ab2, fs=48_000, f_pil=22_500.0, g_half=16, f_notch_half=130.0, n_notch=45, ridge=1e-8)
+    XL_s = (rng.normal(0, 1, (n_s2, len(ab2))) + 1j * rng.normal(0, 1, (n_s2, len(ab2)))) / math.sqrt(2.0)
+    XR_s = (rng.normal(0, 1, (n_s2, len(ab2))) + 1j * rng.normal(0, 1, (n_s2, len(ab2)))) / math.sqrt(2.0)
+    GL_s = apply_aic_guard_well_batch(XL_s, well)
+    GR_s = apply_aic_guard_well_batch(XR_s, well)
+    aic_p_pct = 100.0 * float(np.mean(np.abs(GL_s) ** 2) * well["n_guard"]) / float(np.mean(np.abs(XL_s) ** 2) * len(ab2))
+    syms_L, syms_R = [], []
+    max_self_isi = 0.0
+    for ds in range(n_s2):
+        FL = np.zeros(n_fft2 // 2 + 1, dtype=np.complex128)
+        FR = np.zeros(n_fft2 // 2 + 1, dtype=np.complex128)
+        FL[ab2] = XL_s[ds]; FL[well["guard_bins"]] = GL_s[ds]
+        FR[ab2] = XR_s[ds]; FR[well["guard_bins"]] = GR_s[ds]
+        tL = np.fft.irfft(FL, n=n_fft2); tR = np.fft.irfft(FR, n=n_fft2)
+        rec_L = np.fft.rfft(tL, n=n_fft2)[ab2]
+        max_self_isi = max(max_self_isi, float(np.max(np.abs(rec_L - XL_s[ds]))))
+        syms_L.append(np.concatenate([tL[-n_cp2:], tL]))
+        syms_R.append(np.concatenate([tR[-n_cp2:], tR]))
+    xL_tx = np.concatenate(syms_L); xR_tx = np.concatenate(syms_R)
+    sc_tx = 10.0 ** (-13.8 / 20.0) / float(np.sqrt(0.5 * (np.mean(xL_tx ** 2) + np.mean(xR_tx ** 2))))
+    xL_tx *= sc_tx; xR_tx *= sc_tx
+    # Add realistic pilot lead-in (2048 samples, matching header region) and 15 ms (720) tail guard
+    pad_lead, pad_tail = 2048, 720
+    n_body = len(xL_tx)
+    n_tot = pad_lead + n_body + pad_tail
+    t_b = np.arange(n_tot, dtype=np.float64) / 48_000.0
+    pil_tx = (10.0 ** (-24.0 / 20.0)) * math.sqrt(2.0) * np.cos(2.0 * math.pi * 22_500.0 * t_b)
+    tx_st = np.column_stack([pil_tx.copy(), pil_tx.copy()])
+    tx_st[pad_lead : pad_lead + n_body, 0] += xL_tx
+    tx_st[pad_lead : pad_lead + n_body, 1] += xR_tx
+    # Exact 96-tap Kaiser-sinc resampler matching production _resample_poly_sinc (-105 dB floor!)
+    hw_t = 48
+    off_t = np.arange(-hw_t + 1, hw_t + 1, dtype=np.int64)
+    ph_t = np.linspace(0.0, 1.0, 257, dtype=np.float64)
+    u_t = ph_t[:, None] - off_t[None, :]
+    win_t = np.i0(10.0 * np.sqrt(np.clip(1.0 - (u_t / hw_t) ** 2, 0.0, 1.0))) / float(np.i0(10.0))
+    lut_t = np.sinc(u_t) * win_t
+    lut_t /= np.sum(lut_t, axis=1, keepdims=True)
+    def _resamp_sinc_t(x: np.ndarray, tq: np.ndarray) -> np.ndarray:
+        xp = np.pad(x, (hw_t, hw_t + 2), mode="constant")
+        base = np.floor(tq).astype(np.int64)
+        frac = (tq - base) * 256.0
+        p0 = frac.astype(np.int64)
+        pf = (frac - p0)[:, None]
+        kern = lut_t[p0] * (1.0 - pf) + lut_t[p0 + 1] * pf
+        return np.einsum("ij,ij->i", xp[(base + hw_t)[:, None] + off_t[None, :]], kern)
+    # Inject +18 ppm SCO + 35 Hz 200 ns p-p DPLL wander + 140 Hz 80 ns p-p jitter (beyond Pass-1 118 Hz!)
+    t_s = np.arange(n_tot, dtype=np.float64) / 48_000.0
+    jit_samp = (
+        (18e-6) * np.arange(n_tot, dtype=np.float64)
+        + (100e-9 * 48_000.0) * np.sin(2.0 * math.pi * 35.0 * t_s + 0.3)
+        + (40e-9 * 48_000.0) * np.sin(2.0 * math.pi * 140.0 * t_s + 1.1)
+    )
+    tq_sim = np.clip(np.arange(n_tot, dtype=np.float64) - jit_samp, 0.0, n_tot - 2.0)
+    rx_st = np.column_stack([_resamp_sinc_t(tx_st[:, 0], tq_sim), _resamp_sinc_t(tx_st[:, 1], tq_sim)])
+    rx_st += rng.normal(0.0, 10.0 ** (-92.0 / 20.0), rx_st.shape)
+
+    d_pil, pil_ns, ppm_p1, _ = extract_brickwall_clock_pilot(rx_st, 0, n_tot, fs=48_000, f_pil=22_500.0, ref_offset=pad_lead)
+    idx_n = np.arange(n_tot, dtype=np.float64)
+    tq1 = np.clip(idx_n + np.interp(idx_n + d_pil, idx_n, d_pil), 0.0, n_tot - 2.0)
+    rx_p1 = np.column_stack([_resamp_sinc_t(rx_st[:, 0], tq1), _resamp_sinc_t(rx_st[:, 1], tq1)])
+    rx_p2, mf_gain_db, mf_rms = subsymbol_matched_filter_warp(
+        rx_p1[pad_lead : pad_lead + n_body],
+        tx_st[pad_lead : pad_lead + n_body, 0],
+        tx_st[pad_lead : pad_lead + n_body, 1],
+        _resamp_sinc_t, win=256,
+    )
+    assert max_self_isi < 1e-10 and aic_p_pct < 2.0, f"AIC failed: isi={max_self_isi}, p={aic_p_pct}"
+    assert pil_ns < 2.0 and abs(ppm_p1 - 18.0) < 2.0, f"Pass-1 pilot failed: pil_ns={pil_ns}, ppm={ppm_p1}"
+    assert mf_gain_db >= 2.5 and (mf_rms * 1e9 / 48_000.0) < 8.0, f"Pass-2 187.5 Hz MF warp failed: gain={mf_gain_db} dB, rms={mf_rms*1e9/48000:.2f}ns"
+    print(
+        f"  AIC self_ISI={max_self_isi:.1e} | AIC_pwr={aic_p_pct:.2f}% | Pass-1 pil={pil_ns:.2f}ns ppm={ppm_p1:+.1f} | "
+        f"Pass-2 187.5Hz MF gain=+{mf_gain_db:.2f} dB (rms={mf_rms*1e9/48000:.2f}ns) | PASS"
+    )
+    print("\nALL 6/6 v1.1a+ SHANNON-LIMIT SUBSYSTEMS VERIFIED.")
     return 0
 
 
