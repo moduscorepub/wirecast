@@ -164,6 +164,26 @@ def compile_and_load(force_rebuild: bool = False) -> ctypes.CDLL:
         C_U8P, C_F32P, C_I32P, C_I32P, C_I32P, C_I32P, C_I32P,
     ]
     lib.mlc_decode_cws_full_batch.restype = ctypes.c_int32
+    lib.mlc_decode_cws_full_batch_diag.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        C_U8P, C_F32P, C_F32P, C_F32P, C_U8P, C_U8P, C_U8P, C_F32P, C_I32P, C_I32P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+        ctypes.c_int32, C_U8P, C_U8P, ctypes.c_int32,
+        C_U8P, C_F32P, C_I32P, C_I32P, C_I32P, C_I32P, C_I32P,
+        C_I32P, C_I32P,
+    ]
+    lib.mlc_decode_cws_full_batch_diag.restype = ctypes.c_int32
+
+    lib.kaiser_sinc_warp_f64.argtypes = [
+        C_F64P, ctypes.c_int64, C_F64P, ctypes.c_int64,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32, C_F64P,
+    ]
+    lib.kaiser_sinc_warp_f64.restype = ctypes.c_int32
+    lib.kaiser_sinc_warp_stereo_f64.argtypes = [
+        C_F64P, ctypes.c_int64, C_F64P, ctypes.c_int64,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32, C_F64P,
+    ]
+    lib.kaiser_sinc_warp_stereo_f64.restype = ctypes.c_int32
 
     return lib
 
@@ -553,11 +573,11 @@ def make_band_from_sweep(
 
 
 # =============================================================================
-# [1/5] Bijection, ESS_LIMBS Guard, Single-Pass L_max BP-ESS & Rate Loss
+# [1/6] Bijection, ESS_LIMBS Guard, Single-Pass L_max BP-ESS & Rate Loss
 # =============================================================================
 def run_bench_1(lib: ctypes.CDLL) -> None:
     print("\n" + "=" * 100)
-    print("[1/5] Set-Partition Bijection (mid=2..7), ESS_LIMBS Guard, Single-Pass L_max BP-ESS & Rate Loss")
+    print("[1/6] Set-Partition Bijection (mid=2..7), ESS_LIMBS Guard, Single-Pass L_max BP-ESS & Rate Loss")
     print("=" * 100)
 
     # 1A. Exhaustive / high-coverage bijection + bucket alignment check across ALL mid in 2..7
@@ -781,11 +801,11 @@ def run_bench_1(lib: ctypes.CDLL) -> None:
 
 
 # =============================================================================
-# [2/5] 32-CW AWGN Waterfall (FER <= 1/32) & 1T/8T Decode Speed Comparison
+# [2/6] 32-CW AWGN Waterfall (FER <= 1/32) & 1T/8T Decode Speed Comparison
 # =============================================================================
 def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
     print("\n" + "=" * 100)
-    print(f"[2/5] {trials}-CW AWGN Waterfall (FER <= 1/{trials}) & C99 1-Thread / 8-Thread Decode Speed (256M-QAM, mid=6)")
+    print(f"[2/6] {trials}-CW AWGN Waterfall (FER <= 1/{trials}) & C99 1-Thread / 8-Thread Decode Speed (256M-QAM, mid=6)")
     print("=" * 100)
 
     N_ess = 256
@@ -1118,7 +1138,7 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
 
 
 # =============================================================================
-# [3/5] Unified-sigma_int Multi-Band Heterogeneous Decoding (Adaptive mid=2..7)
+# [3/6] Unified-sigma_int Multi-Band Heterogeneous Decoding (Adaptive mid=2..7)
 # =============================================================================
 def design_heterogeneous_bands(
     lib: ctypes.CDLL,
@@ -1183,7 +1203,7 @@ def design_heterogeneous_bands(
 
 def run_bench_3(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
     print("\n" + "=" * 100)
-    print(f"[3/5] Unified-sigma_int Multi-Band Heterogeneous Decoding (Adaptive mid=2..7, ONE LDPC Pair, {trials} CWs)")
+    print(f"[3/6] Unified-sigma_int Multi-Band Heterogeneous Decoding (Adaptive mid=2..7, ONE LDPC Pair, {trials} CWs)")
     print("=" * 100)
 
     N_ess = 256
@@ -1294,11 +1314,11 @@ def run_bench_3(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
 
 
 # =============================================================================
-# [4/5] Stage-2 Chase-1 Salvage (<100 us/CW) & Out-of-Band Clamping Proof
+# [4/6] Stage-2 Chase-1 Salvage (<100 us/CW) & Out-of-Band Clamping Proof
 # =============================================================================
 def run_bench_4(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
     print("\n" + "=" * 100)
-    print(f"[4/5] Stage-2 Chase-1 Margin Salvage (<100 us/CW) & Out-of-Band Impulse Clamping Proof ({trials} CWs)")
+    print(f"[4/6] Stage-2 Chase-1 Margin Salvage (<100 us/CW) & Out-of-Band Impulse Clamping Proof ({trials} CWs)")
     print("=" * 100)
 
     # Verify C99 slicing-by-8 CRC-32 matches Python zlib.crc32 bit-for-bit
@@ -1554,9 +1574,245 @@ def run_bench_4(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
         f"clean={cm_4[0]}, 1-slip={cm_4[1]}, 2-slip={cm_4[2]}, 3-slip={cm_4[3]} (exact rollback & hard_slice x_hat verified)."
     )
 
+    # 4E. Multi-Band mlc_decode_cws_full_batch_diag (chase_band_hist_out + chase_sym_pair_out + skip_mask)
+    mb_bands = design_heterogeneous_bands(
+        lib, 0, k_by_L, [76.5, 68.0, 56.0], [24, 24, 16], sigma_int_target=0.646,
+        base_ess_slot=20, N_ess=N_ess, forced_mids=[6, 5, 4],
+    )
+    mb_codec = MlcMsdEssCodec(
+        lib, cfg["slot0"], cfg["slot1"],
+        cfg["mb0"], cfg["kb0"], cfg["z0"],
+        cfg["mb1"], cfg["kb1"], cfg["z1"],
+        mb_bands, N_ess=N_ess,
+    )
+    mb_k_info = mb_codec.k0 + mb_codec.k1 + sum(b["n_blks"] * b["k_ess"] for b in mb_bands) + sum(
+        b["n_blks"] * N_ess * (b["mid"] + 1) for b in mb_bands
+    )
+    mb_bytes = mb_k_info // 8
+    n_diag = 5
+    mb_info = np.zeros((n_diag, mb_k_info), dtype=np.uint8)
+    mb_prbs = np.empty((n_diag, mb_bytes), dtype=np.uint8)
+    mb_crcm = np.ones(n_diag, dtype=np.uint8)
+    for ci_i in range(n_diag):
+        pl = rng.integers(0, 256, size=mb_bytes - 4, dtype=np.uint8).tobytes()
+        raw = pl + struct.pack(">I", zlib.crc32(pl) & 0xFFFFFFFF)
+        m = np.random.default_rng(0xD1A62026 ^ ci_i).integers(0, 256, size=mb_bytes, dtype=np.uint8)
+        mb_prbs[ci_i] = m
+        mb_info[ci_i, : mb_bytes * 8] = np.unpackbits(np.frombuffer(raw, dtype=np.uint8) ^ m)
+    mb_bes = np.array([b["ess_slot"] for b in mb_bands], dtype=np.int32)
+    mb_bnb = np.array([b["n_blks"] for b in mb_bands], dtype=np.int32)
+    mb_x = np.empty((n_diag, N), dtype=np.float32)
+    assert lib.mlc_encode_cws_batch(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3,
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P),
+        mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P), mb_k_info,
+        mb_info.ctypes.data_as(C_U8P), 4, mb_x.ctypes.data_as(C_F32P),
+    ) == n_diag
+    sig_mb = 0.52 * mb_codec.d_scale.astype(np.float64)
+    mb_y = mb_x.astype(np.float64) + rng.normal(0.0, 1.0, size=(n_diag, N)) * sig_mb[None, :]
+    # Band boundaries: band 0 = [0, 6144), band 1 = [6144, 12288), band 2 = [12288, 16384)
+    s_b0 = 1000
+    s_b1 = 6144 + 1500
+    s_b2a = 12288 + 800
+    s_b2b = 12288 + 2000
+    # CW 0: clean; CW 1: 1-slip in band 0; CW 2: 2-slip in band 1 + band 2;
+    # CW 3: 3-slip fail; CW 4: 1-slip in band 2
+    inject_plan = {
+        1: [s_b0],
+        2: [s_b1, s_b2a],
+        3: [1200, 6144 + 1700, 12288 + 1100],
+        4: [s_b2b],
+    }
+    for ci_i, syms in inject_plan.items():
+        for s in syms:
+            ds = float(mb_codec.d_scale[s])
+            a_i = int(round(float(mb_x[ci_i, s]) / ds))
+            mb_y[ci_i, s] = (a_i + (4.18 if a_i < 0 else -4.18)) * ds
+    mb_yf = np.ascontiguousarray(mb_y.astype(np.float32))
+    mb_s2 = np.ascontiguousarray(np.broadcast_to((sig_mb ** 2).astype(np.float32), (n_diag, N)).copy())
+    mb_io = np.zeros_like(mb_info)
+    mb_st0 = np.empty(n_diag, dtype=np.int32); mb_st1 = np.empty(n_diag, dtype=np.int32)
+    mb_ee = np.empty(n_diag, dtype=np.int32); mb_cm = np.empty(n_diag, dtype=np.int32)
+    mb_co = np.empty(n_diag, dtype=np.int32)
+    mb_hist = np.full(3, 99, dtype=np.int32)
+    mb_pair = np.full((n_diag, 2), 999, dtype=np.int32)
+
+    ok_diag = int(lib.mlc_decode_cws_full_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, None,
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, mb_crcm.ctypes.data_as(C_U8P), mb_prbs.ctypes.data_as(C_U8P), 4,
+        mb_io.ctypes.data_as(C_U8P), None,
+        mb_st0.ctypes.data_as(C_I32P), mb_st1.ctypes.data_as(C_I32P),
+        mb_ee.ctypes.data_as(C_I32P), mb_cm.ctypes.data_as(C_I32P), mb_co.ctypes.data_as(C_I32P),
+        mb_hist.ctypes.data_as(C_I32P), mb_pair.ctypes.data_as(C_I32P),
+    ))
+    assert ok_diag == 4, f"Expected 4/5 diag CWs pass, got {ok_diag}"
+    assert list(mb_hist) == [1, 1, 2], f"Expected chase_band_hist=[1,1,2], got {list(mb_hist)}"
+    assert list(mb_pair[0]) == [-1, -1] and list(mb_pair[3]) == [-1, -1]
+    assert set(int(x) for x in mb_pair[1] if x >= 0) == {s_b0}
+    assert set(int(x) for x in mb_pair[2] if x >= 0) == {s_b1, s_b2a}
+    assert set(int(x) for x in mb_pair[4] if x >= 0) == {s_b2b}
+
+    # Verify chase_sym_pair_out=None mode (internal tmp_pair path) + skip_mask preservation
+    mb_hist_only = np.full(3, -7, dtype=np.int32)
+    assert int(lib.mlc_decode_cws_full_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, None,
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, mb_crcm.ctypes.data_as(C_U8P), mb_prbs.ctypes.data_as(C_U8P), 4,
+        mb_io.ctypes.data_as(C_U8P), None,
+        mb_st0.ctypes.data_as(C_I32P), mb_st1.ctypes.data_as(C_I32P),
+        mb_ee.ctypes.data_as(C_I32P), mb_cm.ctypes.data_as(C_I32P), mb_co.ctypes.data_as(C_I32P),
+        mb_hist_only.ctypes.data_as(C_I32P), None,
+    )) == 4
+    assert list(mb_hist_only) == [1, 1, 2], f"hist-only mode mismatch: {list(mb_hist_only)}"
+
+    mb_skip = np.array([1, 1, 1, 0, 0], dtype=np.uint8)
+    mb_pair_skip = np.full((n_diag, 2), 4242, dtype=np.int32)
+    mb_hist_skip = np.full(3, -1, dtype=np.int32)
+    assert int(lib.mlc_decode_cws_full_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, mb_skip.ctypes.data_as(C_U8P),
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, mb_crcm.ctypes.data_as(C_U8P), mb_prbs.ctypes.data_as(C_U8P), 2,
+        mb_io.ctypes.data_as(C_U8P), None,
+        mb_st0.ctypes.data_as(C_I32P), mb_st1.ctypes.data_as(C_I32P),
+        mb_ee.ctypes.data_as(C_I32P), mb_cm.ctypes.data_as(C_I32P), mb_co.ctypes.data_as(C_I32P),
+        mb_hist_skip.ctypes.data_as(C_I32P), mb_pair_skip.ctypes.data_as(C_I32P),
+    )) == 1
+    assert list(mb_hist_skip) == [0, 0, 1], f"skip_mask hist mismatch: {list(mb_hist_skip)}"
+    assert np.all(mb_pair_skip[:3] == 4242), "skip_mask modified frozen chase_sym_pair_out!"
+    assert list(mb_pair_skip[3]) == [-1, -1] and set(int(x) for x in mb_pair_skip[4] if x >= 0) == {s_b2b}
+    print(
+        f"  [PASS] Multi-Band mlc_decode_cws_full_batch_diag (n_bands=3): "
+        f"chase_band_hist={list(mb_hist)} exact, chase_sym_pair exact, hist-only & skip_mask verified."
+    )
+
 
 # =============================================================================
-# [5/5] ASan + UBSan (+ TSan) Compile & Zero-Error Native C Smoke Test
+# [5/6] Thread-Safe Polyphase Kaiser-Sinc Warper Parity & 48/192 kHz Benchmark
+# =============================================================================
+def _np_poly_sinc_ref(x: np.ndarray, t_query: np.ndarray, n_taps: int, n_ph: int, beta: float) -> np.ndarray:
+    hw = n_taps // 2
+    off = np.arange(-hw + 1, hw + 1, dtype=np.int64)
+    phases = np.linspace(0.0, 1.0, n_ph + 1, dtype=np.float64)
+    u = phases[:, None] - off[None, :]
+    w_arg = np.clip(1.0 - (u / hw) ** 2, 0.0, 1.0)
+    win = np.i0(beta * np.sqrt(w_arg)) / float(np.i0(beta))
+    lut = np.sinc(u) * win
+    lut /= np.sum(lut, axis=1, keepdims=True)
+    xp = np.pad(x, (hw, hw + 2), mode="constant")
+    out = np.empty(len(t_query), dtype=np.float64)
+    chunk = 16384
+    for s in range(0, len(t_query), chunk):
+        tq = t_query[s : s + chunk]
+        base = np.floor(tq).astype(np.int64)
+        frac = (tq - base) * n_ph
+        p0 = frac.astype(np.int64)
+        pf = (frac - p0)[:, None]
+        kern = lut[p0] * (1.0 - pf) + lut[p0 + 1] * pf
+        idx = (base + hw)[:, None] + off[None, :]
+        out[s : s + chunk] = np.einsum("ij,ij->i", xp[idx], kern)
+    return out
+
+
+def run_bench_5_warper(lib: ctypes.CDLL) -> None:
+    print("\n" + "=" * 100)
+    print("[5/6] Thread-Safe Polyphase Kaiser-Sinc Warper: FP64 Parity (<1e-12) & 48/192 kHz 1T/8T/12T Benchmark")
+    print("=" * 100)
+
+    rng = np.random.default_rng(20261223)
+    n_par = 65536
+    x_st = np.ascontiguousarray(rng.normal(0.0, 0.25, size=(n_par, 2)), dtype=np.float64)
+    xL = np.ascontiguousarray(x_st[:, 0])
+    xR = np.ascontiguousarray(x_st[:, 1])
+    idx = np.arange(n_par, dtype=np.float64)
+    tq = np.ascontiguousarray(
+        np.clip(idx * (1.0 + 19e-6) + 0.37 * np.sin(2.0 * math.pi * 35.0 * idx / 48000.0) - 0.15, 0.0, n_par - 2.0),
+        dtype=np.float64,
+    )
+    y_m1 = np.empty(n_par, dtype=np.float64)
+    y_m8 = np.empty(n_par, dtype=np.float64)
+    y_s1 = np.empty((n_par, 2), dtype=np.float64)
+    y_s8 = np.empty((n_par, 2), dtype=np.float64)
+    y_s12 = np.empty((n_par, 2), dtype=np.float64)
+
+    for n_taps, n_ph, beta in [(96, 256, 10.0), (96, 256, 8.5), (192, 256, 9.5)]:
+        rL = _np_poly_sinc_ref(xL, tq, n_taps, n_ph, beta)
+        rR = _np_poly_sinc_ref(xR, tq, n_taps, n_ph, beta)
+        assert lib.kaiser_sinc_warp_f64(xL.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, n_taps, n_ph, beta, 1, y_m1.ctypes.data_as(C_F64P)) == 0
+        assert lib.kaiser_sinc_warp_f64(xL.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, n_taps, n_ph, beta, 8, y_m8.ctypes.data_as(C_F64P)) == 0
+        assert lib.kaiser_sinc_warp_stereo_f64(x_st.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, n_taps, n_ph, beta, 1, y_s1.ctypes.data_as(C_F64P)) == 0
+        assert lib.kaiser_sinc_warp_stereo_f64(x_st.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, n_taps, n_ph, beta, 8, y_s8.ctypes.data_as(C_F64P)) == 0
+        assert lib.kaiser_sinc_warp_stereo_f64(x_st.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, n_taps, n_ph, beta, 12, y_s12.ctypes.data_as(C_F64P)) == 0
+        assert np.array_equal(y_m1, y_m8), "Mono 1T vs 8T not bit-exact!"
+        assert np.array_equal(y_s1, y_s8) and np.array_equal(y_s8, y_s12), "Stereo 1T/8T/12T not bit-exact!"
+        em = float(np.max(np.abs(y_m8 - rL)))
+        es = float(max(np.max(np.abs(y_s8[:, 0] - rL)), np.max(np.abs(y_s8[:, 1] - rR))))
+        assert em < 1e-12 and es < 1e-12, f"Parity failed: mono={em:.3e}, stereo={es:.3e}"
+        print(
+            f"  [PASS] Parity ({n_taps:3d}-tap, {n_ph}-ph, beta={beta:4.1f}): "
+            f"mono max_abs_err={em:.3e}, stereo max_abs_err={es:.3e} (<1e-12, 1T==8T==12T bit-exact)"
+        )
+
+    # Edge / NaN / Inf / OOB safety checks
+    tq_edge = np.array([float("nan"), float("inf"), float("-inf"), -1e12, 1e12, -1e-17, 0.0, float(n_par - 1)], dtype=np.float64)
+    y_edge_m = np.full(len(tq_edge), 99.0, dtype=np.float64)
+    y_edge_s = np.full((len(tq_edge), 2), 99.0, dtype=np.float64)
+    assert lib.kaiser_sinc_warp_f64(xL.ctypes.data_as(C_F64P), n_par, tq_edge.ctypes.data_as(C_F64P), len(tq_edge), 96, 256, 10.0, 4, y_edge_m.ctypes.data_as(C_F64P)) == 0
+    assert lib.kaiser_sinc_warp_stereo_f64(x_st.ctypes.data_as(C_F64P), n_par, tq_edge.ctypes.data_as(C_F64P), len(tq_edge), 96, 256, 10.0, 4, y_edge_s.ctypes.data_as(C_F64P)) == 0
+    assert np.all(y_edge_m[:5] == 0.0) and np.all(y_edge_s[:5] == 0.0) and np.all(np.isfinite(y_edge_m)) and np.all(np.isfinite(y_edge_s))
+    assert abs(y_edge_m[6] - xL[0]) < 1e-14 and abs(y_edge_s[6, 0] - xL[0]) < 1e-14 and abs(y_edge_s[6, 1] - xR[0]) < 1e-14
+    assert lib.kaiser_sinc_warp_f64(xL.ctypes.data_as(C_F64P), n_par, tq.ctypes.data_as(C_F64P), n_par, 95, 256, 10.0, 1, y_m1.ctypes.data_as(C_F64P)) == -1
+    print("  [PASS] Edge / NaN / Inf / +-1e12 / -1e-17 / odd-taps guard checks verified.")
+
+    print(f"\n  {'Workload':<24s} | {'Filter':<16s} | {'NumPy':>9s} | {'C99 1T':>13s} | {'C99 8T':>13s} | {'C99 12T':>13s}")
+    print("  " + "-" * 102)
+    for fs_lbl, n_samp, configs in [
+        ("48 kHz (1.92M stereo)", 1_920_000, [(96, 256, 10.0), (96, 256, 8.5), (192, 256, 9.5)]),
+        ("192 kHz (7.68M stereo)", 7_680_000, [(192, 256, 9.5)]),
+    ]:
+        xb = np.ascontiguousarray(rng.normal(0.0, 0.25, size=(n_samp, 2)), dtype=np.float64)
+        xbL = np.ascontiguousarray(xb[:, 0])
+        xbR = np.ascontiguousarray(xb[:, 1])
+        tqb = np.ascontiguousarray(np.clip(np.arange(n_samp, dtype=np.float64) * (1.0 + 19e-6), 0.0, n_samp - 2.0), dtype=np.float64)
+        yo = np.empty((n_samp, 2), dtype=np.float64)
+        for n_taps, n_ph, beta in configs:
+            t0 = time.perf_counter()
+            _ = _np_poly_sinc_ref(xbL, tqb, n_taps, n_ph, beta)
+            _ = _np_poly_sinc_ref(xbR, tqb, n_taps, n_ph, beta)
+            t_np = (time.perf_counter() - t0) * 1e3
+            # Warm cache
+            assert lib.kaiser_sinc_warp_stereo_f64(xb.ctypes.data_as(C_F64P), n_samp, tqb.ctypes.data_as(C_F64P), n_samp, n_taps, n_ph, beta, 8, yo.ctypes.data_as(C_F64P)) == 0
+            tim = {}
+            for nt in (1, 8, 12):
+                runs = []
+                for _ in range(3):
+                    t0 = time.perf_counter()
+                    assert lib.kaiser_sinc_warp_stereo_f64(xb.ctypes.data_as(C_F64P), n_samp, tqb.ctypes.data_as(C_F64P), n_samp, n_taps, n_ph, beta, nt, yo.ctypes.data_as(C_F64P)) == 0
+                    runs.append((time.perf_counter() - t0) * 1e3)
+                tim[nt] = float(np.median(runs))
+            print(
+                f"  {fs_lbl:<24s} | {n_taps:3d}t b={beta:<4.1f} p={n_ph:<3d} | {t_np:6.1f} ms | "
+                f"{tim[1]:5.1f}ms ({t_np/tim[1]:4.1f}x) | "
+                f"{tim[8]:5.1f}ms ({t_np/tim[8]:5.1f}x) | "
+                f"{tim[12]:5.1f}ms ({t_np/tim[12]:5.1f}x)"
+            )
+
+
+# =============================================================================
+# [6/6] ASan + UBSan AND TSan Compile & Zero-Error Native C Smoke Test
 # =============================================================================
 _SAN_SMOKE_C = r"""
 #include <stdio.h>
@@ -1568,6 +1824,27 @@ _SAN_SMOKE_C = r"""
 
 // Include mlc_msd_ess.c directly into test TU to instrument every single function
 #include "mlc_msd_ess.c"
+
+typedef struct {
+    int tid;
+    const double *x_m;
+    const double *x_s;
+    const double *tq;
+    int64_t n;
+    double *y_m_out;
+    double *y_s_out;
+} KsSanWorkerArg;
+
+static void *ks_san_concurrent_worker(void *arg) {
+    KsSanWorkerArg *a = (KsSanWorkerArg *)arg;
+    static const int32_t taps[3] = {96, 192, 96};
+    static const double  betas[3] = {10.0, 9.5, 8.5};
+    int cfg = a->tid % 3;
+    // Hit cold polyphase cache concurrently from 8 outer threads, each spawning 4 inner threads!
+    assert(kaiser_sinc_warp_f64(a->x_m, a->n, a->tq, a->n, taps[cfg], 256, betas[cfg], 4, a->y_m_out) == 0);
+    assert(kaiser_sinc_warp_stereo_f64(a->x_s, a->n, a->tq, a->n, taps[cfg], 256, betas[cfg], 4, a->y_s_out) == 0);
+    return NULL;
+}
 
 int main(void) {
     // 1. ESS sweep, from_sweep, overflow guard, encode/decode bijection, bad input guards
@@ -1775,6 +2052,9 @@ int main(void) {
         float *xh_g  = (float *)malloc((size_t)(n_cws_g * N_g) * sizeof(float));
         uint8_t *io_g = (uint8_t *)calloc((size_t)(n_cws_g * cw_k_g), 1);
         int32_t st0_g[12], st1_g[12], ee_g[12], cm_g[12], co_g[12];
+        int32_t hist_g[1] = {-1};
+        int32_t pair_g[24];
+        for (int i = 0; i < 24; i++) pair_g[i] = 555;
 
         assert(mlc_encode_cws_batch(4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1,
                                     dsc_g, bid_g, mid_g, bes_g, bnb_g, cw_k_g, info_g, 8, x_g) == n_cws_g);
@@ -1785,35 +2065,110 @@ int main(void) {
         x_g[11 * N_g + 0] = NAN;
         x_g[11 * N_g + 1] = INFINITY;
 
-        int32_t ok_g = mlc_decode_cws_full_batch(
+        int32_t ok_g = mlc_decode_cws_full_batch_diag(
             4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1, skip_g,
             x_g, s2_g, dsc_g, bid_g, mid_g, mbkt_g, lp, bes_g, bnb_g, cw_k_g,
             40, 1.0f, 40, 0.80f, 1, crcm_g, prbs_g, 8,
-            io_g, xh_g, st0_g, st1_g, ee_g, cm_g, co_g
+            io_g, xh_g, st0_g, st1_g, ee_g, cm_g, co_g, hist_g, pair_g
         );
-        assert(st0_g[0] == 777); // frozen CW untouched!
+        assert(st0_g[0] == 777 && pair_g[0] == 555 && pair_g[1] == 555); // frozen CW untouched!
         assert(ok_g >= 10 && co_g[1] == 1 && cm_g[1] == 1 && co_g[2] == 1 && cm_g[2] == 0);
+        assert(hist_g[0] == 1 && pair_g[2] == 500 && pair_g[3] == -1 && pair_g[4] == -1 && pair_g[5] == -1);
         assert(memcmp(io_g + (size_t)1 * (size_t)cw_k_g, info_g + (size_t)1 * (size_t)cw_k_g, (size_t)(cw_bytes_g * 8)) == 0);
         assert(memcmp(io_g + (size_t)2 * (size_t)cw_k_g, info_g + (size_t)2 * (size_t)cw_k_g, (size_t)(cw_bytes_g * 8)) == 0);
+
+        // Also test hist-only mode (chase_sym_pair_out == NULL) + ABI-compatible wrapper
+        int32_t hist_only[1] = {-9};
+        assert(mlc_decode_cws_full_batch_diag(
+            4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1, skip_g,
+            x_g, s2_g, dsc_g, bid_g, mid_g, mbkt_g, lp, bes_g, bnb_g, cw_k_g,
+            40, 1.0f, 40, 0.80f, 1, crcm_g, prbs_g, 4,
+            io_g, NULL, st0_g, st1_g, ee_g, cm_g, co_g, hist_only, NULL
+        ) == ok_g);
+        assert(hist_only[0] == 1);
+        assert(mlc_decode_cws_full_batch(
+            4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1, skip_g,
+            x_g, s2_g, dsc_g, bid_g, mid_g, mbkt_g, lp, bes_g, bnb_g, cw_k_g,
+            40, 1.0f, 40, 0.80f, 1, crcm_g, prbs_g, 4,
+            io_g, NULL, st0_g, st1_g, ee_g, cm_g, co_g
+        ) == ok_g);
 
         free(bid_g); free(dsc_g); free(info_g); free(prbs_g); free(raw_g);
         free(crcm_g); free(skip_g); free(x_g); free(s2_g); free(xh_g); free(io_g);
     }
+
+    // 4. Thread-safe Kaiser-Sinc warper: 8 concurrent cold-cache outer threads x 4 inner threads
+    //    + NaN/Inf/OOB/negative-tiny tq + invalid parameter checks
+    const int64_t ks_n = 8192;
+    double *ks_xm = (double *)malloc((size_t)ks_n * sizeof(double));
+    double *ks_xs = (double *)malloc((size_t)ks_n * 2u * sizeof(double));
+    double *ks_tq = (double *)malloc((size_t)ks_n * sizeof(double));
+    for (int64_t i = 0; i < ks_n; i++) {
+        ks_xm[i] = sin(0.07 * (double)i);
+        ks_xs[i * 2]     = ks_xm[i];
+        ks_xs[i * 2 + 1] = cos(0.05 * (double)i);
+        ks_tq[i] = (double)i * (1.0 + 19e-6) - 0.125;
+    }
+    // Inject extreme edge & non-finite tq values
+    ks_tq[0] = NAN;
+    ks_tq[1] = INFINITY;
+    ks_tq[2] = -INFINITY;
+    ks_tq[3] = -1e15;
+    ks_tq[4] = 1e15;
+    ks_tq[5] = -1e-17;
+    ks_tq[6] = 0.0;
+    ks_tq[7] = (double)(ks_n - 1);
+
+    pthread_t ks_th[8];
+    KsSanWorkerArg ks_args[8];
+    for (int t = 0; t < 8; t++) {
+        ks_args[t].tid = t;
+        ks_args[t].x_m = ks_xm;
+        ks_args[t].x_s = ks_xs;
+        ks_args[t].tq  = ks_tq;
+        ks_args[t].n   = ks_n;
+        ks_args[t].y_m_out = (double *)malloc((size_t)ks_n * sizeof(double));
+        ks_args[t].y_s_out = (double *)malloc((size_t)ks_n * 2u * sizeof(double));
+        assert(pthread_create(&ks_th[t], NULL, ks_san_concurrent_worker, &ks_args[t]) == 0);
+    }
+    for (int t = 0; t < 8; t++) {
+        pthread_join(ks_th[t], NULL);
+        for (int e = 0; e < 5; e++) {
+            assert(ks_args[t].y_m_out[e] == 0.0);
+            assert(ks_args[t].y_s_out[e * 2] == 0.0 && ks_args[t].y_s_out[e * 2 + 1] == 0.0);
+        }
+        assert(isfinite(ks_args[t].y_m_out[5]) && fabs(ks_args[t].y_m_out[6] - ks_xm[0]) < 1e-13);
+        assert(fabs(ks_args[t].y_s_out[6 * 2] - ks_xs[0]) < 1e-13);
+        assert(fabs(ks_args[t].y_s_out[6 * 2 + 1] - ks_xs[1]) < 1e-13);
+    }
+    // Threads with same cfg must match bit-for-bit
+    assert(memcmp(ks_args[0].y_m_out, ks_args[3].y_m_out, (size_t)ks_n * sizeof(double)) == 0);
+    assert(memcmp(ks_args[0].y_s_out, ks_args[3].y_s_out, (size_t)ks_n * 2u * sizeof(double)) == 0);
+    // Invalid parameter rejection & n_out == 0
+    assert(kaiser_sinc_warp_f64(ks_xm, ks_n, ks_tq, 0, 96, 256, 10.0, 4, ks_args[0].y_m_out) == 0);
+    assert(kaiser_sinc_warp_f64(ks_xm, ks_n, ks_tq, ks_n, 95, 256, 10.0, 4, ks_args[0].y_m_out) == -1);
+    assert(kaiser_sinc_warp_stereo_f64(ks_xs, ks_n, ks_tq, ks_n, 96, 256, -1.0, 4, ks_args[0].y_s_out) == -1);
+    assert(kaiser_sinc_warp_stereo_f64(ks_xs, ks_n, ks_tq, ks_n, 96, 256, NAN, 4, ks_args[0].y_s_out) == -1);
+    for (int t = 0; t < 8; t++) {
+        free(ks_args[t].y_m_out);
+        free(ks_args[t].y_s_out);
+    }
+    free(ks_xm); free(ks_xs); free(ks_tq);
 
     free(llr_b); free(y_batch); free(s2_batch);
     free(b0_h); free(b1_h); free(ea_h); free(mv_h); free(sg_h); free(qu_h);
     free(pl_in); free(pl_out);
     free(b0_tx); free(b1_tx); free(ea_tx); free(mv_tx); free(sg_tx); free(ai_tx); free(x_tx);
     ess_free(0); ess_free(1); ess_free(2);
-    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d, M_CW=9216+16384_8T_OK)\n", passed, n_cw, sm);
+    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d, M_CW=9216+16384_diag_8T_OK, KS_warp_8x4T_OK)\n", passed, n_cw, sm);
     return 0;
 }
 """
 
 
-def run_bench_5() -> None:
+def run_bench_6_sanitizers() -> None:
     print("\n" + "=" * 100)
-    print("[5/5] ASan + UBSan AND TSan Compilation & Native Zero-Error Smoke Test")
+    print("[6/6] ASan + UBSan AND TSan Compilation & Native Zero-Error Smoke Test")
     print("=" * 100)
     cc = shutil.which("clang") or shutil.which("cc")
     assert cc, "clang not found"
@@ -1824,7 +2179,7 @@ def run_bench_5() -> None:
 
         for label, san_flags in [
             ("ASan + UBSan", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]),
-            ("TSan (8-thread)", ["-fsanitize=thread"]),
+            ("TSan (8x4T)", ["-fsanitize=thread"]),
         ]:
             bin_path = Path(td) / ("smoke_" + label.split()[0].lower())
             cmd = [
@@ -1839,7 +2194,7 @@ def run_bench_5() -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Speedcast v2.0 C99 MLC-MSD + N=256 BP-ESS Benchmark Suite")
+    ap = argparse.ArgumentParser(description="Speedcast v2.0.1 C99 MLC-MSD + N=256 BP-ESS + Kaiser-Sinc Benchmark Suite")
     ap.add_argument("--trials", type=int, default=32, help="Number of CWs per AWGN/multiband/Chase-1 test (default: 32)")
     ap.add_argument("--rebuild", action="store_true", help="Force rebuild libmlc_msd_ess.dylib")
     args = ap.parse_args()
@@ -1852,10 +2207,11 @@ def main() -> None:
     winner = run_bench_2(lib, trials=args.trials)
     run_bench_3(lib, winner=winner, trials=args.trials)
     run_bench_4(lib, winner=winner, trials=args.trials)
-    run_bench_5()
+    run_bench_5_warper(lib)
+    run_bench_6_sanitizers()
 
     print("\n" + "=" * 100)
-    print(f"ALL 5/5 BENCHMARK & VERIFICATION GATES PASSED in {time.perf_counter() - t_start:.2f} s!")
+    print(f"ALL 6/6 BENCHMARK & VERIFICATION GATES PASSED in {time.perf_counter() - t_start:.2f} s!")
     print("=" * 100)
 
 

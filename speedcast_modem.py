@@ -578,7 +578,7 @@ _PAS_256M_PILOT_HZ_BASE = 22_500.0
 # - Carrier-proportional 6-band edges aligned to exact 64 (N=8192) & 36 (N=2048) ESS block shares,
 #   isolating the Cubilux 21.44-22.125 kHz AA-skirt / spur zone into Band 5 so uncoded Stage-2 never slips!
 # - Permanent f-df spur poison-bin notch: bins 3624..3629 (N=8192) and bins 906..907 (N=2048)
-# - Symmetric L/R per-symbol 4x rail-riding (-14.1 dBFS nominal RMS, L=-1.60 dBFS, R=-1.60 dBFS) + M=8 Pilot-Walsh SLM
+# - Symmetric L/R per-symbol 4x rail-riding (-14.1 dBFS nominal RMS, L=-1.75 dBFS, R=-1.75 dBFS) + M=8 Pilot-Walsh SLM
 #   (+0.57 dB median TX power & +1.25 dB worst-symbol PAPR tail reduction with zero modulator overloads!)
 # - Bresenham cross-band synchronized time-localized CW mapping (1 dead symbol touches <=2 CWs -> 100% Cauchy recovery!)
 _PAS_MLC_NOTCH_8192: tuple[int, ...] = (3624, 3625, 3626, 3627, 3628, 3629)
@@ -592,20 +592,21 @@ _PAS_MLC_BANDS_8192: tuple[tuple, ...] = (
     (3659, 3776, 68.20),   # 21.44-22.12kHz( 117 car/ch ->  2 ESS blks =  512 syms, AA-skirt + 21.6k spur guard)
 )
 _PAS_MLC_BANDS_2048: tuple[tuple, ...] = (
-    (8,   35,  70.55),     # 0.19-0.82 kHz (  26 car/ch ->  1 ESS blk  =  256 syms)
-    (35,  139, 72.75),     # 0.82-3.26 kHz ( 103 car/ch ->  4 ESS blks = 1024 syms)
-    (139, 475, 73.15),     # 3.26-11.13kHz ( 334 car/ch -> 13 ESS blks = 3328 syms)
-    (475, 734, 72.95),     # 11.13-17.20kHz( 257 car/ch -> 10 ESS blks = 2560 syms)
-    (734, 918, 72.45),     # 17.20-21.52kHz( 180 car/ch ->  7 ESS blks = 1792 syms, 906..907 notched)
-    (918, 944, 65.00),     # 21.52-22.12kHz(  26 car/ch ->  1 ESS blk  =  256 syms, AA-skirt guard)
+    (8,   35,  66.00),     # 0.19-0.82 kHz (  26 car/ch ->  1 ESS blk  =  256 syms, CP=64 +4.2 dB med / +2.6 dB p10)
+    (35,  139, 71.00),     # 0.82-3.26 kHz ( 103 car/ch ->  4 ESS blks = 1024 syms, CP=64 +1.8 dB med / +0.8 dB p10)
+    (139, 475, 71.80),     # 3.26-11.13kHz ( 334 car/ch -> 13 ESS blks = 3328 syms, CP=64 +1.7 dB med / +0.7 dB p10)
+    (475, 734, 71.40),     # 11.13-17.20kHz( 257 car/ch -> 10 ESS blks = 2560 syms, CP=64 +1.7 dB med / +0.6 dB p10)
+    (734, 889, 70.50),     # 17.20-20.84kHz( 154 car/ch ->  6 ESS blks = 1536 syms, CP=64 +2.8..+3.5 dB med)
+    (889, 944, 59.00),     # 20.84-22.12kHz(  52 car/ch ->  2 ESS blks =  512 syms, 906..907 notched + 905..917 AA/spur guard)
 )
 _PAS_MLC_ACTIVE_BANDS_8192: tuple[tuple, ...] = _PAS_MLC_BANDS_8192
 _PAS_MLC_ACTIVE_BANDS_2048: tuple[tuple, ...] = _PAS_MLC_BANDS_2048
 _PAS_MLC_TX_RMS_DBFS: float = -14.1
-_PAS_MLC_TX_PK4_L_DBFS: float = -1.60
-_PAS_MLC_TX_PK4_R_DBFS: float = -1.60
+_PAS_MLC_TX_PK4_L_DBFS: float = -1.75
+_PAS_MLC_TX_PK4_R_DBFS: float = -1.75
 _PAS_MLC_SIGMA_INT: float = 0.646
 _PAS_MLC_N_FFT_OVERRIDE: Optional[int] = None
+_PAS_MLC_CP_OVERRIDE: Optional[int] = None
 _PAS_MLC_SHORT_THRESH_BYTES: int = 400_000
 
 PROFILES: dict[str, ModemProfile] = {
@@ -778,7 +779,7 @@ def configure_sample_rate(fs: int, cal_pas_path: Optional[Path] = None) -> None:
     global _PAS_SHANNON_TX_RMS_DBFS, _PAS_256M_TX_RMS_DBFS
     global _PAS_MLC_ACTIVE_BANDS_8192, _PAS_MLC_ACTIVE_BANDS_2048
     global _PAS_MLC_TX_RMS_DBFS, _PAS_MLC_TX_PK4_L_DBFS, _PAS_MLC_TX_PK4_R_DBFS
-    global _PAS_MLC_SIGMA_INT, _PAS_MLC_N_FFT_OVERRIDE
+    global _PAS_MLC_SIGMA_INT, _PAS_MLC_N_FFT_OVERRIDE, _PAS_MLC_CP_OVERRIDE
 
     if fs not in (48_000, 96_000, 192_000):
         raise ValueError(f"Unsupported sample rate {fs}; choose from (48000, 96000, 192000)")
@@ -817,12 +818,15 @@ def configure_sample_rate(fs: int, cal_pas_path: Optional[Path] = None) -> None:
     b_mlc_2048 = _PAS_MLC_BANDS_2048
     mlc_cp = 128 * RATE_MULT
     mlc_tx_rms = -14.1
-    mlc_pk4_l = -1.60
-    mlc_pk4_r = -1.60
+    mlc_pk4_l = -1.75
+    mlc_pk4_r = -1.75
     mlc_n_fft: Optional[int] = None
+    mlc_cp_ov: Optional[int] = None
     mlc_sigma_int = 0.646
     if cal_pas_path is not None and cal_pas_path.exists():
         cal_j = json.loads(cal_pas_path.read_text(encoding="utf-8"))
+        if cal_j.get("pas_mlc_cp") is not None and int(cal_j["pas_mlc_cp"]) in CP_TO_ID:
+            mlc_cp_ov = int(cal_j["pas_mlc_cp"])
         (
             b4m, btu, b16, b64, shannon_cp, shannon_n_fft, shannon_pstep, shannon_tx_rms,
             b256, p256_cp, p256_n_fft, p256_pstep, p256_tx_rms,
@@ -844,6 +848,7 @@ def configure_sample_rate(fs: int, cal_pas_path: Optional[Path] = None) -> None:
     _PAS_MLC_TX_PK4_R_DBFS = float(mlc_pk4_r)
     _PAS_MLC_SIGMA_INT = float(mlc_sigma_int)
     _PAS_MLC_N_FFT_OVERRIDE = mlc_n_fft
+    _PAS_MLC_CP_OVERRIDE = mlc_cp_ov
 
     hi_4m, hi_tu, hi_16, hi_64, hi_256 = b4m[-1][1], btu[-1][1], b16[-1][1], b64[-1][1], b256[-1][1]
     lo_4m, lo_tu, lo_16, lo_64, lo_256 = b4m[0][0], btu[0][0], b16[0][0], b64[0][0], b256[0][0]
@@ -873,16 +878,64 @@ def configure_sample_rate(fs: int, cal_pas_path: Optional[Path] = None) -> None:
     }
 
 
+def _is_mlc_short_reuse(prof: ModemProfile) -> bool:
+    """True for pas-mlc short bursts (N=2048*RATE_MULT): reuses 4-sym full-band N=1024 Hadamard training + 10ms short tail."""
+    return (prof.pas_mode == "mlc") and (prof.n_fft == 2 * N_FFT)
+
+
 def _dmt_train_count(prof: ModemProfile) -> int:
-    """Extra payload-FFT Hadamard training symbols (0 when reusing 1024-FFT training;
-    2 for pas-mlc N>=2048 or pas-256m N>=8192 [saves framing]; 4 otherwise)."""
-    if prof.n_fft == N_FFT:
+    """Extra payload-FFT Hadamard training symbols (0 when reusing 1024-FFT training or pas-mlc N=2048 short burst;
+    2 for pas-mlc N>=4096 or pas-256m N>=8192 [saves framing]; 4 otherwise)."""
+    if prof.n_fft == N_FFT or _is_mlc_short_reuse(prof):
         return 0
-    if prof.pas_mode == "mlc" and prof.n_fft >= 2048 * RATE_MULT:
+    if prof.pas_mode == "mlc" and prof.n_fft >= 4096 * RATE_MULT:
         return 2
     if prof.pas_mode == "256m" and prof.n_fft >= 8192 * RATE_MULT:
         return 2
     return N_TRAIN
+
+
+def _interp_h_1024_to_2048_mimo(
+    H_LL_1: np.ndarray,
+    H_LR_1: np.ndarray,
+    H_RL_1: np.ndarray,
+    H_RR_1: np.ndarray,
+    tr_bins_1: np.ndarray,
+    pay_bins_2: np.ndarray,
+    notched_bins_2: tuple[int, ...] = (),
+    scale_mag: float = math.sqrt(2.0),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact 2x MIMO channel upsampling from 4-sym full-band N=1024 training (bins 4..472) to N=2048 (bins 8..944).
+    Masks notched bins (e.g. bin 453 for 906..907) before polar CubicSpline on diagonals and delay-de-rotated complex
+    CubicSpline on crosstalk off-diagonals (< -80..-100 dB median error on real Cubilux Line-IN!)."""
+    notched_1 = tuple(sorted(set(b // 2 for b in notched_bins_2))) if notched_bins_2 else ()
+    valid = ~np.isin(tr_bins_1, notched_1) if notched_1 else np.ones(len(tr_bins_1), dtype=bool)
+    if int(np.sum(valid)) < 8:
+        valid = np.ones(len(tr_bins_1), dtype=bool)
+    k1_v = tr_bins_1[valid].astype(np.float64)
+    kt = pay_bins_2.astype(np.float64) * 0.5
+
+    def _interp_diag(H1: np.ndarray) -> np.ndarray:
+        hv = H1[valid]
+        mag = np.abs(hv)
+        ph = np.unwrap(np.angle(hv))
+        mag2 = np.maximum(interpolate.CubicSpline(k1_v, mag, bc_type="not-a-knot")(kt), 1e-12)
+        ph2 = interpolate.CubicSpline(k1_v, ph, bc_type="not-a-knot")(kt)
+        return (mag2 * np.exp(1j * ph2)) * scale_mag
+
+    hll_v = H_LL_1[valid]
+    dk = np.diff(k1_v)
+    dphi = float(np.median(np.angle(hll_v[1:] * np.conj(hll_v[:-1])) / np.maximum(dk, 1.0))) if len(k1_v) >= 2 else 0.0
+    rot1 = np.exp(-1j * dphi * k1_v)
+    rot2 = np.exp(1j * dphi * kt)
+
+    def _interp_off(H1: np.ndarray) -> np.ndarray:
+        hf = H1[valid] * rot1
+        re2 = interpolate.CubicSpline(k1_v, hf.real, bc_type="not-a-knot")(kt)
+        im2 = interpolate.CubicSpline(k1_v, hf.imag, bc_type="not-a-knot")(kt)
+        return ((re2 + 1j * im2) * rot2) * scale_mag
+
+    return _interp_diag(H_LL_1), _interp_off(H_LR_1), _interp_off(H_RL_1), _interp_diag(H_RR_1)
 
 
 def _dmt_bin_power_gain(prof: ModemProfile) -> np.ndarray:
@@ -930,7 +983,7 @@ def _prbs_signs(n: int, seed: int) -> np.ndarray:
 
 def _prbs_bytes(n: int, seed: int = 0x534D2026) -> bytes:
     rng = np.random.default_rng(seed)
-    return bytes(rng.integers(0, 256, size=n, dtype=np.uint8).tolist())
+    return rng.integers(0, 256, size=n, dtype=np.uint8).tobytes()
 
 
 def _train_freq_vector(active_bins: np.ndarray, n_fft: Optional[int] = None) -> np.ndarray:
@@ -1940,7 +1993,7 @@ def _pas_outer_layout(prof: ModemProfile, framed_len: int) -> dict:
         if is_mlc_short and k_s <= 20:
             p_s = 1
         elif prof.pas_mode == "mlc":
-            p_s = max(2, min(255 - k_s, int(math.floor(k_s * par_frac + 0.5))))
+            p_s = max(3 if k_s >= 80 else 2, min(255 - k_s, int(math.floor(k_s * par_frac + 0.5))))
         else:
             p_s = max(2 if is_high_cw else 1, min(255 - k_s, math.ceil(k_s * par_frac)))
         cap_s = k_s * data_bytes_per_cw
@@ -2057,10 +2110,22 @@ def _pas_outer_decode_bits(
     return bytes(out), total_rec, total_er, max_rec
 
 
+_PAS_PACKET_LAYOUT_CACHE: dict[tuple, dict] = {}
+
+
 def _pas_packet_layout(prof: ModemProfile, stereo: bool, rs_stream_len: int) -> dict:
     """Compute exact packet-wide band-interleaved PAS-LDPC framing (supports 4m/16m RS and 64m Cauchy outer code).
     When prof.rs_nsym == 0, rs_stream_len is framed_len (len(comp_bytes) + 32)."""
     assert prof.pas_profile is not None
+    cache_key = (
+        prof.id, prof.n_fft, prof.bin_lo, prof.bin_hi, prof.pilot_step, prof.rs_nsym,
+        prof.pas_mode, prof.pas_profile, prof.notched_bins,
+        (float(_PAS_MLC_SIGMA_INT) if prof.pas_mode == "mlc" else 0.0),
+        bool(stereo), int(rs_stream_len), FS,
+    )
+    cached = _PAS_PACKET_LAYOUT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     db = prof.data_bins
     n_data = len(db)
     lanes = 2 if stereo else 1
@@ -2156,7 +2221,7 @@ def _pas_packet_layout(prof: ModemProfile, stereo: bool, rs_stream_len: int) -> 
         for ci_m in range(n_cws):
             prbs_masks_all[ci_m] = np.frombuffer(_prbs_bytes(cw_b_m, seed=0x534D2026 ^ ci_m), dtype=np.uint8)
 
-    return {
+    res_layout = {
         "prof_id": prof.id,
         "codec": codec,
         "band_specs": band_specs,
@@ -2174,6 +2239,10 @@ def _pas_packet_layout(prof: ModemProfile, stereo: bool, rs_stream_len: int) -> 
         "is_data_cw": is_data_cw,
         "prbs_masks_all": prbs_masks_all,
     }
+    if len(_PAS_PACKET_LAYOUT_CACHE) >= 16:
+        _PAS_PACKET_LAYOUT_CACHE.pop(next(iter(_PAS_PACKET_LAYOUT_CACHE)))
+    _PAS_PACKET_LAYOUT_CACHE[cache_key] = res_layout
+    return res_layout
 
 
 def _pas_encode_symbols(data_bits: np.ndarray, layout: dict) -> np.ndarray:
@@ -2357,12 +2426,13 @@ def _pas_decode_symbols(
     pc_b = None
     cm_b = None
     co_b = None
+    chase_pair_b = None
     if int(np.sum(skip_mask == 0)) > 0:
         if is_mlc:
             # Every MLC CW (data AND parity) carries its own 4-byte CRC-32 so C99 runs
             # exact CRC-32 + in-thread Chase-1 on all CWs and never accepts a Stage-2 slip!
             crc_mask_u8 = np.ones(n_cws, dtype=np.uint8) if has_cauchy_crc else None
-            out_b, xh_b, st_b, st1_b, ce_b, cm_b, co_b = codec.decode_cws_full_batch(
+            out_b, xh_b, st_b, st1_b, ce_b, cm_b, co_b, _, chase_pair_b = codec.decode_cws_full_batch_diag(
                 y_cws, s2_cws, skip_mask=skip_mask,
                 max_iter_l0=max(100, int(max_iter)), damp_l0=0.90,
                 max_iter_l1=80, damp_l1=0.85,
@@ -2396,12 +2466,18 @@ def _pas_decode_symbols(
     cw_ok = 0
     iter_sum = 0
     chase1_salvaged = 0
+    chase1_band_hist: Optional[list[int]] = [0] * int(codec.n_bands) if is_mlc else None
+    mlc_band_id = codec.band_id if is_mlc else None
     for ci in range(n_cws):
         if skip_mask[ci] != 0 and frozen_cws is not None:
             entry = frozen_cws[ci]
             b_cw, st, xh_cw = entry[0], int(entry[1]), entry[2]
             if len(entry) >= 6 and int(entry[5]) > 0:
                 chase1_salvaged += 1
+            if chase1_band_hist is not None and len(entry) >= 7 and entry[6]:
+                for bi_s in entry[6]:
+                    if 0 <= bi_s < len(chase1_band_hist):
+                        chase1_band_hist[bi_s] += 1
             cw_valid = True
         elif is_mlc:
             assert out_b is not None and st_b is not None and st1_b is not None
@@ -2416,15 +2492,25 @@ def _pas_decode_symbols(
             st = (st0 + st1) if (st0 > 0 and st1 > 0) else max(st0, 0)
             cw_valid = (st0 > 0 and st1 > 0 and ce == 0 and (co_val == 1 if has_cauchy_crc else True))
             if cw_valid:
+                salv_bands: tuple[int, ...] = ()
                 if cm_val > 0:
                     chase1_salvaged += 1
+                    if chase_pair_b is not None and mlc_band_id is not None and chase1_band_hist is not None:
+                        s_list = []
+                        for s_idx in (int(chase_pair_b[ci, 0]), int(chase_pair_b[ci, 1])):
+                            if 0 <= s_idx < len(mlc_band_id):
+                                bi_s = int(mlc_band_id[s_idx])
+                                if 0 <= bi_s < len(chase1_band_hist):
+                                    chase1_band_hist[bi_s] += 1
+                                    s_list.append(bi_s)
+                        salv_bands = tuple(s_list)
                 if frozen_cws is not None:
                     # Strictly freeze CRC-32-verified MLC CWs ONLY (uncoded Stage-2 upper bits
                     # must never freeze an unverified CW!).
                     crc_ver = bool(has_cauchy_crc and co_val == 1)
                     if crc_ver:
                         mse_b = float(np.mean((y_cws[ci] - xh_cw) ** 2))
-                        frozen_cws[ci] = (b_cw.copy(), st, xh_cw.copy(), mse_b, True, cm_val)
+                        frozen_cws[ci] = (b_cw.copy(), st, xh_cw.copy(), mse_b, True, cm_val, salv_bands)
         else:
             assert out_b is not None and st_b is not None and ce_b is not None and xh_b is not None
             b_cw = out_b[ci]
@@ -2470,6 +2556,8 @@ def _pas_decode_symbols(
 
     if diag_out is not None:
         diag_out["chase1_salvaged"] = chase1_salvaged
+        if chase1_band_hist is not None:
+            diag_out["chase1_band_hist"] = chase1_band_hist
 
     X_hat = np.empty((n_syms * lanes, n_data), dtype=np.complex128)
     off = 0
@@ -3059,6 +3147,7 @@ def encode_bytes_to_audio(
     base_prof = PROFILES[profile_name]
     if base_prof.is_mlc and not stereo:
         raise ValueError("pas-mlc requires stereo=True (2x2 MIMO Line-IN)")
+    n_cp_user = n_cp
     if n_cp is None:
         n_cp = PROFILE_DEFAULT_CP.get(profile_name, DEFAULT_N_CP) if profile_name in ("pas-mlc", "pas-256m") else DEFAULT_N_CP
 
@@ -3103,6 +3192,8 @@ def encode_bytes_to_audio(
         else:
             mlc_n_fft = (8192 if len(framed_payload) >= _PAS_MLC_SHORT_THRESH_BYTES else 2048) * RATE_MULT
         prof = _resolve_mlc_profile(prof, mlc_n_fft)
+        if n_cp_user is None and (not cal_overrides) and _PAS_MLC_CP_OVERRIDE is None and _is_mlc_short_reuse(prof):
+            n_cp = 64 * RATE_MULT
 
     if prof.rs_nsym == 0:
         if not prof.is_pas:
@@ -3138,7 +3229,9 @@ def encode_bytes_to_audio(
     n_hdr_data = len(hdr_data_local)
     n_hdr_pilots = len(hdr_pilot_local)
 
-    if prof.is_coded_ofdm and prof.n_fft != N_FFT:
+    if _is_mlc_short_reuse(prof):
+        train_bins = np.arange(prof.bin_lo // 2, prof.bin_hi // 2 + 1, dtype=np.int32)
+    elif prof.is_coded_ofdm and prof.n_fft != N_FFT:
         train_bins = hdr_bins
     elif not stealth_mode:
         train_lo = min(int(hdr_bins[0]), prof.bin_lo)
@@ -3150,12 +3243,21 @@ def encode_bytes_to_audio(
     train_vec = _train_freq_vector(train_bins)
     train_papr = 0 if (prof.bits_per_sym >= 6 or stereo) else 4
     hdr_aic_well = None
+    hdr_sym_aic_well = None
     if use_aic_pilot:
         spv1 = _get_shannon_phy()
         f_pil_hz_h = _PAS_256M_PILOT_HZ_BASE * RATE_MULT
         hdr_aic_well = spv1.build_aic_guard_well(
             N_FFT, n_cp, train_bins, fs=FS, f_pil=f_pil_hz_h,
             g_half=8, f_notch_half=130.0 * RATE_MULT, n_notch=45, ridge=1e-8,
+        )
+        hdr_sym_aic_well = (
+            hdr_aic_well
+            if len(hdr_bins) == len(train_bins)
+            else spv1.build_aic_guard_well(
+                N_FFT, n_cp, hdr_bins, fs=FS, f_pil=f_pil_hz_h,
+                g_half=8, f_notch_half=130.0 * RATE_MULT, n_notch=45, ridge=1e-8,
+            )
         )
         g_tr_h = spv1.apply_aic_guard_well_batch(train_vec[None, :], hdr_aic_well)[0]
         F_trh = np.zeros(N_FFT // 2 + 1, dtype=np.complex128)
@@ -3199,12 +3301,12 @@ def encode_bytes_to_audio(
         freq = np.zeros(len(hdr_bins), dtype=np.complex128)
         freq[hdr_pilot_local] = _pilot_symbols(n_hdr_pilots, sym_idx)
         freq[hdr_data_local] = bits_to_qam(chunk_bits, 1)
-        if hdr_aic_well is not None and len(hdr_bins) == len(train_bins):
+        if hdr_sym_aic_well is not None:
             spv1 = _get_shannon_phy()
-            g_hs = spv1.apply_aic_guard_well_batch(freq[None, :], hdr_aic_well)[0]
+            g_hs = spv1.apply_aic_guard_well_batch(freq[None, :], hdr_sym_aic_well)[0]
             F_hs = np.zeros(N_FFT // 2 + 1, dtype=np.complex128)
             F_hs[hdr_bins] = freq
-            F_hs[hdr_aic_well["guard_bins"]] = g_hs
+            F_hs[hdr_sym_aic_well["guard_bins"]] = g_hs
             x_hs = np.fft.irfft(F_hs, n=N_FFT)
             x_hs *= 0.20 / (float(np.sqrt(np.mean(x_hs * x_hs))) + 1e-12)
             parts.append(_to_ch(np.concatenate([x_hs[-n_cp:], x_hs])))
@@ -3371,8 +3473,8 @@ def encode_bytes_to_audio(
                 parts.append(np.column_stack([sym_l, sym_r]))
             sym_idx += 1
 
-    tail_guard = int(0.05 * FS)
-    parts.append(_to_ch(np.zeros(tail_guard, dtype=np.float64)))  # 50 ms tail guard (keeps last N=8192 sym >2200 samp inside pilot!)
+    tail_guard = int(0.010 * FS) if (_is_mlc_short_reuse(prof) and use_short_tail) else int(0.05 * FS)
+    parts.append(_to_ch(np.zeros(tail_guard, dtype=np.float64)))  # 10 ms short-burst / 50 ms long-burst tail guard
 
     body = np.vstack(parts) if stereo else np.concatenate(parts)
     tx_pk4_dbfs: Optional[float] = None
@@ -3420,24 +3522,27 @@ def encode_bytes_to_audio(
                     pR_s = spv1.true_peak_4x(body[sa:sb, 1])
                     if pR_s > pk4_lim_r_data:
                         body[sa:sb, 1] *= pk4_lim_r_data / pR_s
-        pil_len = len(body) - pil_start
+        is_mlc_sr = _is_mlc_short_reuse(prof)
+        pil_lead = min(224 * RATE_MULT, max(0, CHIRP_GAP - 32 * RATE_MULT)) if is_mlc_sr else 0
+        pil_wave_start = pil_start - pil_lead
+        pil_len = len(body) - pil_wave_start
         f_pil_hz = _PAS_256M_PILOT_HZ_BASE * RATE_MULT
         t_pil = np.arange(pil_len, dtype=np.float64) / float(FS)
         pil_wave = pil_amp * np.cos(2.0 * math.pi * f_pil_hz * t_pil)
-        fade_n = min(128 * RATE_MULT, pil_len // 4)
+        fade_n = min((64 if is_mlc_sr else 128) * RATE_MULT, pil_len // 4)
         if fade_n > 0:
             rc_in = 0.5 * (1.0 - np.cos(math.pi * np.arange(fade_n, dtype=np.float64) / float(fade_n)))
             pil_wave[:fade_n] *= rc_in
             pil_wave[-fade_n:] *= rc_in[::-1]
-        body[pil_start:, 0] += pil_wave
-        body[pil_start:, 1] += pil_wave
-        pk4_l_cur = spv1.true_peak_4x(body[pil_start:, 0])
+        body[pil_wave_start:, 0] += pil_wave
+        body[pil_wave_start:, 1] += pil_wave
+        pk4_l_cur = spv1.true_peak_4x(body[pil_wave_start:, 0])
         if pk4_l_cur > pk4_lim_l_tot:
-            body[pil_start:, 0] *= pk4_lim_l_tot / pk4_l_cur
+            body[pil_wave_start:, 0] *= pk4_lim_l_tot / pk4_l_cur
             pk4_l_cur = pk4_lim_l_tot
-        pk4_r_cur = spv1.true_peak_4x(body[pil_start:, 1])
+        pk4_r_cur = spv1.true_peak_4x(body[pil_wave_start:, 1])
         if pk4_r_cur > pk4_lim_r_tot:
-            body[pil_start:, 1] *= pk4_lim_r_tot / pk4_r_cur
+            body[pil_wave_start:, 1] *= pk4_lim_r_tot / pk4_r_cur
             pk4_r_cur = pk4_lim_r_tot
         tx_pk4_l_dbfs = round(float(20.0 * math.log10(pk4_l_cur + 1e-12)), 2)
         tx_pk4_r_dbfs = round(float(20.0 * math.log10(pk4_r_cur + 1e-12)), 2)
@@ -3614,6 +3719,9 @@ def _extract_fft(
     return X[active_bins], i0
 
 
+_ML_TAU_KERNEL_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
 def _ml_fit_tau(
     obs: np.ndarray,
     weights: np.ndarray,
@@ -3626,15 +3734,27 @@ def _ml_fit_tau(
         n_fft = N_FFT
     scale = 2.0 * math.pi / n_fft
     n_grid = max(81, int(round(search_radius * 40)) + 1)
-    grid = tau_init + np.linspace(-search_radius, search_radius, n_grid)
-    phases = np.exp(-1j * scale * np.outer(grid, k_vec))
-    scores = np.real(phases @ (weights * obs))
-    tau = float(grid[int(np.argmax(scores))])
-    wk2 = float(np.sum(weights * (k_vec * k_vec)) + 1e-12)
+    k_c = np.ascontiguousarray(k_vec, dtype=np.float64)
+    ck = (int(n_fft), float(search_radius), int(k_c.shape[0]), k_c.tobytes())
+    kern = _ML_TAU_KERNEL_CACHE.get(ck)
+    if kern is None:
+        d_grid = np.linspace(-search_radius, search_radius, n_grid)
+        E = np.exp(-1j * scale * np.outer(d_grid, k_c))
+        kern = (d_grid, np.ascontiguousarray(E.real), np.ascontiguousarray(E.imag))
+        if len(_ML_TAU_KERNEL_CACHE) >= 32:
+            _ML_TAU_KERNEL_CACHE.pop(next(iter(_ML_TAU_KERNEL_CACHE)))
+        _ML_TAU_KERNEL_CACHE[ck] = kern
+    d_grid, E_re, E_im = kern
+    z0 = weights * obs
+    if tau_init != 0.0:
+        z0 = z0 * np.exp(-1j * (scale * tau_init) * k_c)
+    scores = E_re @ z0.real - E_im @ z0.imag
+    tau = float(tau_init + d_grid[int(np.argmax(scores))])
+    wk2 = float(np.sum(weights * (k_c * k_c)) + 1e-12)
     for _ in range(3):
-        res = obs * np.exp(-1j * scale * tau * k_vec)
+        res = obs * np.exp(-1j * (scale * tau) * k_c)
         ang = np.angle(res)
-        d_alpha = float(np.sum(weights * k_vec * ang)) / wk2
+        d_alpha = float(np.sum(weights * k_c * ang)) / wk2
         tau += d_alpha / scale
     return tau
 
@@ -3880,7 +4000,10 @@ def _probe_header_at_cp(
         layout = _pas_packet_layout(prof, hdr["stereo"], framed_len)
         n_sym_dmt = prof.n_fft + n_cp
         dmt_extra_tr = _dmt_train_count(prof)
-        tail_pad = int(0.05 * FS) if hdr.get("short_tail") else int(0.10 * FS)
+        tail_pad = (
+            int(0.010 * FS) if (_is_mlc_short_reuse(prof) and hdr.get("short_tail"))
+            else (int(0.05 * FS) if hdr.get("short_tail") else int(0.10 * FS))
+        )
         total_needed = (
             CHIRP_LEN + CHIRP_GAP
             + (N_TRAIN + n_hdr_syms) * n_sym
@@ -3912,8 +4035,8 @@ _SINC_OFF: Optional[np.ndarray] = None
 _SINC_LUT: Optional[np.ndarray] = None
 
 
-def _resample_poly_sinc(x: np.ndarray, t_query: np.ndarray) -> np.ndarray:
-    """96-tap 256-phase polyphase Kaiser-sinc resampler (-105.5 dB med / -90.0 dB worst to 22.1 kHz, ~16 ms!)."""
+def _resample_poly_sinc_numpy(x: np.ndarray, t_query: np.ndarray) -> np.ndarray:
+    """Pure-NumPy 96-tap 256-phase polyphase Kaiser-sinc reference/fallback."""
     global _SINC_OFF, _SINC_LUT
     if _SINC_LUT is None:
         hw, n_ph, beta = 48, 256, 10.0
@@ -3943,6 +4066,43 @@ def _resample_poly_sinc(x: np.ndarray, t_query: np.ndarray) -> np.ndarray:
     return out
 
 
+def _resample_poly_sinc(
+    x: np.ndarray,
+    t_query: np.ndarray,
+    n_taps: int = 96,
+    n_phases: int = 256,
+    beta: float = 10.0,
+) -> np.ndarray:
+    """96-tap 256-phase polyphase Kaiser-sinc resampler (C99 NEON+pthread fast path, <1e-14 parity)."""
+    try:
+        return _get_shannon_phy().kaiser_sinc_warp_f64(
+            x, t_query, n_taps=n_taps, n_phases=n_phases, beta=beta
+        )
+    except Exception:
+        if n_taps == 96 and n_phases == 256 and abs(beta - 10.0) < 1e-9:
+            return _resample_poly_sinc_numpy(x, t_query)
+        raise
+
+
+def _resample_poly_sinc_stereo(
+    x_lr: np.ndarray,
+    t_query: np.ndarray,
+    n_taps: int = 96,
+    n_phases: int = 256,
+    beta: float = 10.0,
+) -> np.ndarray:
+    """Single-pass stereo (N,2) C99 NEON+pthread polyphase Kaiser-sinc resampler (~180x faster than NumPy)."""
+    try:
+        return _get_shannon_phy().kaiser_sinc_warp_stereo_f64(
+            x_lr, t_query, n_taps=n_taps, n_phases=n_phases, beta=beta
+        )
+    except Exception:
+        return np.column_stack([
+            _resample_poly_sinc(x_lr[:, 0], t_query, n_taps=n_taps, n_phases=n_phases, beta=beta),
+            _resample_poly_sinc(x_lr[:, 1], t_query, n_taps=n_taps, n_phases=n_phases, beta=beta),
+        ])
+
+
 def _resample_sco(rx: np.ndarray, chirp_idx: int, ppm: float) -> tuple[np.ndarray, int]:
     """Invert constant sampling-clock offset (SCO) via 96-tap Kaiser-sinc on mono or stereo (N,2) captures!"""
     pre = min(chirp_idx, 2048 * RATE_MULT)
@@ -3950,7 +4110,9 @@ def _resample_sco(rx: np.ndarray, chirp_idx: int, ppm: float) -> tuple[np.ndarra
     scale = 1.0 + ppm * 1e-6
     n_out = int(math.floor((len(seg) - 1) / scale))
     t_q = np.arange(n_out, dtype=np.float64) * scale
-    if seg.ndim == 2:
+    if seg.ndim == 2 and seg.shape[1] == 2:
+        res = _resample_poly_sinc_stereo(seg, t_q)
+    elif seg.ndim == 2:
         res = np.column_stack([_resample_poly_sinc(seg[:, c], t_q) for c in range(seg.shape[1])])
     else:
         res = _resample_poly_sinc(seg, t_q)
@@ -4208,7 +4370,9 @@ def _resample_sco_warp(
         res, nc = _resample_sco(rx, chirp_idx, est_ppm)
         return res, nc, est_ppm, lin_rms, False
 
-    if seg.ndim == 2:
+    if seg.ndim == 2 and seg.shape[1] == 2:
+        res = _resample_poly_sinc_stereo(seg, t_q)
+    elif seg.ndim == 2:
         res = np.column_stack([_resample_poly_sinc(seg[:, c], t_q) for c in range(seg.shape[1])])
     else:
         res = _resample_poly_sinc(seg, t_q)
@@ -4944,11 +5108,16 @@ def _decode_dmt_payload(
     is_256m = prof.pas_mode in ("256m", "mlc")
     is_v1_sp = prof.pas_mode in ("64m", "256m", "mlc")
     reuse_tr = (n_fft == N_FFT)
-    n_tr_dmt = N_TRAIN if reuse_tr else _dmt_train_count(prof)
+    reuse_2x = _is_mlc_short_reuse(prof)
+    tr_fft = N_FFT if reuse_2x else n_fft
+    tr_n_sym = tr_fft + n_cp
+    n_tr_dmt = N_TRAIN if (reuse_tr or reuse_2x) else _dmt_train_count(prof)
     can_reuse_or_256m = reuse_tr or is_256m
-    eff_tr_start = train_start if reuse_tr else dmt_train_start
-    data_sym_offset = (N_TRAIN + n_hdr_syms) if reuse_tr else n_tr_dmt
+    eff_tr_start = train_start if (reuse_tr or reuse_2x) else dmt_train_start
+    data_sym_offset = 0 if reuse_2x else ((N_TRAIN + n_hdr_syms) if reuse_tr else n_tr_dmt)
     i0_ref = int(round(eff_tr_start + (n_cp - pb)))
+    i0_ref_data = int(round(dmt_train_start + (n_cp - pb))) if reuse_2x else i0_ref
+    tr_notched_bins = tuple(sorted(set(b // 2 for b in prof.notched_bins))) if (reuse_2x and prof.notched_bins) else prof.notched_bins
 
     layout = _pas_packet_layout(prof, is_stereo, rs_stream_len) if prof.is_pas else _dmt_packet_layout(prof, is_stereo, rs_stream_len)
     n_data_syms = layout["n_syms"]
@@ -4969,7 +5138,11 @@ def _decode_dmt_payload(
             b, r, c, er, xh, ok_c, av_it = _pas_decode_symbols(
                 eq_g, nv_g, layout, max_iter=max_iter, frozen_cws=frozen_cws, diag_out=d_loc
             )
-            return b, r, c, er, xh, (ok_c, layout["n_cws"], round(av_it, 1), int(d_loc.get("chase1_salvaged", 0)))
+            return b, r, c, er, xh, (
+                ok_c, layout["n_cws"], round(av_it, 1),
+                int(d_loc.get("chase1_salvaged", 0)),
+                d_loc.get("chase1_band_hist"),
+            )
         b, r, c, xh = _dmt_mlcm_decode_symbols(eq_g, nv_g, layout)
         return b, r, c, None, xh, None
 
@@ -4986,7 +5159,7 @@ def _decode_dmt_payload(
             if step_jump > 0.005:
                 m_start = 2
         tr_pts = [
-            ((float(i0_ref) + m * n_sym + 0.5 * n_fft) - float(chirp_idx), -float(tau_tr[m]), 1.5 * w_med)
+            ((float(i0_ref) + m * tr_n_sym + 0.5 * tr_fft) - float(chirp_idx), -float(tau_tr[m]), 1.5 * w_med)
             for m in range(m_start, len(tau_tr))
         ]
         return tr_pts + (hdr_pts or []) + data_pts
@@ -5159,16 +5332,22 @@ def _decode_dmt_payload(
     rx_work = rx
     teq_gain_db = 0.0
     if is_256m and not reuse_tr:
-        # Fine +-24 sample integer alignment on dmt_train_sym[0] removes causal _CHIRP_BP_STD group-delay offset before CP=16!
-        F_t0 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
-        F_t0[pay_bins] = T_vec
-        t0_u = np.fft.irfft(F_t0, n=n_fft)
+        # Fine +-24 sample integer alignment on first training symbol removes causal _CHIRP_BP_STD group-delay offset!
+        if reuse_2x:
+            T_al0 = _train_freq_vector(train_bins, n_fft=N_FFT)
+            F_t0 = np.zeros(N_FFT // 2 + 1, dtype=np.complex128)
+            F_t0[train_bins] = T_al0
+            t0_u = np.fft.irfft(F_t0, n=N_FFT)
+        else:
+            F_t0 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
+            F_t0[pay_bins] = T_vec
+            t0_u = np.fft.irfft(F_t0, n=n_fft)
         t0_ref = np.concatenate([t0_u[-n_cp:], t0_u])
         rad_t = 48 * RATE_MULT
         c_base = int(round(eff_tr_start))
         s_lo = max(0, c_base - rad_t)
-        s_hi = min(len(rx_work), c_base + n_sym + rad_t)
-        if s_hi - s_lo >= n_sym + 2:
+        s_hi = min(len(rx_work), c_base + tr_n_sym + rad_t)
+        if s_hi - s_lo >= tr_n_sym + 2:
             cL0 = np.abs(signal.correlate(rx_work[s_lo:s_hi, 0], t0_ref, mode="valid"))
             cR0 = np.abs(signal.correlate(rx_work[s_lo:s_hi, 1], t0_ref, mode="valid"))
             c_tot = cL0 + cR0
@@ -5177,27 +5356,53 @@ def _decode_dmt_payload(
                 delta_t = (s_lo + pk_i) - c_base
                 if abs(delta_t) <= rad_t:
                     eff_tr_start = float(c_base + delta_t)
+                    if reuse_2x:
+                        dmt_train_start = float(dmt_train_start + delta_t)
                     i0_ref = int(round(eff_tr_start + (n_cp - pb)))
+                    i0_ref_data = int(round(dmt_train_start + (n_cp - pb))) if reuse_2x else i0_ref
 
-    Y_L_tr_raw = [_extract_fft(rx_work[:, 0], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft)[0] for m in range(n_tr_dmt)]
-    Y_R_tr_raw = [_extract_fft(rx_work[:, 1], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft)[0] for m in range(n_tr_dmt)]
-    tr_bins_call = train_bins if reuse_tr else pay_bins
-    H_LL_f, H_LR_f, H_RL_f, H_RR_f, tau_step, xtalk_db, tau_tr = _align_training_symbols_mimo(
-        rx_work, eff_tr_start, tr_bins_call, n_cp, n_fft=n_fft, n_tr=n_tr_dmt, notched_bins=prof.notched_bins
-    )
-    if reuse_tr:
-        sl_tr = slice(pay_offset, pay_offset + len(pay_bins))
-        H_LL = H_LL_f[sl_tr] * g_tr_mult
-        H_LR = H_LR_f[sl_tr] * g_tr_mult
-        H_RL = H_RL_f[sl_tr] * g_tr_mult
-        H_RR = H_RR_f[sl_tr] * g_tr_mult
+    tr_bins_call = train_bins if (reuse_tr or reuse_2x) else pay_bins
+
+    def _align_mimo_tr_pay(rx_src: np.ndarray, pb_ov: Optional[int] = None):
+        HLL_f, HLR_f, HRL_f, HRR_f, t_step_c, xt_c, t_tr_c = _align_training_symbols_mimo(
+            rx_src, eff_tr_start, tr_bins_call, n_cp, n_fft=tr_fft, pb_override=pb_ov,
+            n_tr=n_tr_dmt, notched_bins=tr_notched_bins,
+        )
+        if reuse_2x:
+            hLL, hLR, hRL, hRR = _interp_h_1024_to_2048_mimo(
+                HLL_f, HLR_f, HRL_f, HRR_f, tr_bins_call, pay_bins,
+                notched_bins_2=prof.notched_bins, scale_mag=math.sqrt(float(n_fft) / float(N_FFT)),
+            )
+            hLL = hLL * g_tr_mult
+            hLR = hLR * g_tr_mult
+            hRL = hRL * g_tr_mult
+            hRR = hRR * g_tr_mult
+        elif reuse_tr:
+            sl_tr = slice(pay_offset, pay_offset + len(pay_bins))
+            hLL = HLL_f[sl_tr] * g_tr_mult
+            hLR = HLR_f[sl_tr] * g_tr_mult
+            hRL = HRL_f[sl_tr] * g_tr_mult
+            hRR = HRR_f[sl_tr] * g_tr_mult
+        else:
+            hLL, hLR, hRL, hRR = HLL_f, HLR_f, HRL_f, HRR_f
+        return HLL_f, HLR_f, HRL_f, HRR_f, hLL, hLR, hRL, hRR, t_step_c, xt_c, t_tr_c
+
+    if reuse_2x:
+        Y_L_tr_raw = []
+        Y_R_tr_raw = []
     else:
-        H_LL, H_LR, H_RL, H_RR = H_LL_f, H_LR_f, H_RL_f, H_RR_f
-    Y_L_tr_al = [Y_L_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
-    Y_R_tr_al = [Y_R_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
+        Y_L_tr_raw = [_extract_fft(rx_work[:, 0], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft)[0] for m in range(n_tr_dmt)]
+        Y_R_tr_raw = [_extract_fft(rx_work[:, 1], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft)[0] for m in range(n_tr_dmt)]
+    H_LL_f, H_LR_f, H_RL_f, H_RR_f, H_LL, H_LR, H_RL, H_RR, tau_step, xtalk_db, tau_tr = _align_mimo_tr_pay(rx_work)
+    Y_L_tr_al = [] if reuse_2x else [Y_L_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
+    Y_R_tr_al = [] if reuse_2x else [Y_R_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
 
-    v_pll = float(np.clip(-tau_step, -1.5, 1.5))
-    pos = dmt_train_start if reuse_tr else (eff_tr_start + n_tr_dmt * (n_sym + v_pll))
+    v_pll = (
+        0.0
+        if (is_256m and aic_pilot and abs(tau_step) < 0.005)
+        else float(np.clip(-tau_step * (float(n_sym) / float(tr_n_sym)), -1.5, 1.5))
+    )
+    pos = dmt_train_start if (reuse_tr or reuse_2x) else (eff_tr_start + n_tr_dmt * (n_sym + v_pll))
     raw_YL: list[np.ndarray] = []
     raw_YR: list[np.ndarray] = []
     raw_i0: list[int] = []
@@ -5417,7 +5622,7 @@ def _decode_dmt_payload(
                 is_rate_flip = (wide_lock or (consec_slips >= 2 and evm_s < 0.65)) and (abs(d_dt) <= 8.0)
                 is_cat = ((evm_s >= 0.65) or (abs(d_dt) > 1.5)) and not is_rate_flip
                 if not is_cat:
-                    exp_i0 = float(i0_ref) + (data_sym_offset + ds) * n_sym
+                    exp_i0 = float(i0_ref_data) + (data_sym_offset + ds) * n_sym
                     t_rel = (exp_i0 + 0.5 * n_fft) - float(chirp_idx)
                     data_timing_pts.append((t_rel, (float(i0_cur) - tau_ml) - exp_i0, 5000.0 if wide_lock else (1.0 / max(evm_s, 1e-4))))
                 if is_rate_flip:
@@ -5463,7 +5668,11 @@ def _decode_dmt_payload(
             win_dt = min(15, n_data_syms if (n_data_syms & 1) else max(1, n_data_syms - 1))
             if win_dt >= 5:
                 hw_dt = win_dt // 2
-                dt_sm = np.convolve(np.pad(raw_dt_froz, hw_dt, mode="edge"), np.ones(win_dt, dtype=np.float64) / float(win_dt), mode="valid")[:n_data_syms]
+                froz_f = froz_mask.astype(np.float64)
+                k_dt = np.ones(win_dt, dtype=np.float64)
+                num_dt = np.convolve(np.pad(raw_dt_froz * froz_f, hw_dt, mode="edge"), k_dt, mode="valid")[:n_data_syms]
+                den_dt = np.convolve(np.pad(froz_f, hw_dt, mode="edge"), k_dt, mode="valid")[:n_data_syms]
+                dt_sm = num_dt / np.maximum(den_dt, 1.0)
                 if float(np.max(np.abs(dt_sm))) > 1e-5:
                     for ds in range(n_data_syms):
                         if not froz_mask[ds] or pL_raw_froz[ds] is None or pR_raw_froz[ds] is None:
@@ -5547,15 +5756,7 @@ def _decode_dmt_payload(
         scores: dict[int, float] = {}
         for pb_c in pb_cands:
             try:
-                HLL_c, HLR_c, HRL_c, HRR_c, _, _, _ = _align_training_symbols_mimo(
-                    rx_cand, eff_tr_start, tr_bins_call, n_cp, n_fft=n_fft, pb_override=pb_c, n_tr=n_tr_dmt,
-                    notched_bins=prof.notched_bins,
-                )
-                sl_tr = slice(pay_offset, pay_offset + len(pay_bins)) if reuse_tr else slice(None)
-                hLL = HLL_c[sl_tr] * g_tr_mult
-                hLR = HLR_c[sl_tr] * g_tr_mult
-                hRL = HRL_c[sl_tr] * g_tr_mult
-                hRR = HRR_c[sl_tr] * g_tr_mult
+                _, _, _, _, hLL, hLR, hRL, hRR, _, _, _ = _align_mimo_tr_pay(rx_cand, pb_ov=pb_c)
                 det_c = hLL * hRR - hLR * hRL
                 det_c = np.where(np.abs(det_c) < 1e-12, 1e-12 + 0.0j, det_c)
                 w00, w01, w10, w11 = hRR / det_c, -hLR / det_c, -hRL / det_c, hLL / det_c
@@ -5601,26 +5802,27 @@ def _decode_dmt_payload(
         return scores
 
     def _recollect_mimo_at_pb(pb_new: int) -> None:
-        nonlocal pb, i0_ref, Y_L_tr_raw, Y_R_tr_raw, H_LL_f, H_LR_f, H_RL_f, H_RR_f
+        nonlocal pb, i0_ref, i0_ref_data, Y_L_tr_raw, Y_R_tr_raw, H_LL_f, H_LR_f, H_RL_f, H_RR_f
         nonlocal tau_step, xtalk_db, tau_tr, H_LL, H_LR, H_RL, H_RR, Y_L_tr_al, Y_R_tr_al
         nonlocal v_pll, pos, eq1, nv1, evms1, rots1, cL1, cR1, knocks
         pb = pb_new
         i0_ref = int(round(eff_tr_start + (n_cp - pb)))
-        Y_L_tr_raw = [_extract_fft(rx_work[:, 0], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0] for m in range(n_tr_dmt)]
-        Y_R_tr_raw = [_extract_fft(rx_work[:, 1], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0] for m in range(n_tr_dmt)]
-        H_LL_f, H_LR_f, H_RL_f, H_RR_f, tau_step, xtalk_db, tau_tr = _align_training_symbols_mimo(
-            rx_work, eff_tr_start, tr_bins_call, n_cp, n_fft=n_fft, pb_override=pb, n_tr=n_tr_dmt,
-            notched_bins=prof.notched_bins,
+        i0_ref_data = int(round(dmt_train_start + (n_cp - pb))) if reuse_2x else i0_ref
+        if reuse_2x:
+            Y_L_tr_raw = []
+            Y_R_tr_raw = []
+        else:
+            Y_L_tr_raw = [_extract_fft(rx_work[:, 0], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0] for m in range(n_tr_dmt)]
+            Y_R_tr_raw = [_extract_fft(rx_work[:, 1], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0] for m in range(n_tr_dmt)]
+        H_LL_f, H_LR_f, H_RL_f, H_RR_f, H_LL, H_LR, H_RL, H_RR, tau_step, xtalk_db, tau_tr = _align_mimo_tr_pay(rx_work, pb_ov=pb)
+        Y_L_tr_al = [] if reuse_2x else [Y_L_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
+        Y_R_tr_al = [] if reuse_2x else [Y_R_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
+        v_pll = (
+            0.0
+            if (is_256m and aic_pilot and abs(tau_step) < 0.005)
+            else float(np.clip(-tau_step * (float(n_sym) / float(tr_n_sym)), -1.5, 1.5))
         )
-        sl_tr = slice(pay_offset, pay_offset + len(pay_bins)) if reuse_tr else slice(None)
-        H_LL = H_LL_f[sl_tr] * g_tr_mult
-        H_LR = H_LR_f[sl_tr] * g_tr_mult
-        H_RL = H_RL_f[sl_tr] * g_tr_mult
-        H_RR = H_RR_f[sl_tr] * g_tr_mult
-        Y_L_tr_al = [Y_L_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
-        Y_R_tr_al = [Y_R_tr_raw[m] * np.exp(-1j * scale_k * tau_tr[m] * k_abs) for m in range(n_tr_dmt)]
-        v_pll = float(np.clip(-tau_step, -1.5, 1.5))
-        pos = dmt_train_start if reuse_tr else (eff_tr_start + n_tr_dmt * (n_sym + v_pll))
+        pos = dmt_train_start if (reuse_tr or reuse_2x) else (eff_tr_start + n_tr_dmt * (n_sym + v_pll))
         raw_YL.clear()
         raw_YR.clear()
         raw_i0.clear()
@@ -5630,7 +5832,7 @@ def _decode_dmt_payload(
 
     pb_cand_map: dict[int, tuple[int, ...]] = {
         128 * RATE_MULT: (8 * RATE_MULT, 16 * RATE_MULT, 24 * RATE_MULT, 32 * RATE_MULT, 48 * RATE_MULT, 64 * RATE_MULT, 80 * RATE_MULT),
-        64 * RATE_MULT: (4 * RATE_MULT, 8 * RATE_MULT, 14 * RATE_MULT, 20 * RATE_MULT, 24 * RATE_MULT, 28 * RATE_MULT, 36 * RATE_MULT, 44 * RATE_MULT)
+        64 * RATE_MULT: (4 * RATE_MULT, 8 * RATE_MULT, 14 * RATE_MULT, 20 * RATE_MULT, 24 * RATE_MULT, 28 * RATE_MULT, 32 * RATE_MULT, 36 * RATE_MULT, 44 * RATE_MULT)
         if is_256m
         else (
             (8 * RATE_MULT, 14 * RATE_MULT, 20 * RATE_MULT, 24 * RATE_MULT, 28 * RATE_MULT)
@@ -5677,10 +5879,16 @@ def _decode_dmt_payload(
             c_mid = n_taps_teq // 2
             n_rx_s = len(rx_work)
             tw_teq = (
-                min(h_len_teq // 2, max(12 * RATE_MULT, min(n_cp - 4 * RATE_MULT, 64 * RATE_MULT)))
+                min(
+                    h_len_teq // 2,
+                    (16 * RATE_MULT)
+                    if n_cp <= 64 * RATE_MULT
+                    else max(12 * RATE_MULT, min(n_cp - 4 * RATE_MULT, 64 * RATE_MULT)),
+                )
                 if is_256m
                 else min(h_len_teq // 2, (24 if n_cp >= 64 * RATE_MULT else 12) * RATE_MULT)
             )
+            reg_teq = 1e-3 if (is_256m and n_cp <= 64 * RATE_MULT) else 3e-4
             evm_pre_probe = float(np.median([evms1[ds] for ds in probe_ds_cached]))
             probe_thr = 0.94 if (prof.pas_mode == "mlc") else (0.88 if is_256m else 0.75)
             full_thr = 0.94 if (prof.pas_mode == "mlc") else (0.88 if is_256m else 0.70)
@@ -5689,13 +5897,20 @@ def _decode_dmt_payload(
 
             def _eval_teq_cand(rx_base: np.ndarray, H_L_c: np.ndarray, H_R_c: np.ndarray, iir_ba: Optional[tuple[np.ndarray, np.ndarray]]) -> None:
                 wL_c, gL_c = spv1.fit_mmse_teq(
-                    H_L_c, pay_bins, n_fft, n_taps=n_taps_teq, target_win=tw_teq, h_len=h_len_teq,
+                    H_L_c, pay_bins, n_fft, n_taps=n_taps_teq, target_win=tw_teq, h_len=h_len_teq, reg=reg_teq,
                 )
                 wR_c, gR_c = spv1.fit_mmse_teq(
-                    H_R_c, pay_bins, n_fft, n_taps=n_taps_teq, target_win=tw_teq, h_len=h_len_teq,
+                    H_R_c, pay_bins, n_fft, n_taps=n_taps_teq, target_win=tw_teq, h_len=h_len_teq, reg=reg_teq,
                 )
                 if max(gL_c, gR_c) < 2.0 and iir_ba is None:
                     return
+                if is_256m and n_cp <= 64 * RATE_MULT:
+                    # Apply the stronger common TEQ identically to L & R so fractional stereo skew
+                    # cannot pick different anchor taps and inject artificial L/R group-delay skew.
+                    if gL_c >= gR_c:
+                        wR_c, gR_c = wL_c, gL_c
+                    else:
+                        wL_c, gL_c = wR_c, gR_c
                 rx_t = np.empty_like(rx_base)
                 rx_t[:, 0] = np.convolve(rx_base[:, 0], wL_c)[c_mid : c_mid + n_rx_s] if gL_c >= 2.0 else rx_base[:, 0]
                 rx_t[:, 1] = np.convolve(rx_base[:, 1], wR_c)[c_mid : c_mid + n_rx_s] if gR_c >= 2.0 else rx_base[:, 1]
@@ -5707,22 +5922,29 @@ def _decode_dmt_payload(
             _eval_teq_cand(rx_work, H_LL / g_tr_mult, H_RR / g_tr_mult, None)
 
             if is_256m:
-                # 1-pole AC-coupling pole-shifter: shifts 46 Hz RC pole (a=0.994 @ 48k -> ~167-tap tail) to a=0.75 (~12 taps)
-                # with 0.0 dB in-band noise boost, then lets 32-tap TEQ crush the residual anti-aliasing tail!
-                a_ac = 0.994 ** (1.0 / float(RATE_MULT))
-                a_sh = 0.75 ** (1.0 / float(RATE_MULT))
-                b_iir = np.array([1.0, -a_ac], dtype=np.float64)
-                a_iir = np.array([1.0, -a_sh], dtype=np.float64)
-                rx_iir = np.column_stack([
-                    signal.lfilter(b_iir, a_iir, rx_work[:, 0]),
-                    signal.lfilter(b_iir, a_iir, rx_work[:, 1]),
-                ])
-                HLL_i, _, _, HRR_i, _, _, _ = _align_training_symbols_mimo(
-                    rx_iir, eff_tr_start, tr_bins_call, n_cp, n_fft=n_fft, pb_override=pb, n_tr=n_tr_dmt,
-                    notched_bins=prof.notched_bins,
-                )
-                sl_ti = slice(pay_offset, pay_offset + len(pay_bins)) if reuse_tr else slice(None)
-                _eval_teq_cand(rx_iir, HLL_i[sl_ti], HRR_i[sl_ti], (b_iir, a_iir))
+                # Gate 1-pole AC-coupling pole-shifter on actual low-frequency RC phase lead for CP<=64
+                # so flat/linear-phase channels never get a spurious -20 dB B0 attenuation notch!
+                has_rc_pole = True
+                if n_cp <= 64 * RATE_MULT and len(pay_bins) >= 128:
+                    _ph_l = np.unwrap(np.angle(H_LL / g_tr_mult))
+                    _i_lo = len(k_abs) // 5
+                    _i_hi = (len(k_abs) * 3) // 4
+                    _pm = np.polyfit(k_abs[_i_lo:_i_hi], _ph_l[_i_lo:_i_hi], 1)
+                    _lead_lo = float(np.mean((_ph_l - np.polyval(_pm, k_abs))[:8]))
+                    has_rc_pole = abs(_lead_lo) > 0.03
+                if has_rc_pole:
+                    # 1-pole AC-coupling pole-shifter: shifts 46 Hz RC pole (a=0.994 @ 48k -> ~167-tap tail) to a=0.75 (~12 taps)
+                    # then lets 32-tap TEQ crush the residual anti-aliasing tail!
+                    a_ac = 0.994 ** (1.0 / float(RATE_MULT))
+                    a_sh = 0.75 ** (1.0 / float(RATE_MULT))
+                    b_iir = np.array([1.0, -a_ac], dtype=np.float64)
+                    a_iir = np.array([1.0, -a_sh], dtype=np.float64)
+                    rx_iir = np.column_stack([
+                        signal.lfilter(b_iir, a_iir, rx_work[:, 0]),
+                        signal.lfilter(b_iir, a_iir, rx_work[:, 1]),
+                    ])
+                    _, _, _, _, hLL_i, _, _, hRR_i, _, _, _ = _align_mimo_tr_pay(rx_iir, pb_ov=pb)
+                    _eval_teq_cand(rx_iir, hLL_i / g_tr_mult, hRR_i / g_tr_mult, (b_iir, a_iir))
 
             if teq_candidates:
                 best_sc, pb_teq_best, rx_teq, w_teq_L, w_teq_R, g_teq_L, g_teq_R, iir_win = min(
@@ -5758,6 +5980,7 @@ def _decode_dmt_payload(
                             v_pll, pos, raw_YL_b, raw_YR_b, raw_i0_b, raw_pt_b,
                             dtp_b, eq1, nv1, evms1, rots1, cL1, cR1, knocks,
                         ) = bak
+                        i0_ref_data = int(round(dmt_train_start + (n_cp - pb))) if reuse_2x else i0_ref
                         raw_YL[:] = raw_YL_b
                         raw_YR[:] = raw_YR_b
                         raw_i0[:] = raw_i0_b
@@ -5768,7 +5991,7 @@ def _decode_dmt_payload(
 
     # v0.7.1 Data-Free Pilot-Only 2x2 MIMO Bootstrap (2-iteration, defeats catastrophic training-window DPLL hiccups!):
     # Skip on clean AIC-warped pas-256m (2-sym SavGol-35 is already -80.3 dB vs 8-pilot noise!) unless training glitched.
-    if can_reuse_or_256m and n_data_syms >= 12 and not (is_256m and aic_pilot and float(np.median(evms1)) < 1e-4):
+    if can_reuse_or_256m and (not reuse_2x) and n_data_syms >= 12 and not (is_256m and aic_pilot and float(np.median(evms1)) < 1e-4):
         tr_signs_R_p = (1.0, -1.0) if n_tr_dmt == 2 else (1.0, 1.0, -1.0, -1.0)
         sg_boot = (
             35 if (n_tr_dmt == 2 and n_fft >= 8192 * RATE_MULT)
@@ -5949,7 +6172,7 @@ def _decode_dmt_payload(
                 dd_thr = max(5.0 * med_e, 0.0001)
                 n_clean_d = sum(1 for e in evms_cur if e <= dd_thr)
             # When we have >=12 clean data symbols, weight training lightly (or 0) so clean data dominates!
-            w_tr = 0.0 if (n_clean_d >= (10 if is_256m else 16)) else (1.0 / med_e)
+            w_tr = 0.0 if (reuse_2x or n_clean_d >= (10 if is_256m else 16)) else (1.0 / med_e)
             tr_signs_R = (1.0, -1.0) if n_tr_dmt == 2 else (1.0, 1.0, -1.0, -1.0)
             if w_tr > 0.0:
                 for m in range(n_tr_dmt):
@@ -6085,7 +6308,7 @@ def _decode_dmt_payload(
                     g_half=g_half_aic, f_notch_half=f_notch_aic, n_notch=n_notch_aic, ridge=1e-8,
                 )
                 g_bins_rx = well_rx["guard_bins"]
-                n_tr_mf = 0 if reuse_tr else n_tr_dmt
+                n_tr_mf = 0 if (reuse_tr or reuse_2x) else n_tr_dmt
                 n_tot_mf = n_tr_mf + n_data_syms
                 X_mf_L = np.zeros((n_tot_mf, len(pay_bins)), dtype=np.complex128)
                 X_mf_R = np.zeros((n_tot_mf, len(pay_bins)), dtype=np.complex128)
@@ -6137,7 +6360,7 @@ def _decode_dmt_payload(
                         F_zm[f_mfi > 160.0 * RATE_MULT] = 0.0
                         rx_mf_in[:, ch_m] -= 2.0 * np.real(np.fft.ifft(F_zm) * np.conj(mix_mf))
                     rx_mf_seg, mf_g_db, _ = spv1.subsymbol_matched_filter_warp(
-                        rx_mf_in, x_mf_L, x_mf_R, _resample_poly_sinc,
+                        rx_mf_in, x_mf_L, x_mf_R, spv1.kaiser_sinc_warp_f64,
                         win=256 * RATE_MULT, fir_len=257, n_passes=3,
                     )
                     if mf_g_db >= 0.20:
@@ -6200,11 +6423,11 @@ def _decode_dmt_payload(
             if rx_pre_teq is not None and W_teq_L is not None and W_teq_R is not None:
                 pre_teq_YL = [np.fft.rfft(rx_pre_teq[raw_i0[ds] : raw_i0[ds] + n_fft, 0], n=n_fft)[pay_bins] for ds in range(n_data_syms)]
                 pre_teq_YR = [np.fft.rfft(rx_pre_teq[raw_i0[ds] : raw_i0[ds] + n_fft, 1], n=n_fft)[pay_bins] for ds in range(n_data_syms)]
-                pre_teq_trL = [
+                pre_teq_trL = [] if reuse_2x else [
                     _extract_fft(rx_pre_teq[:, 0], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0]
                     for m in range(n_tr_dmt)
                 ]
-                pre_teq_trR = [
+                pre_teq_trR = [] if reuse_2x else [
                     _extract_fft(rx_pre_teq[:, 1], eff_tr_start + m * n_sym, pay_bins, n_cp, n_fft=n_fft, pb_override=pb)[0]
                     for m in range(n_tr_dmt)
                 ]
@@ -6218,10 +6441,11 @@ def _decode_dmt_payload(
                     xh_nlc, evms_nlc, pay_bins, pilot_local, data_local, n_hdr_syms, n_fft=n_fft,
                     pre_teq_YL=pre_teq_YL, pre_teq_YR=pre_teq_YR, W_teq_L=W_teq_L, W_teq_R=W_teq_R,
                     include_cross_mem=is_v1_sp,
-                    extra_YL=(trL_cur if n_pay_pilots < 16 else None),
-                    extra_YR=(trR_cur if n_pay_pilots < 16 else None),
-                    extra_pre_YL=pre_teq_trL, extra_pre_YR=pre_teq_trR,
-                    extra_out=(tr_out_nlc if n_pay_pilots < 16 else None),
+                    extra_YL=(trL_cur if (n_pay_pilots < 16 and len(trL_cur) > 0) else None),
+                    extra_YR=(trR_cur if (n_pay_pilots < 16 and len(trR_cur) > 0) else None),
+                    extra_pre_YL=(pre_teq_trL if (pre_teq_trL is not None and len(pre_teq_trL) > 0) else None),
+                    extra_pre_YR=(pre_teq_trR if (pre_teq_trR is not None and len(pre_teq_trR) > 0) else None),
+                    extra_out=(tr_out_nlc if (n_pay_pilots < 16 and len(trL_cur) > 0) else None),
                     pre_out=(pre_out_nlc if pre_teq_YL is not None else None),
                     slm_pil_L=([slm_tbl_rx[0][m] for m in slm_idx_L] if slm_tbl_rx is not None else None),
                     slm_pil_R=([slm_tbl_rx[0][m] for m in slm_idx_R] if slm_tbl_rx is not None else None),
@@ -6488,7 +6712,9 @@ def decode_audio_to_bytes(
     hdr_prof = PROFILES["stealth"] if stealth else PROFILES["robust"]
     hdr_bins = hdr_prof.active_bins
     pay_bins = prof.active_bins
-    if prof.is_coded_ofdm and prof.n_fft != N_FFT:
+    if _is_mlc_short_reuse(prof):
+        train_bins = np.arange(prof.bin_lo // 2, prof.bin_hi // 2 + 1, dtype=np.int32)
+    elif prof.is_coded_ofdm and prof.n_fft != N_FFT:
         train_bins = hdr_bins
     elif not stealth:
         train_lo = min(int(hdr_bins[0]), prof.bin_lo)
@@ -6577,19 +6803,28 @@ def decode_audio_to_bytes(
             layout_p1 = _pas_packet_layout(prof, is_stereo, rs_stream_len)
             n_sym_pay = prof.n_fft + n_cp
             dmt_tr_p1 = _dmt_train_count(prof)
-            tail_g_p1 = int(0.05 * FS)
+            is_mlc_sr_p1 = _is_mlc_short_reuse(prof)
+            tail_g_p1 = int(0.010 * FS) if (is_mlc_sr_p1 and hdr.get("short_tail")) else int(0.05 * FS)
             fade_s = 128 * RATE_MULT
             pil_lo = chirp_idx + CHIRP_LEN + CHIRP_GAP
             tot_pil_span = (N_TRAIN + n_hdr_syms) * n_sym + (dmt_tr_p1 + layout_p1["n_syms"]) * n_sym_pay + tail_g_p1
-            s_start_p = pil_lo + fade_s
-            clean_len_p = min(len(rx) - s_start_p, max(512, tot_pil_span - 2 * fade_s))
+            if is_mlc_sr_p1:
+                pil_lead_rx = min(128 * RATE_MULT, CHIRP_GAP // 2)
+                s_start_p = max(0, pil_lo - pil_lead_rx)
+                clean_len_p = min(len(rx) - s_start_p, max(512, tot_pil_span + (pil_lo - s_start_p) - 96 * RATE_MULT))
+                ref_off_p1 = min(clean_len_p - 1, max(0, (pil_lo - s_start_p) + (N_TRAIN + n_hdr_syms) * n_sym))
+            else:
+                pil_lead_rx = -fade_s
+                s_start_p = pil_lo + fade_s
+                clean_len_p = min(len(rx) - s_start_p, max(512, tot_pil_span - 2 * fade_s))
+                ref_off_p1 = min(clean_len_p - 1, max(0, (N_TRAIN + n_hdr_syms) * n_sym - fade_s))
             if clean_len_p >= 2048:
                 fp_pil = (140.0 if _aic_wide_pilot else 90.0) * RATE_MULT
                 fs_pil = (168.0 if _aic_wide_pilot else 118.0) * RATE_MULT
                 d_pil, pil_ns, ppm_p1, pil_rx_db = spv1.extract_brickwall_clock_pilot(
                     rx, s_start_p, clean_len_p, fs=FS, f_pil=f_pil_hz,
                     f_pass=fp_pil, f_stop=fs_pil,
-                    ref_offset=min(clean_len_p - 1, max(0, (N_TRAIN + n_hdr_syms) * n_sym - fade_s)),
+                    ref_offset=ref_off_p1,
                 )
                 if pil_rx_db > -55.0 and pil_ns < 25.0:
                     aic_pil_floor_ns = pil_ns
@@ -6603,7 +6838,7 @@ def decode_audio_to_bytes(
                         pre_p = min(chirp_idx, 2048 * RATE_MULT)
                         seg_p = rx[chirp_idx - pre_p :]
                         n_seg_p = len(seg_p)
-                        s_p0 = pre_p + CHIRP_LEN + CHIRP_GAP + fade_s
+                        s_p0 = pre_p + CHIRP_LEN + CHIRP_GAP - pil_lead_rx
                         L_p = min(len(d_pil), n_seg_p - s_p0)
                         if L_p >= 2048:
                             n_g = np.arange(n_seg_p, dtype=np.float64)
@@ -6625,7 +6860,7 @@ def decode_audio_to_bytes(
                                 t_q[:pre_p] = np.clip(t_q[:pre_p], 0.0, float(n_seg_p) - 2.0)
                                 dtq_p = np.diff(t_q[pre_p:])
                                 if len(dtq_p) > 0 and float(np.min(dtq_p)) >= 0.99 and float(np.max(dtq_p)) <= 1.01:
-                                    rx = np.column_stack([_resample_poly_sinc(seg_p[:, 0], t_q), _resample_poly_sinc(seg_p[:, 1], t_q)])
+                                    rx = _resample_poly_sinc_stereo(seg_p, t_q)
                                     rx_mono_view = rx.mean(axis=1)
                                     chirp_idx = pre_p
                                     train_start = float(chirp_idx + CHIRP_LEN + CHIRP_GAP)
@@ -7292,12 +7527,15 @@ def decode_audio_to_bytes(
     if outer_info is not None:
         stats["outer_cw_recovered"] = total_rs_corr
         stats["outer_cw_parity"] = outer_info["n_par"]
+        stats["outer_cw_margin"] = max(0, int(outer_info["n_par"]) - int(total_rs_corr))
     if ldpc_meta is not None:
         stats["ldpc_cw_ok"] = ldpc_meta[0]
         stats["ldpc_cws"] = ldpc_meta[1]
         stats["ldpc_avg_iters"] = ldpc_meta[2]
         if prof.pas_mode == "mlc" or (len(ldpc_meta) >= 4 and ldpc_meta[3] > 0):
             stats["chase1_salvaged"] = int(ldpc_meta[3]) if len(ldpc_meta) >= 4 else 0
+        if prof.pas_mode == "mlc" and len(ldpc_meta) >= 5 and ldpc_meta[4] is not None:
+            stats["chase1_band_hist"] = [int(x) for x in ldpc_meta[4]]
     if aic_pil_floor_ns is not None:
         stats["aic_pil_floor_ns"] = aic_pil_floor_ns
     return raw_rx, stats
@@ -8137,6 +8375,21 @@ def _unit_test_pas_shannon_v1() -> None:
     diag_m: dict = {}
     bm_dec, _, _, er_m, _, ok_m, _ = _pas_decode_symbols(X_n, s2_m, lay_m, max_iter=100, frozen_cws=frz_m, diag_out=diag_m)
     assert ok_m == lay_m["n_cws"] and diag_m.get("chase1_salvaged", 0) >= 3 and len(frz_m) == lay_m["n_cws"]
+    hist_m = diag_m.get("chase1_band_hist")
+    assert isinstance(hist_m, list) and len(hist_m) == len(cd_s.bands) and hist_m[bi_inj] >= 4
+    # Re-decode with ALL CWs frozen -> verify Chase-1 salvage count & band histogram survive skip_mask!
+    diag_m2: dict = {}
+    _, _, _, _, _, ok_m2, _ = _pas_decode_symbols(X_n, s2_m, lay_m, max_iter=100, frozen_cws=frz_m, diag_out=diag_m2)
+    assert ok_m2 == lay_m["n_cws"] and diag_m2.get("chase1_band_hist") == hist_m and diag_m2.get("chase1_salvaged") == diag_m["chase1_salvaged"]
+    # Verify C99 pthread Kaiser-sinc mono & stereo warper parity (< 1e-12 vs NumPy reference)
+    x_w = rng.standard_normal((2048, 2))
+    tq_w = np.clip(np.arange(1900, dtype=np.float64) * 1.00019 + 12.37, 0.0, 2046.0)
+    y_w_c = _resample_poly_sinc_stereo(x_w, tq_w)
+    y_w_m = _resample_poly_sinc(x_w[:, 0], tq_w)
+    y_w_ref0 = _resample_poly_sinc_numpy(x_w[:, 0], tq_w)
+    y_w_ref1 = _resample_poly_sinc_numpy(x_w[:, 1], tq_w)
+    assert float(np.max(np.abs(y_w_m - y_w_ref0))) < 1e-12
+    assert float(np.max(np.abs(y_w_c[:, 0] - y_w_ref0))) < 1e-12 and float(np.max(np.abs(y_w_c[:, 1] - y_w_ref1))) < 1e-12
     rec_m, nrec_m, _, _ = _pas_outer_decode_bits(bm_dec, er_m, p_mlc_s, len(blob_m))
     assert rec_m == blob_m and nrec_m == 0
     # Verify an unrecoverable 5-slip on the PARITY CW is rejected by CRC-32 and NEVER frozen!
@@ -8165,9 +8418,27 @@ def _unit_test_pas_shannon_v1() -> None:
     # Verify --cal-pas MLC JSON override helper
     b8_ov, b2_ov, cp_mo, rms_mo, pkl_mo, pkr_mo, nf_mo, sig_mo = _apply_cal_mlc_dict(
         {"pas_mlc_tx_rms_dbfs": -13.2, "pas_mlc_pk4_l_dbfs": -0.70, "pas_mlc_pk4_r_dbfs": -1.20, "pas_mlc_n_fft": 2048},
-        _PAS_MLC_BANDS_8192, _PAS_MLC_BANDS_2048, 128 * RATE_MULT, -14.1, -1.60, -1.60, None, 0.646,
+        _PAS_MLC_BANDS_8192, _PAS_MLC_BANDS_2048, 128 * RATE_MULT, -14.1, -1.75, -1.75, None, 0.646,
     )
     assert rms_mo == -13.2 and pkl_mo == -0.70 and pkr_mo == -1.20 and nf_mo == 2048 and sig_mo == 0.646 and b8_ov == _PAS_MLC_BANDS_8192 and b2_ov == _PAS_MLC_BANDS_2048
+    # Verify mid-size p_s >= 3 Cauchy margin (2.50 MB -> 101+3=104, 5.00 MB -> 202+3=205, 1.005 MB -> 15+1=16)
+    o_25m = _pas_outer_layout(p_mlc_l, 2_500_032)
+    o_50m = _pas_outer_layout(p_mlc_l, 5_000_032)
+    o_1m = _pas_outer_layout(p_mlc_s, 195_868)
+    assert o_25m["k_data_cws"] == 101 and o_25m["n_par"] == 3 and o_25m["n_cws"] == 104
+    assert o_50m["k_data_cws"] == 202 and o_50m["n_par"] == 3 and o_50m["n_cws"] == 205
+    assert o_1m["k_data_cws"] == 15 and o_1m["n_par"] == 1 and o_1m["n_cws"] == 16
+    # Verify 2x 1024->2048 MIMO interpolation masks bin-453 spur (< -100 dB smear onto active bins)
+    tb1_t = np.arange(4, 472, dtype=np.int32)
+    H_clean1 = np.exp(-1j * 2.0 * math.pi * 12.3 * tb1_t / 1024.0)
+    H_spur1 = H_clean1.copy()
+    H_spur1[453 - 4] += 10.0 + 7.0j
+    HLL_2t, _, _, _ = _interp_h_1024_to_2048_mimo(
+        H_spur1, H_spur1 * 1e-3, H_spur1 * 1e-3, H_spur1,
+        tb1_t, p_mlc_s.active_bins, notched_bins_2=p_mlc_s.notched_bins, scale_mag=1.0,
+    )
+    H_ref2 = np.exp(-1j * 2.0 * math.pi * 12.3 * p_mlc_s.active_bins / 2048.0)
+    assert float(np.max(np.abs(HLL_2t[p_mlc_s.data_local_idx] - H_ref2[p_mlc_s.data_local_idx]))) < 1e-6
     # Verify mono guard on pas-mlc (id=17) across TX encode & RX header unpack
     for _fn_mono in (
         lambda: encode_bytes_to_audio(b"mono-guard-test", profile_name="pas-mlc", stereo=False),
@@ -8286,6 +8557,8 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
             is_mlc_knock = (drive == -14.0)
             if is_shannon_cp16:
                 n_cp_tx = 16 * RATE_MULT
+            elif is_mlc_short:
+                n_cp_tx = None
             is_coded_prof = prof.startswith(("dmt", "pas"))
             # For DMT / PAS / DPLL-warp / transient scenarios, test on realistic non-repeating payloads (~0.8-4.5s!)
             if (is_coded_prof or is_dpll_warp or is_train_slip or is_row87_1f or is_dual_dips or is_adc_knee) and len(payload) < 50_000:
@@ -8424,7 +8697,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
                     jt_warp_ns = 1.5 if prof == "pas-shannon" else (7.0 if prof.startswith("pas") else 20.0)
                     jt_s *= (jt_warp_ns * 1e-9 * FS) / (float(np.std(jt_s)) + 1e-12)
                     tq = np.clip(tq + jt_s, 0.0, n_in - 2.0)
-                    y_st = np.column_stack([_resample_poly_sinc(y_st[:, 0], tq), _resample_poly_sinc(y_st[:, 1], tq)])
+                    y_st = _resample_poly_sinc_stereo(y_st, tq)
                 elif is_256m_aic or is_256m_mf or is_mlc_long or is_mlc_short or is_mlc_knock:
                     # Realistic Cubilux +19 ppm SCO + 35 Hz 150 ns p-p DPLL wander (+ brutal 130 Hz for MF-Warp!)
                     sc_li = 1.0 + ppm * 1e-6
@@ -8435,7 +8708,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
                     if is_256m_mf:
                         tq -= (25e-9 * FS) * np.sin(2.0 * math.pi * 130.0 * t_s2 + 1.1)
                     tq = np.clip(tq, 0.0, len(y_st) - 2.0)
-                    y_st = np.column_stack([_resample_poly_sinc(y_st[:, 0], tq), _resample_poly_sinc(y_st[:, 1], tq)])
+                    y_st = _resample_poly_sinc_stereo(y_st, tq)
                     if is_mlc_long or is_mlc_short or is_mlc_knock:
                         # Inject live-measured wandering f-df poison spur at 21,249.4 Hz (bin 3626.6 / 906.6, ~52 dB bin SNR)!
                         t_sp = np.arange(len(y_st), dtype=np.float64) / FS
@@ -8477,7 +8750,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
                                 gl_mid2 = int(len(tq) * 0.30)
                                 tq[gl_mid2 : gl_mid2 + gl_len] -= 0.08 * np.hanning(gl_len)
                         tq = np.clip(tq, 0.0, len(y_st) - 2.0)
-                    y_st = np.column_stack([_resample_poly_sinc(y_st[:, 0], tq), _resample_poly_sinc(y_st[:, 1], tq)])
+                    y_st = _resample_poly_sinc_stereo(y_st, tq)
                 if is_adc_knee:
                     # Realistic continuous-time analog DAC/ADC distortion knee (~-46 dB IMD before sigma-delta anti-alias filter!)
                     n_ak = len(y_st)
@@ -8590,6 +8863,9 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
                         and (tx_meta.get("tx_pk4_l_dbfs", 0.0) <= -1.58)
                         and (tx_meta.get("tx_pk4_r_dbfs", 0.0) <= -1.58)
                         and ("chase1_salvaged" in rx_meta)
+                        and isinstance(rx_meta.get("chase1_band_hist"), list)
+                        and (len(rx_meta.get("chase1_band_hist", [])) == 6)
+                        and ("outer_cw_margin" in rx_meta)
                     )
                     if is_mlc_knock:
                         ok = ok and (rx_meta.get("outer_cw_recovered", 0) >= 1) and (rx_meta.get("outer_cw_recovered", 99) <= 2)
@@ -8597,11 +8873,16 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
                     ok = (
                         ok
                         and (rx_meta["n_fft"] == 2048 * RATE_MULT)
+                        and (rx_meta["n_cp"] == 64 * RATE_MULT)
+                        and (tx_meta["airtime_s"] <= 2.00)
                         and (rx_meta.get("aic_pil_floor_ns", 99.0) < 5.0)
-                        and (tx_meta.get("steady_kbps", 0.0) >= 830.0)
+                        and (tx_meta.get("steady_kbps", 0.0) >= 850.0)
                         and (tx_meta.get("tx_pk4_l_dbfs", 0.0) <= -1.58)
                         and (tx_meta.get("tx_pk4_r_dbfs", 0.0) <= -1.58)
                         and ("chase1_salvaged" in rx_meta)
+                        and isinstance(rx_meta.get("chase1_band_hist"), list)
+                        and (len(rx_meta.get("chase1_band_hist", [])) == 6)
+                        and ("outer_cw_margin" in rx_meta)
                     )
                 verdict = "PASS" if ok else "FAIL-META"
                 if ok:
@@ -8655,7 +8936,7 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
             ])
             sc_m = 1.0 + 15.0 * 1e-6
             tq_m = np.arange(int(math.floor((len(ym) - 1) * sc_m)), dtype=np.float64) / sc_m
-            ym = np.column_stack([_resample_poly_sinc(ym[:, 0], tq_m), _resample_poly_sinc(ym[:, 1], tq_m)])
+            ym = _resample_poly_sinc_stereo(ym, tq_m)
             sp_m = float(np.mean(tx_mr[GUARD_LEAD : -int(0.05 * FS)] ** 2) + 1e-12)
             rx_mr = ym + rng_mr.normal(0.0, math.sqrt(sp_m / (10.0 ** (78.0 / 10.0))), ym.shape)
             sc_lbl = f"PAS-16M {mr_fs // 1000}kHz (N={N_FFT})"
