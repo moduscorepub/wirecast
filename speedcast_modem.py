@@ -9327,6 +9327,7 @@ class StreamRxSession:
         self.post_airtime_ms: float = 0.0
         self.dsp_post_airtime_ms: float = 0.0
         self.ring_drops: int = 0
+        self._burst_drops_locked: bool = False
         self.causal_pass1_ok: bool = False
         self.rescue_triggered: bool = False
 
@@ -9369,7 +9370,8 @@ class StreamRxSession:
             raise TimeoutError(f"StreamRxSession timed out after {timeout} s waiting for packet")
         if self._worker is not None:
             self._worker.join(timeout=5.0)
-        self.ring_drops = self.ring.dropped_frames
+        if not self._burst_drops_locked:
+            self.ring_drops = self.ring.dropped_frames
         if self._error is not None:
             raise self._error
         assert self._result is not None
@@ -9402,7 +9404,8 @@ class StreamRxSession:
         except BaseException as exc:
             self._error = exc
         finally:
-            self.ring_drops = self.ring.dropped_frames
+            if not self._burst_drops_locked:
+                self.ring_drops = self.ring.dropped_frames
             self._done_event.set()
 
     def _run_consumer(self) -> tuple[bytes, dict]:
@@ -9554,6 +9557,8 @@ class StreamRxSession:
                     break
                 time.sleep(0.0005)
             n_cap = max(0, int(cur_c.value) - burst_base_abs)
+            self.ring_drops = self.ring.dropped_frames
+            self._burst_drops_locked = True
             raw_rx, stats = decode_audio_to_bytes(
                 capture_f32[:n_cap].astype(np.float64),
                 stealth=self.stealth, cal_overrides=self.cal_overrides,
@@ -9565,7 +9570,6 @@ class StreamRxSession:
             self.dsp_post_airtime_ms = post_ms
             self.causal_pass1_ok = False
             self.rescue_triggered = False
-            self.ring_drops = self.ring.dropped_frames
             stats.update({
                 "streaming_rx": False,
                 "cws_decoded_before_eos": 0,
@@ -9797,6 +9801,7 @@ class StreamRxSession:
 
             y_1 = np.empty((1, int(codec.m_code)), dtype=np.float32) if is_mlc else None
             s2_1 = np.empty((1, int(codec.m_code)), dtype=np.float32) if is_mlc else None
+            xhat_1 = np.empty((1, int(codec.m_code)), dtype=np.float32) if is_mlc else None
             crc_1 = np.ones(1, dtype=np.uint8)
             sym_win = np.empty((n_fft + iir_pad + teq_post + 512, 2), dtype=np.float64)
             eq_1 = np.empty((2, n_data), dtype=np.complex128)
@@ -9806,6 +9811,394 @@ class StreamRxSession:
             evR_1 = np.empty(1, dtype=np.float64)
             tau_raw_1 = np.empty(1, dtype=np.float64)
             pt_1 = np.empty(1, dtype=np.float64)
+            cL_1 = np.empty(1, dtype=np.complex128)
+            cR_1 = np.empty(1, dtype=np.complex128)
+            slmL_1 = np.empty(1, dtype=np.int32)
+            slmR_1 = np.empty(1, dtype=np.int32)
+
+            # Causal Online DD-CE + Retroactive Early-CW Salvage (pas-mlc, n_syms >= 16):
+            # Closes the 2-sym Hadamard / 2x-interp static training gap (+0.5..+2.0 dB) strictly
+            # during airtime using 100%-CRC-32-verified symbols with zero extra FFTs (M = W_new @ H_old)!
+            dd_enabled = is_mlc and (n_syms >= 16) and (flat_eq_map is not None)
+            dd_max_syms = min(n_syms, 64) if dd_enabled else 0
+            dd_stage = 0  # 0: waiting >=8 syms, 1: waiting >=20 syms (if n_syms>=32), 2: done & freed
+            dd_n_accum = 0
+            dd_ce_gain_db = 0.0
+            dd_sym_expected = (
+                np.bincount(flat_eq_map.ravel() // (4 * n_data), minlength=n_syms).astype(np.int32)
+                if dd_enabled and flat_eq_map is not None
+                else None
+            )
+            dd_sym_filled = np.zeros(dd_max_syms, dtype=np.int32) if dd_enabled else None
+            dd_sym_used = np.zeros(dd_max_syms, dtype=bool) if dd_enabled else None
+            dd_cw_scattered = np.zeros(n_cws, dtype=bool) if dd_enabled else None
+            dd_xhat: Optional[np.ndarray] = (
+                np.zeros((dd_max_syms * 2, n_data), dtype=np.complex64) if dd_enabled else None
+            )
+            inv_s2 = 1.0 / math.sqrt(2.0)
+            if dd_enabled and dd_xhat is not None:
+                # Pre-fill deterministic unused tail_vals into dd_xhat (tail dims are permuted across
+                # all symbols; leaving them 0.0 causes -15..-24 dB MSE mismatch on tail carriers!).
+                dd_xhat_f32 = dd_xhat.view(np.float32).ravel()
+                _alloc_dd = layout["alloc"]
+                _perms_dd = layout["perms"]
+                _tvals_dd = layout["tail_vals"]
+                _max_rows_dd = dd_max_syms * 2
+                for _bi_dd, _ix_dd in enumerate(layout["car_idxs"]):
+                    _need_dd = n_cws * int(_alloc_dd[_bi_dd])
+                    _tp_dd = _perms_dd[_bi_dd][_need_dd:]
+                    _tv_dd = _tvals_dd[_bi_dd]
+                    if len(_tp_dd) > 0 and len(_tv_dd) == len(_tp_dd):
+                        _nc_dd = len(_ix_dd)
+                        _tri_dd = _tp_dd & 1
+                        _tq_dd = _tp_dd >> 1
+                        _tr_dd = _tq_dd // _nc_dd
+                        _tc_dd = _tq_dd - _tr_dd * _nc_dd
+                        _mt_dd = _tr_dd < _max_rows_dd
+                        if np.any(_mt_dd):
+                            _ft_dd = (_tr_dd[_mt_dd] * n_data + _ix_dd[_tc_dd[_mt_dd]]) * 2 + _tri_dd[_mt_dd]
+                            dd_xhat_f32[_ft_dd] = (_tv_dd[_mt_dd] * inv_s2).astype(np.float32, copy=False)
+            dd_cL: Optional[np.ndarray] = np.ones(dd_max_syms, dtype=np.complex128) if dd_enabled else None
+            dd_cR: Optional[np.ndarray] = np.ones(dd_max_syms, dtype=np.complex128) if dd_enabled else None
+            dd_slmL: Optional[np.ndarray] = np.zeros(dd_max_syms, dtype=np.int32) if dd_enabled else None
+            dd_slmR: Optional[np.ndarray] = np.zeros(dd_max_syms, dtype=np.int32) if dd_enabled else None
+            dd_a11: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_a22: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_a12: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_bL1: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_bL2: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_bR1: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            dd_bR2: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
+            k_abs_pay = pay_bins.astype(np.float64)
+            notched_loc_dd = (
+                np.flatnonzero(np.isin(pay_bins, prof.notched_bins)).astype(np.int32)
+                if prof.notched_bins
+                else np.empty(0, dtype=np.int32)
+            )
+            dd_missing_loc = notched_loc_dd
+            H_LL_d = H_LR_d = H_RL_d = H_RR_d = None
+            H_LL_p0 = H_LR_p0 = H_RL_p0 = H_RR_p0 = None
+
+            def _sync_H_d_from_W() -> None:
+                nonlocal H_LL_d, H_LR_d, H_RL_d, H_RR_d, H_LL_p0, H_LR_p0, H_RL_p0, H_RR_p0
+                assert W00 is not None and W01 is not None and W10 is not None and W11 is not None
+                w00d, w01d = W00[data_local], W01[data_local]
+                w10d, w11d = W10[data_local], W11[data_local]
+                det_w = w00d * w11d - w01d * w10d
+                det_w = np.where(np.abs(det_w) < 1e-18, 1e-18 + 0.0j, det_w)
+                H_LL_d = w11d / det_w
+                H_LR_d = -w01d / det_w
+                H_RL_d = -w10d / det_w
+                H_RR_d = w00d / det_w
+                if H_LL_p0 is None:
+                    w00p, w01p = W00[pilot_local], W01[pilot_local]
+                    w10p, w11p = W10[pilot_local], W11[pilot_local]
+                    det_wp = w00p * w11p - w01p * w10p
+                    det_wp = np.where(np.abs(det_wp) < 1e-18, 1e-18 + 0.0j, det_wp)
+                    H_LL_p0 = w11p / det_wp
+                    H_LR_p0 = -w01p / det_wp
+                    H_RL_p0 = -w10p / det_wp
+                    H_RR_p0 = w00p / det_wp
+
+            def _dd_scatter_cw(ci_sc: int, xh_arr: np.ndarray) -> None:
+                if (not dd_enabled) or dd_xhat is None or dd_sym_filled is None or dd_cw_scattered is None:
+                    return
+                if dd_cw_scattered[ci_sc]:
+                    return
+                assert flat_eq_map is not None
+                em_sl = flat_eq_map[ci_sc] if flat_eq_map.ndim == 2 else flat_eq_map[ci_sc * int(codec.m_code) : (ci_sc + 1) * int(codec.m_code)]
+                lim_d = dd_max_syms * 4 * n_data
+                m_in = em_sl < lim_d
+                if np.any(m_in):
+                    em_in = em_sl[m_in]
+                    dd_xhat.view(np.float32).ravel()[em_in] = (xh_arr[0][m_in] * inv_s2).astype(np.float32, copy=False)
+                    np.add.at(dd_sym_filled, em_in // (4 * n_data), 1)
+                dd_cw_scattered[ci_sc] = True
+
+            def _dd_accum_ready_syms(ds_cur: int) -> None:
+                nonlocal dd_n_accum
+                if (
+                    (not dd_enabled)
+                    or dd_stage >= 2
+                    or dd_xhat is None
+                    or dd_sym_filled is None
+                    or dd_sym_expected is None
+                    or dd_sym_used is None
+                    or dd_cL is None
+                    or dd_cR is None
+                    or dd_slmL is None
+                    or dd_slmR is None
+                    or dd_a11 is None
+                    or dd_a22 is None
+                    or dd_a12 is None
+                    or dd_bL1 is None
+                    or dd_bL2 is None
+                    or dd_bR1 is None
+                    or dd_bR2 is None
+                    or H_LL_d is None
+                    or H_LR_d is None
+                    or H_RL_d is None
+                    or H_RR_d is None
+                ):
+                    return
+                s_hi = min(ds_cur + 1, dd_max_syms)
+                for s_i in range(s_hi):
+                    if dd_sym_used[s_i]:
+                        continue
+                    exp_i = int(dd_sym_expected[s_i])
+                    if exp_i < 2 * n_data or int(dd_sym_filled[s_i]) < exp_i:
+                        continue
+                    if evm_L_arr[s_i] >= 0.05 or evm_R_arr[s_i] >= 0.05:
+                        continue
+                    cL_s = dd_cL[s_i]
+                    cR_s = dd_cR[s_i]
+                    aL_s = max(abs(cL_s), 1e-6)
+                    aR_s = max(abs(cR_s), 1e-6)
+                    mL_s = slm_masks[int(dd_slmL[s_i])] if (slm_masks is not None and int(dd_slmL[s_i]) > 0) else 1.0
+                    mR_s = slm_masks[int(dd_slmR[s_i])] if (slm_masks is not None and int(dd_slmR[s_i]) > 0) else 1.0
+                    uL = eq_data[s_i * 2] * mL_s * cL_s
+                    uR = eq_data[s_i * 2 + 1] * mR_s * cR_s
+                    yL_rot = H_LL_d * uL + H_LR_d * uR
+                    yR_rot = H_RL_d * uL + H_RR_d * uR
+                    xL = dd_xhat[s_i * 2].astype(np.complex128) * mL_s * aL_s
+                    xR = dd_xhat[s_i * 2 + 1].astype(np.complex128) * mR_s * aR_s
+                    yL = yL_rot / (cL_s / aL_s)
+                    yR = yR_rot / (cR_s / aR_s)
+                    w_d = 1.0 / max(0.5 * (float(evm_L_arr[s_i]) + float(evm_R_arr[s_i])), 1e-7)
+                    dd_a11[:] += w_d * (np.abs(xL) ** 2)
+                    dd_a22[:] += w_d * (np.abs(xR) ** 2)
+                    dd_a12[:] += w_d * (xL * np.conj(xR))
+                    dd_bL1[:] += w_d * (yL * np.conj(xL))
+                    dd_bL2[:] += w_d * (yL * np.conj(xR))
+                    dd_bR1[:] += w_d * (yR * np.conj(xL))
+                    dd_bR2[:] += w_d * (yR * np.conj(xR))
+                    dd_sym_used[s_i] = True
+                    dd_n_accum += 1
+
+            def _dd_try_refresh(ds_cur: int) -> None:
+                nonlocal dd_stage, dd_ce_gain_db, dd_xhat, dd_cL, dd_cR, dd_slmL, dd_slmR
+                nonlocal dd_a11, dd_a22, dd_a12, dd_bL1, dd_bL2, dd_bR1, dd_bR2
+                nonlocal W00, W01, W10, W11, w_pL, w_pR, H_pow_Ld, H_pow_Rd, xtalk_db
+                nonlocal cw_ok, iter_sum, chase1_salvaged
+                if (
+                    (not dd_enabled)
+                    or dd_stage >= 2
+                    or dd_xhat is None
+                    or dd_sym_used is None
+                    or dd_cL is None
+                    or dd_cR is None
+                    or dd_slmL is None
+                    or dd_slmR is None
+                    or dd_a11 is None
+                    or dd_a22 is None
+                    or dd_a12 is None
+                    or dd_bL1 is None
+                    or dd_bL2 is None
+                    or dd_bR1 is None
+                    or dd_bR2 is None
+                    or H_LL_d is None
+                    or H_LR_d is None
+                    or H_RL_d is None
+                    or H_RR_d is None
+                ):
+                    return
+                need_thr = 8 if dd_stage == 0 else 20
+                if dd_n_accum < need_thr:
+                    return
+                if dd_stage == 1 and n_syms < 32:
+                    dd_stage = 2
+                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                    dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
+                    return
+
+                a21 = np.conj(dd_a12)
+                det_a = dd_a11 * dd_a22 - dd_a12 * a21 + 1e-18
+                H_LL_f = np.zeros(n_bins, dtype=np.complex128)
+                H_LR_f = np.zeros(n_bins, dtype=np.complex128)
+                H_RL_f = np.zeros(n_bins, dtype=np.complex128)
+                H_RR_f = np.zeros(n_bins, dtype=np.complex128)
+                H_LL_f[data_local] = (dd_a22 * dd_bL1 - a21 * dd_bL2) / det_a
+                H_LR_f[data_local] = (-dd_a12 * dd_bL1 + dd_a11 * dd_bL2) / det_a
+                H_RL_f[data_local] = (dd_a22 * dd_bR1 - a21 * dd_bR2) / det_a
+                H_RR_f[data_local] = (-dd_a12 * dd_bR1 + dd_a11 * dd_bR2) / det_a
+                # Populate pilot bins from exact training H before SavGol (avoids 7.6% edge-clamp bias at bin 0!)
+                assert H_LL_p0 is not None and H_LR_p0 is not None and H_RL_p0 is not None and H_RR_p0 is not None
+                H_LL_f[pilot_local] = H_LL_p0
+                H_LR_f[pilot_local] = H_LR_p0
+                H_RL_f[pilot_local] = H_RL_p0
+                H_RR_f[pilot_local] = H_RR_p0
+
+                # Always keep SavGol smoothing during causal DD-CE (at n_acc=8..20, unsmoothed LS
+                # overfits 1/20 noise per bin; SavGol win=17/9 gives ~110 effective symbols with zero bias!).
+                sg_dd = 17 if n_fft >= 4096 * RATE_MULT else 9
+                H_LL_f = _smooth_channel_savgol(H_LL_f, k_abs_pay, win=sg_dd, notched_local=dd_missing_loc)
+                H_LR_f = _smooth_channel_savgol(H_LR_f, k_abs_pay, win=sg_dd, notched_local=dd_missing_loc)
+                H_RL_f = _smooth_channel_savgol(H_RL_f, k_abs_pay, win=sg_dd, notched_local=dd_missing_loc)
+                H_RR_f = _smooth_channel_savgol(H_RR_f, k_abs_pay, win=sg_dd, notched_local=dd_missing_loc)
+
+                det_n = H_LL_f * H_RR_f - H_LR_f * H_RL_f
+                det_n = np.where(np.abs(det_n) < 1e-12, 1e-12 + 0.0j, det_n)
+                W00_n = np.ascontiguousarray(H_RR_f / det_n, dtype=np.complex128)
+                W01_n = np.ascontiguousarray(-H_LR_f / det_n, dtype=np.complex128)
+                W10_n = np.ascontiguousarray(-H_RL_f / det_n, dtype=np.complex128)
+                W11_n = np.ascontiguousarray(H_LL_f / det_n, dtype=np.complex128)
+                # Keep pilot bins pinned to calibrated training W so pilot EVM / timing / CPE never drift!
+                assert W00 is not None and W01 is not None and W10 is not None and W11 is not None
+                W00_n[pilot_local] = W00[pilot_local]
+                W01_n[pilot_local] = W01[pilot_local]
+                W10_n[pilot_local] = W10[pilot_local]
+                W11_n[pilot_local] = W11[pilot_local]
+
+                # Exact 2x2 basis-change matrix M = W_new[data_local] @ H_old_d (zero FFTs!)
+                w00nd, w01nd = W00_n[data_local], W01_n[data_local]
+                w10nd, w11nd = W10_n[data_local], W11_n[data_local]
+                M00 = w00nd * H_LL_d + w01nd * H_RL_d
+                M01 = w00nd * H_LR_d + w01nd * H_RR_d
+                M10 = w10nd * H_LL_d + w11nd * H_RL_d
+                M11 = w10nd * H_LR_d + w11nd * H_RR_d
+
+                # Self-check guard on strictly CRC-32-verified symbols: accept ONLY if MSE drops!
+                used_ix = np.flatnonzero(dd_sym_used[: min(ds_cur + 1, dd_max_syms)])
+                mse_old = 0.0
+                mse_new = 0.0
+                for s_u in used_ix.tolist():
+                    cL_s = dd_cL[s_u]
+                    cR_s = dd_cR[s_u]
+                    mL_s = slm_masks[int(dd_slmL[s_u])] if (slm_masks is not None and int(dd_slmL[s_u]) > 0) else 1.0
+                    mR_s = slm_masks[int(dd_slmR[s_u])] if (slm_masks is not None and int(dd_slmR[s_u]) > 0) else 1.0
+                    eL_o = eq_data[s_u * 2]
+                    eR_o = eq_data[s_u * 2 + 1]
+                    uL_s = eL_o * mL_s * cL_s
+                    uR_s = eR_o * mR_s * cR_s
+                    eL_n = ((M00 * uL_s + M01 * uR_s) / cL_s) * np.conj(mL_s)
+                    eR_n = ((M10 * uL_s + M11 * uR_s) / cR_s) * np.conj(mR_s)
+                    xL_u = dd_xhat[s_u * 2].astype(np.complex128)
+                    xR_u = dd_xhat[s_u * 2 + 1].astype(np.complex128)
+                    mse_old += float(np.mean(np.abs(eL_o - xL_u) ** 2) + np.mean(np.abs(eR_o - xR_u) ** 2))
+                    mse_new += float(np.mean(np.abs(eL_n - xL_u) ** 2) + np.mean(np.abs(eR_n - xR_u) ** 2))
+
+                if mse_new > 0.0 and mse_new < mse_old:
+                    gain_step = float(10.0 * math.log10((mse_old + 1e-18) / (mse_new + 1e-18)))
+                    dd_ce_gain_db = round(dd_ce_gain_db + gain_step, 2)
+                    # Re-equalize all arrived symbols 0..min(ds_cur, dd_max_syms-1) in-place (zero FFTs!)
+                    s_lim_re = min(ds_cur + 1, dd_max_syms)
+                    for s_r in range(s_lim_re):
+                        cL_s = dd_cL[s_r]
+                        cR_s = dd_cR[s_r]
+                        mL_s = slm_masks[int(dd_slmL[s_r])] if (slm_masks is not None and int(dd_slmL[s_r]) > 0) else 1.0
+                        mR_s = slm_masks[int(dd_slmR[s_r])] if (slm_masks is not None and int(dd_slmR[s_r]) > 0) else 1.0
+                        uL_s = eq_data[s_r * 2] * mL_s * cL_s
+                        uR_s = eq_data[s_r * 2 + 1] * mR_s * cR_s
+                        eq_data[s_r * 2] = ((M00 * uL_s + M01 * uR_s) / cL_s) * np.conj(mL_s)
+                        eq_data[s_r * 2 + 1] = ((M10 * uL_s + M11 * uR_s) / cR_s) * np.conj(mR_s)
+                    W00, W01, W10, W11 = W00_n, W01_n, W10_n, W11_n
+                    _sync_H_d_from_W()
+                    H_pow_L_n = 1.0 / (np.abs(W00) ** 2 + np.abs(W01) ** 2 + 1e-18)
+                    H_pow_R_n = 1.0 / (np.abs(W10) ** 2 + np.abs(W11) ** 2 + 1e-18)
+                    w_pL = np.ascontiguousarray(H_pow_L_n[pilot_local], dtype=np.float64)
+                    w_pR = np.ascontiguousarray(H_pow_R_n[pilot_local], dtype=np.float64)
+                    H_pow_Ld = H_pow_L_n[data_local]
+                    H_pow_Rd = H_pow_R_n[data_local]
+                    sig_p_dd = float(np.mean(np.abs(H_LL_f) ** 2) + np.mean(np.abs(H_RR_f) ** 2) + 1e-18)
+                    xt_p_dd = float(np.mean(np.abs(H_LR_f) ** 2) + np.mean(np.abs(H_RL_f) ** 2) + 1e-18)
+                    xtalk_db = round(float(10.0 * math.log10(xt_p_dd / sig_p_dd)), 2)
+
+                    # Re-calibrate CF floor from the freshly re-equalized early symbols (keep pil_sum
+                    # unscaled since W_n[pilot_local] stays pinned to training W!)
+                    if cf_band_ixs:
+                        cf_cos_L[:] = 0.0
+                        cf_cos_R[:] = 0.0
+                        cf_cnt_L[:] = 0
+                        cf_cnt_R[:] = 0
+                        for s_r in range(s_lim_re):
+                            if evm_L_arr[s_r] < 0.05 and evm_R_arr[s_r] < 0.05:
+                                _accum_cf_sym(s_r, eq_data[s_r * 2], eq_data[s_r * 2 + 1])
+                    if pil_cnt_clean >= 2:
+                        sm_L_n = np.maximum((pil_sum_L / float(pil_cnt_clean)) * dof_corr, 1e-8)
+                        sm_R_n = np.maximum((pil_sum_R / float(pil_cnt_clean)) * dof_corr, 1e-8)
+                        med_L_n = float(np.median(sm_L_n[1:])) if n_pil >= 3 else float(np.median(sm_L_n))
+                        med_R_n = float(np.median(sm_R_n[1:])) if n_pil >= 3 else float(np.median(sm_R_n))
+                        w_eb_n = float(pil_cnt_clean) / (float(pil_cnt_clean) + 12.0)
+                        sm_L_n = np.clip(w_eb_n * sm_L_n + (1.0 - w_eb_n) * med_L_n, 0.70 * med_L_n, 2.20 * med_L_n)
+                        sm_R_n = np.clip(w_eb_n * sm_R_n + (1.0 - w_eb_n) * med_R_n, 0.70 * med_R_n, 2.20 * med_R_n)
+                        base_L_n = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_L_n))), 1e-8)
+                        base_R_n = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_R_n))), 1e-8)
+                        if cf_band_ixs and int(cf_cnt_L[0]) >= 6:
+                            for ix_cf in cf_band_ixs:
+                                n_c_cf = len(ix_cf)
+                                cL_n = cf_cnt_L[ix_cf]
+                                cR_n = cf_cnt_R[ix_cf]
+                                cvL = np.where(cL_n > 0, cf_cos_L[ix_cf] / np.maximum(cL_n, 1), 1.0)
+                                cvR = np.where(cR_n > 0, cf_cos_R[ix_cf] / np.maximum(cR_n, 1), 1.0)
+                                if n_c_cf >= 5:
+                                    cvL = np.convolve(np.pad(cvL, 2, mode="edge"), kern5_cf, mode="valid")[:n_c_cf]
+                                    cvR = np.convolve(np.pad(cvR, 2, mode="edge"), kern5_cf, mode="valid")[:n_c_cf]
+                                cf_L = -cf_c_vec[ix_cf] * np.log(np.clip(cvL, 0.10, 0.999999))
+                                cf_R = -cf_c_vec[ix_cf] * np.log(np.clip(cvR, 0.10, 0.999999))
+                                base_L_n[ix_cf] = np.maximum(base_L_n[ix_cf], cf_L / 1.05)
+                                base_R_n[ix_cf] = np.maximum(base_R_n[ix_cf], cf_R / 1.05)
+                        for s_r in range(s_lim_re):
+                            _rLs = float(np.median((pil_e2_L[s_r] * dof_corr) / (sm_L_n + 1e-12)))
+                            _rRs = float(np.median((pil_e2_R[s_r] * dof_corr) / (sm_R_n + 1e-12)))
+                            nvar_arr[s_r * 2] = base_L_n * (_rLs if _rLs > 2.2 else 1.0)
+                            nvar_arr[s_r * 2 + 1] = base_R_n * (_rRs if _rRs > 2.2 else 1.0)
+
+                    # Retroactively salvage ONLY failed early CWs (<= ds_cur) during airtime!
+                    assert flat_eq_map is not None and flat_nv_map is not None
+                    assert y_1 is not None and s2_1 is not None and bits_packed is not None and prbs_all is not None
+                    want_xh_salv = (dd_stage == 0 and n_syms >= 32 and xhat_1 is not None)
+                    for s_e in range(s_lim_re):
+                        for ci_e in sym_to_cws[s_e]:
+                            if not erased_cw[ci_e]:
+                                continue
+                            if int(lib.vdsp_gather_pas_cws_f32(
+                                dp(eq_data), dp(nvar_arr),
+                                ctypes.c_int64(eq_data.size * 2), ctypes.c_int64(nvar_arr.size),
+                                i32p(flat_eq_map), i32p(flat_nv_map),
+                                ctypes.c_int32(ci_e), ctypes.c_int32(1), ctypes.c_int32(int(codec.m_code)),
+                                ctypes.c_double(1.05), fp(y_1), fp(s2_1),
+                            )) != 0:
+                                continue
+                            _, _, s0_e, s1_e, ee_e, _, co_e, ch1_e, ch1_b_e, _ = codec.decode_cws_packed_batch_diag(
+                                y_1, s2_1,
+                                max_iter_l0=100, damp_l0=0.90,
+                                max_iter_l1=80, damp_l1=0.85,
+                                crc_mode=1, crc_check_mask=crc_1,
+                                prbs_masks_all=prbs_all[ci_e : ci_e + 1],
+                                n_threads=1, need_xhat=want_xh_salv,
+                                info_bytes_out=bits_packed[ci_e : ci_e + 1],
+                                x_hat_out=(xhat_1 if want_xh_salv else None),
+                            )
+                            st0_ev = int(s0_e[0])
+                            st1_ev = int(s1_e[0])
+                            ee_ev = int(ee_e[0])
+                            co_ev = int(co_e[0])
+                            ch1_ev = int(ch1_e[0])
+                            if st0_ev > 0 and st1_ev > 0 and ee_ev == 0 and co_ev == 1:
+                                st_tot_e = st0_ev + st1_ev
+                                cw_ok += 1
+                                iter_sum += st_tot_e
+                                erased_cw[ci_e] = False
+                                salv_b_e: tuple[int, ...] = ()
+                                if ch1_ev > 0:
+                                    chase1_salvaged += 1
+                                    s_le: list[int] = []
+                                    for b_r in (int(ch1_b_e[0, 0]), int(ch1_b_e[0, 1])):
+                                        if chase1_band_hist is not None and 0 <= b_r < len(chase1_band_hist):
+                                            chase1_band_hist[b_r] += 1
+                                            s_le.append(b_r)
+                                    salv_b_e = tuple(s_le)
+                                b_ro_e = bits_packed[ci_e].view()
+                                b_ro_e.setflags(write=False)
+                                crc_frozen[ci_e] = (b_ro_e, st_tot_e, None, 0.0, True, ch1_ev, salv_b_e)
+                                if want_xh_salv and xhat_1 is not None:
+                                    _dd_scatter_cw(ci_e, xhat_1)
+
+                dd_stage += 1
+                if dd_stage >= 2 or (dd_stage == 1 and n_syms < 32):
+                    dd_stage = 2
+                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                    dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
 
             next_sym = 0
             eos_reached = False
@@ -9961,6 +10354,8 @@ class StreamRxSession:
                         w_pR = np.ascontiguousarray(H_pow_R[pilot_local], dtype=np.float64)
                         H_pow_Ld = H_pow_L[data_local]
                         H_pow_Rd = H_pow_R[data_local]
+                        if dd_enabled:
+                            _sync_H_d_from_W()
                         if seed_cnt > 0:
                             pil_sum_L[:] = seed_L
                             pil_sum_R[:] = seed_R
@@ -10046,12 +10441,18 @@ class StreamRxSession:
                         dp(pL_ref_all[ds : ds + 1]), dp(pR_ref_all[ds : ds + 1]),
                         dp(slm_W8), dp(slm_masks), 2, 1,
                         dp(eq_1), dp(peL_1), dp(peR_1), dp(evL_1), dp(evR_1),
-                        dp(tau_raw_1), c_dp(), c_dp(), c_i32p(), c_i32p(),
+                        dp(tau_raw_1), dp(cL_1), dp(cR_1), i32p(slmL_1), i32p(slmR_1),
                     )) != 0:
                         raise RuntimeError("vdsp_batch_rfft_mimo_eq_tracked_f64 failed in StreamRxSession")
 
                     eq_data[ds * 2] = eq_1[0]
                     eq_data[ds * 2 + 1] = eq_1[1]
+                    if dd_stage < 2 and dd_cL is not None and ds < dd_max_syms:
+                        dd_cL[ds] = cL_1[0]
+                        assert dd_cR is not None and dd_slmL is not None and dd_slmR is not None
+                        dd_cR[ds] = cR_1[0]
+                        dd_slmL[ds] = int(slmL_1[0])
+                        dd_slmR[ds] = int(slmR_1[0])
                     pil_e2_L[ds] = peL_1[0]
                     pil_e2_R[ds] = peR_1[0]
                     evm_L_arr[ds] = evL_1[0]
@@ -10109,6 +10510,7 @@ class StreamRxSession:
                     if is_mlc and sym_to_cws[ds]:
                         assert flat_eq_map is not None and flat_nv_map is not None
                         assert y_1 is not None and s2_1 is not None and bits_packed is not None and prbs_all is not None
+                        want_xh_dd = dd_enabled and (dd_stage < 2) and (ds < dd_max_syms) and (xhat_1 is not None)
                         for ci in sym_to_cws[ds]:
                             if int(lib.vdsp_gather_pas_cws_f32(
                                 dp(eq_data), dp(nvar_arr),
@@ -10124,8 +10526,9 @@ class StreamRxSession:
                                 max_iter_l1=80, damp_l1=0.85,
                                 crc_mode=1, crc_check_mask=crc_1,
                                 prbs_masks_all=prbs_all[ci : ci + 1],
-                                n_threads=1, need_xhat=False,
+                                n_threads=1, need_xhat=want_xh_dd,
                                 info_bytes_out=bits_packed[ci : ci + 1],
+                                x_hat_out=(xhat_1 if want_xh_dd else None),
                             )
                             st0_v = int(s0_1[0])
                             st1_v = int(s1_1[0])
@@ -10151,8 +10554,20 @@ class StreamRxSession:
                                 b_ro = bits_packed[ci].view()
                                 b_ro.setflags(write=False)
                                 crc_frozen[ci] = (b_ro, st_tot, None, 0.0, True, ch1_v, salv_bands)
+                                if want_xh_dd and xhat_1 is not None:
+                                    _dd_scatter_cw(ci, xhat_1)
                             else:
                                 erased_cw[ci] = True
+                        if dd_enabled and dd_stage < 2:
+                            _dd_accum_ready_syms(ds)
+                            _dd_try_refresh(ds)
+                            if dd_stage < 2 and dd_xhat is not None:
+                                _dd_accum_ready_syms(ds)
+                                _dd_try_refresh(ds)
+                            if dd_stage < 2 and ds + 1 >= dd_max_syms:
+                                dd_stage = 2
+                                dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                                dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
 
                     next_sym += 1
                     progressed = True
@@ -10231,6 +10646,7 @@ class StreamRxSession:
                     self.causal_pass1_ok = True
                     self.rescue_triggered = False
                     self.ring_drops = self.ring.dropped_frames
+                    self._burst_drops_locked = True
 
                     pns_v = ctypes.c_double(0.0)
                     ppm_v = ctypes.c_double(0.0)
@@ -10260,7 +10676,7 @@ class StreamRxSession:
                         "pilot_evm_db": med_evm_db,
                         "evm_db": med_evm_db,
                         "teq_gain_db": teq_gain_db,
-                        "dd_ce_gain_db": 0.0,
+                        "dd_ce_gain_db": dd_ce_gain_db,
                         "nlc_gain_db": 0.0,
                         "crosstalk_db": xtalk_db,
                         "xtalk_db": xtalk_db,
@@ -10308,6 +10724,7 @@ class StreamRxSession:
                 except DeltaBaseMismatchError:
                     # Guardrail #1: deterministic fail-fast without wasting rescue pass or mutating delta_cache
                     self.ring_drops = self.ring.dropped_frames
+                    self._burst_drops_locked = True
                     raise
                 except Exception:
                     pass
@@ -10333,6 +10750,10 @@ class StreamRxSession:
                 time.sleep(0.0002)
 
             n_cap = max(0, min(burst_cap_len, int(pil_cur.value) - burst_base_abs))
+            # Snapshot ring drops right at burst EOS BEFORE synchronous rescue runs so live post-burst
+            # silence pushed into StereoRing during a 2-4 s rescue never inflates burst ring_drops!
+            self.ring_drops = self.ring.dropped_frames
+            self._burst_drops_locked = True
             crc_seed = _crc_verified_frozen(crc_frozen)
             n_reused = len(crc_seed) if crc_seed is not None else 0
             raw_rx, stats = decode_audio_to_bytes(
@@ -10346,7 +10767,6 @@ class StreamRxSession:
             self.post_airtime_ms = post_ms
             self.causal_pass1_ok = False
             self.rescue_triggered = True
-            self.ring_drops = self.ring.dropped_frames
             stats.update({
                 "streaming_rx": True,
                 "cws_decoded_before_eos": self.cws_decoded_before_eos,

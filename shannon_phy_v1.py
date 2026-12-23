@@ -1760,15 +1760,14 @@ def fit_mmse_teq(
     B_wall = H_tot - Hw.T @ Hw
     # On wide target windows (CP>=128, target_win>=32), once the fake b_hi ghost is removed raw_ssnr
     # reaches ~54 dB (wall energy ~4e-6), so cap lam at 1e-5 so ridge regularization does not drown out
-    # real -54 dB AA-tail cancellation; also bound anchor shift to +-6 taps to preserve symmetric CP margin!
+    # real -54 dB AA-tail cancellation (keep full c_a anchor search so Band 5 does not lose margin!).
     lam = min(max(float(reg), 1e-6), 1e-5) if target_win >= 32 else max(float(reg), 1e-6)
     M_sys = B_wall + lam * np.eye(n_taps)
 
     best_score = -1e18
     best_w = np.zeros(n_taps, dtype=np.float64)
     best_w[c_mid] = 1.0
-    ca_hi = min(n_taps, c_mid + (6 if target_win >= 32 else target_win))
-    for c_a in range(max(0, c_mid - 6), ca_hi):
+    for c_a in range(max(0, c_mid - 6), min(n_taps, c_mid + target_win)):
         e_a = np.zeros(n_taps, dtype=np.float64)
         e_a[c_a] = 1.0
         w = linalg.solve(M_sys, lam * e_a, assume_a="pos")
