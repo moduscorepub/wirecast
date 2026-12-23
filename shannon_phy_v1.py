@@ -1709,9 +1709,26 @@ def fit_mmse_teq(
     if b_hi < n_pos - 1:
         n_tail = n_pos - 1 - b_hi
         j_hi = np.arange(1, n_tail + 1, dtype=np.float64)
+        # Use local high-edge group delay (median over top max(5, n_fft//256) bins) so steep
+        # nonlinear-phase AA skirts (e.g. Cubilux 22.1 kHz) do not suffer a phase-slope kink
+        # at b_hi that injects a fake 22.1 kHz ringing ghost into irfft(H_full) and kills Band 5!
+        hi_w = max(5, n_fft // 256)
+        dphi_hi = (
+            float(
+                np.median(
+                    np.angle(
+                        H_active[-min(len(H_active) - 1, hi_w) :]
+                        * np.conj(H_active[-min(len(H_active), hi_w + 1) : -1])
+                    )
+                    / np.maximum(dk_ab[-min(len(dk_ab), hi_w) :], 1.0)
+                )
+            )
+            if len(H_active) >= 2
+            else dphi
+        )
         H_full[b_hi + 1 :] = (
             H_active[-1]
-            * np.exp(1j * dphi * j_hi)
+            * np.exp(1j * dphi_hi * j_hi)
             * (0.5 * (1.0 + np.cos(math.pi * j_hi / float(n_tail))))
         )
 
@@ -1741,13 +1758,17 @@ def fit_mmse_teq(
     d = pre + c_mid - pre_pad
     Hw = H_mat[d : d + target_win, :]
     B_wall = H_tot - Hw.T @ Hw
-    lam = max(float(reg), 1e-6)
+    # On wide target windows (CP>=128, target_win>=32), once the fake b_hi ghost is removed raw_ssnr
+    # reaches ~54 dB (wall energy ~4e-6), so cap lam at 1e-5 so ridge regularization does not drown out
+    # real -54 dB AA-tail cancellation; also bound anchor shift to +-6 taps to preserve symmetric CP margin!
+    lam = min(max(float(reg), 1e-6), 1e-5) if target_win >= 32 else max(float(reg), 1e-6)
     M_sys = B_wall + lam * np.eye(n_taps)
 
     best_score = -1e18
     best_w = np.zeros(n_taps, dtype=np.float64)
     best_w[c_mid] = 1.0
-    for c_a in range(max(0, c_mid - 6), min(n_taps, c_mid + target_win)):
+    ca_hi = min(n_taps, c_mid + (6 if target_win >= 32 else target_win))
+    for c_a in range(max(0, c_mid - 6), ca_hi):
         e_a = np.zeros(n_taps, dtype=np.float64)
         e_a[c_a] = 1.0
         w = linalg.solve(M_sys, lam * e_a, assume_a="pos")

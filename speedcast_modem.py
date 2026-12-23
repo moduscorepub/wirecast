@@ -10034,7 +10034,10 @@ class StreamRxSession:
                         )) != 0:
                             raise RuntimeError("vdsp_apply_iir_teq_stereo_f64 failed in StreamRxSession")
 
-                    pred_sma = (float(np.mean(tau_raw_hist[-15:])) if (n_syms >= 80 and len(tau_raw_hist) >= 12) else 0.0)
+                    # Engage causal timing residual SMA as soon as 3 clean symbols settle (not only n_syms>=80):
+                    # tracks +2-3 ns hardware crystal wander on short/medium N=8192 & N=2048 bursts while keeping
+                    # 15-symbol averaging smooth on long 40s bursts.
+                    pred_sma = (float(np.mean(tau_raw_hist[-15:])) if len(tau_raw_hist) >= 3 else 0.0)
                     pt_1[0] = pred_tau_ds + pred_sma
                     if int(lib.vdsp_batch_rfft_mimo_eq_tracked_f64(
                         dp(sym_w), len(sym_w), i64p(i0_1), dp(pt_1), 1, n_fft,
@@ -10074,8 +10077,12 @@ class StreamRxSession:
                         sm_R = np.clip(w_eb * sm_R + (1.0 - w_eb) * med_R, 0.70 * med_R, 2.20 * med_R)
                         clean_L = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_L))), 1e-8)
                         clean_R = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_R))), 1e-8)
-                        rL = max(1.0, float(np.mean((peL_1[0] * dof_corr) / (sm_L + 1e-12))))
-                        rR = max(1.0, float(np.mean((peR_1[0] * dof_corr) / (sm_R + 1e-12))))
+                        # Median-based spike-only noise inflation (matches batch _estimate_calibrated_nvar):
+                        # avoids +2.4..+3.0 dB upward chi-square mean bias on 7-8 pilots!
+                        _rL_m = float(np.median((peL_1[0] * dof_corr) / (sm_L + 1e-12)))
+                        _rR_m = float(np.median((peR_1[0] * dof_corr) / (sm_R + 1e-12)))
+                        rL = _rL_m if _rL_m > 2.2 else 1.0
+                        rR = _rR_m if _rR_m > 2.2 else 1.0
                         nv_L_cur = clean_L * rL
                         nv_R_cur = clean_R * rR
                         if cf_band_ixs and int(cf_cnt_L[0]) >= 6:
