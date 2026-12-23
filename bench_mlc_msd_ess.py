@@ -12,6 +12,7 @@ import ctypes
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,23 @@ def compile_and_load(force_rebuild: bool = False) -> ctypes.CDLL:
         C_U8P, C_U8P, C_I32P, C_I32P, ctypes.c_int32,
     ]
     lib.mlc_chase1_salvage_only.restype = ctypes.c_int32
+
+    lib.mlc_hard_slice.argtypes = [
+        C_F32P, C_F32P, C_U8P, C_U8P, C_U8P, ctypes.c_int32, C_F32P,
+    ]
+    lib.mlc_encode_cws_batch.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        C_F32P, C_U8P, C_U8P, C_I32P, C_I32P, ctypes.c_int32, C_U8P, ctypes.c_int32, C_F32P,
+    ]
+    lib.mlc_encode_cws_batch.restype = ctypes.c_int32
+    lib.mlc_decode_cws_full_batch.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        C_U8P, C_F32P, C_F32P, C_F32P, C_U8P, C_U8P, C_U8P, C_F32P, C_I32P, C_I32P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+        ctypes.c_int32, C_U8P, C_U8P, ctypes.c_int32,
+        C_U8P, C_F32P, C_I32P, C_I32P, C_I32P, C_I32P, C_I32P,
+    ]
+    lib.mlc_decode_cws_full_batch.restype = ctypes.c_int32
 
     return lib
 
@@ -800,6 +818,13 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
             "snr_grid": [76.25, 76.15, 76.10, 76.05, 76.00, 75.95, 75.90, 75.85, 75.80],
         },
         {
+            "name": "N=9216 R0=1/2(Hub-B)+R1=23/24",
+            "slot0": 8, "mb0": 16, "kb0": 16, "z0": 288, "wts0": [14]*3 + [6]*1 + [3]*12,     "seed0": 20260290,
+            "slot1": 9, "mb1": 4,  "kb1": 92, "z1": 96,  "wts1": [4]*12 + [3]*80,             "seed1": 20262324,
+            "target_k_ess": 1031,  # H_ess=4.027 -> R_1D ~ 12.48 -> R_2D ~ 24.96 (~14.4 KB/CW)
+            "snr_grid": [76.25, 76.15, 76.05, 76.00, 75.95, 75.90, 75.85, 75.80, 75.75],
+        },
+        {
             "name": "N=16384 R0=1/2(WiMAX)+R1=31/32",
             "slot0": 4, "mb0": 16, "kb0": 16, "z0": 512, "wts0": [6]*5 + [3]*11,              "seed0": 20260512,
             "slot1": 5, "mb1": 4,  "kb1": 124,"z1": 128, "wts1": [4]*16 + [3]*108,            "seed1": 20263132,
@@ -836,7 +861,7 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
             rc = int(lib.mlc_ldpc_init(sl, mb, kb, z, H.ctypes.data_as(C_I32P)))
             assert rc == 0, f"mlc_ldpc_init failed for slot={sl}"
             inited_slots.add(sl)
-    print(f"  [PASS] Initialized {len(inited_slots)} simultaneous QC-IRA LDPC slots (N=6144 & N=16384); ALL verified 0 4-cycles (girth >= 6).")
+    print(f"  [PASS] Initialized {len(inited_slots)} simultaneous QC-IRA LDPC slots (N=6144, N=9216 & N=16384); ALL verified 0 4-cycles (girth >= 6).")
 
     rows = []
     winner = None
@@ -855,7 +880,7 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
         )
         snr_shan = shannon_snr_db_for_rate_1d(codec.r_1d)
 
-        rng = np.random.default_rng(20260200 + idx)
+        rng = np.random.default_rng(20260200 + cfg["slot0"])
         payloads = [rng.integers(0, 256, size=codec.payload_bytes, dtype=np.uint8) for _ in range(trials)]
         enc = codec.encode_batch(payloads)
         x_norm = enc["x_norm"]
@@ -928,7 +953,7 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
             "t5mb_phy_8t_s": t5mb_phy_8t_s, "t5mb_tot_8t_s": t5mb_tot_8t_s,
         }
         rows.append(row)
-        if cfg["mb0"] == 16 and (winner is None or gap_db < winner["gap_db"]):
+        if cfg["mb0"] == 16 and cfg["z0"] == 512 and (winner is None or gap_db < winner["gap_db"]):
             winner = row
 
     print(
@@ -956,6 +981,139 @@ def run_bench_2(lib: ctypes.CDLL, trials: int) -> dict:
         f"({winner['cws_5mb']} CWs for 5.00 MiB = 1 Cauchy stripe; {winner['ms_cw_8t']:.2f} ms/CW 8T -> "
         f"{winner['t5mb_phy_8t_s']:.2f}s PHY / {winner['t5mb_tot_8t_s']:.2f}s total vs 36.9s v1.1a+!)"
     )
+
+    # 2B. Actual Full-Packet 8-Thread C99 Batch Benchmark (ZERO extrapolation: mlc_encode_cws_batch + mlc_decode_cws_full_batch)
+    print("\n  --- [2B] Actual Full-Packet 8T C99 Batch Proof (in-thread L0+L1+ESS+PRBS+CRC32+Chase1+x_hat) ---")
+    def _run_full_packet_test(label: str, s0: int, s1: int, n_syms: int, k0: int, k1: int,
+                              target_k_ess: int, n_cws: int, snr_list: list[float],
+                              t_list: list[int], max_8t_ms_at_last: float | None = None) -> None:
+        n_blks = n_syms // N_ess
+        L_hit = int(np.searchsorted(k_by_L, target_k_ess))
+        band = make_band_from_sweep(lib, 0, 19, L_hit, mid=6, n_blks=n_blks, N_ess=N_ess)
+        cw_k_info = k0 + k1 + n_blks * band["k_ess"] + n_syms * 7
+        cw_bytes = cw_k_info // 8
+        d_sc = np.full(n_syms, band["d_scale"], dtype=np.float32)
+        bid = np.zeros(n_syms, dtype=np.uint8)
+        mids = np.array([6], dtype=np.uint8)
+        mbkts = np.array([band["max_bkt"]], dtype=np.uint8)
+        lp = np.ascontiguousarray(band["log_prior"], dtype=np.float32)
+        bes = np.array([band["ess_slot"]], dtype=np.int32)
+        bnb = np.array([n_blks], dtype=np.int32)
+
+        rng_fp = np.random.default_rng(20260299 + n_syms)
+        info_in = np.zeros((n_cws, cw_k_info), dtype=np.uint8)
+        prbs = np.empty((n_cws, cw_bytes), dtype=np.uint8)
+        crc_mask = np.ones(n_cws, dtype=np.uint8)
+        for ci in range(n_cws):
+            pl = rng_fp.integers(0, 256, size=cw_bytes - 4, dtype=np.uint8).tobytes()
+            raw = pl + struct.pack(">I", zlib.crc32(pl) & 0xFFFFFFFF)
+            m = np.random.default_rng(0x534D2026 ^ ci).integers(0, 256, size=cw_bytes, dtype=np.uint8)
+            prbs[ci] = m
+            scr = np.frombuffer(raw, dtype=np.uint8) ^ m
+            info_in[ci, : cw_bytes * 8] = np.unpackbits(scr)
+
+        x_1t = np.empty((n_cws, n_syms), dtype=np.float32)
+        x_8t = np.empty((n_cws, n_syms), dtype=np.float32)
+        t0 = time.perf_counter()
+        rc_e1 = int(lib.mlc_encode_cws_batch(
+            s0, s1, n_cws, n_syms, N_ess, 1,
+            d_sc.ctypes.data_as(C_F32P), bid.ctypes.data_as(C_U8P), mids.ctypes.data_as(C_U8P),
+            bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P), cw_k_info,
+            info_in.ctypes.data_as(C_U8P), 1, x_1t.ctypes.data_as(C_F32P),
+        ))
+        t_enc_1t = (time.perf_counter() - t0) * 1e3
+        t0 = time.perf_counter()
+        rc_e8 = int(lib.mlc_encode_cws_batch(
+            s0, s1, n_cws, n_syms, N_ess, 1,
+            d_sc.ctypes.data_as(C_F32P), bid.ctypes.data_as(C_U8P), mids.ctypes.data_as(C_U8P),
+            bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P), cw_k_info,
+            info_in.ctypes.data_as(C_U8P), 8, x_8t.ctypes.data_as(C_F32P),
+        ))
+        t_enc_8t = (time.perf_counter() - t0) * 1e3
+        assert rc_e1 == n_cws and rc_e8 == n_cws and np.array_equal(x_1t, x_8t), "Encode 1T!=8T mismatch!"
+
+        emp_pwr = float(np.mean(x_8t.astype(np.float64) ** 2))
+        net_mb = ((cw_bytes - 4) * n_cws) / 1e6
+        r_2d = 2.0 * ((cw_bytes - 4) * 8) / float(n_syms)
+        print(f"  {label}: {n_cws} CWs, {cw_bytes} B/CW ({net_mb:.2f} MB net, R_2D={r_2d:.3f}) | enc 1T={t_enc_1t:.2f} ms, 8T={t_enc_8t:.2f} ms")
+
+        noise = rng_fp.standard_normal(size=(n_cws, n_syms))
+        last_8t_ms = 9999.0
+        for snr_db in snr_list:
+            s2 = emp_pwr * (10.0 ** (-snr_db / 10.0))
+            y = np.ascontiguousarray((x_8t.astype(np.float64) + math.sqrt(s2) * noise).astype(np.float32))
+            s2m = np.full((n_cws, n_syms), s2, dtype=np.float32)
+            ref = None
+            parts = []
+            for nt in t_list:
+                io = np.zeros_like(info_in)
+                xh = np.empty_like(x_8t)
+                st0 = np.empty(n_cws, dtype=np.int32)
+                st1 = np.empty(n_cws, dtype=np.int32)
+                ee = np.empty(n_cws, dtype=np.int32)
+                cm = np.empty(n_cws, dtype=np.int32)
+                co = np.empty(n_cws, dtype=np.int32)
+                t0 = time.perf_counter()
+                ok = int(lib.mlc_decode_cws_full_batch(
+                    s0, s1, n_cws, n_syms, N_ess, 1, None,
+                    y.ctypes.data_as(C_F32P), s2m.ctypes.data_as(C_F32P),
+                    d_sc.ctypes.data_as(C_F32P), bid.ctypes.data_as(C_U8P), mids.ctypes.data_as(C_U8P), mbkts.ctypes.data_as(C_U8P),
+                    lp.ctypes.data_as(C_F32P), bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P),
+                    cw_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.85),
+                    1, crc_mask.ctypes.data_as(C_U8P), prbs.ctypes.data_as(C_U8P), nt,
+                    io.ctypes.data_as(C_U8P), xh.ctypes.data_as(C_F32P),
+                    st0.ctypes.data_as(C_I32P), st1.ctypes.data_as(C_I32P),
+                    ee.ctypes.data_as(C_I32P), cm.ctypes.data_as(C_I32P), co.ctypes.data_as(C_I32P),
+                ))
+                dt_ms = (time.perf_counter() - t0) * 1e3
+                if ref is None:
+                    ref = (io.copy(), xh.copy(), st0.copy(), st1.copy(), ee.copy(), cm.copy(), co.copy())
+                else:
+                    assert np.array_equal(io, ref[0]) and np.array_equal(xh, ref[1])
+                    assert np.array_equal(st0, ref[2]) and np.array_equal(st1, ref[3])
+                    assert np.array_equal(ee, ref[4]) and np.array_equal(cm, ref[5]) and np.array_equal(co, ref[6])
+                ex = sum(1 for c in range(n_cws) if co[c] == 1 and np.array_equal(io[c, : cw_bytes * 8], info_in[c, : cw_bytes * 8]))
+                assert ok == n_cws and ex == n_cws, f"{label} @ {snr_db} dB failed: ok={ok}, ex={ex}"
+                assert np.allclose(xh, x_8t, atol=1e-6), "x_hat_out mismatch vs exact TX x!"
+                parts.append(f"{nt}T={dt_ms:.2f}ms({dt_ms/n_cws:.3f}/CW)")
+                if nt == 8:
+                    last_8t_ms = dt_ms
+            print(f"    @ {snr_db:.2f} dB (it={ref[2].mean():.1f}/{ref[3].mean():.1f}): " + " | ".join(parts) + f" [1T==8T exact {n_cws}/{n_cws}]")
+
+        if max_8t_ms_at_last is not None:
+            assert last_8t_ms < max_8t_ms_at_last, f"8T full decode {last_8t_ms:.2f} ms >= {max_8t_ms_at_last} ms!"
+
+        # Verify skip_mask freezing (freeze all but 2 CWs) leaves frozen slots untouched!
+        skip_m = np.ones(n_cws, dtype=np.uint8)
+        skip_m[0] = 0
+        skip_m[n_cws - 1] = 0
+        io_f = np.full_like(info_in, 7)
+        xh_f = np.full_like(x_8t, -999.0)
+        st0_f = np.full(n_cws, 777, dtype=np.int32)
+        st1_f = np.full(n_cws, 777, dtype=np.int32)
+        ee_f = np.full(n_cws, 777, dtype=np.int32)
+        cm_f = np.full(n_cws, 777, dtype=np.int32)
+        co_f = np.full(n_cws, 777, dtype=np.int32)
+        t0 = time.perf_counter()
+        ok_f = int(lib.mlc_decode_cws_full_batch(
+            s0, s1, n_cws, n_syms, N_ess, 1, skip_m.ctypes.data_as(C_U8P),
+            y.ctypes.data_as(C_F32P), s2m.ctypes.data_as(C_F32P),
+            d_sc.ctypes.data_as(C_F32P), bid.ctypes.data_as(C_U8P), mids.ctypes.data_as(C_U8P), mbkts.ctypes.data_as(C_U8P),
+            lp.ctypes.data_as(C_F32P), bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P),
+            cw_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.85),
+            1, crc_mask.ctypes.data_as(C_U8P), prbs.ctypes.data_as(C_U8P), 8,
+            io_f.ctypes.data_as(C_U8P), xh_f.ctypes.data_as(C_F32P),
+            st0_f.ctypes.data_as(C_I32P), st1_f.ctypes.data_as(C_I32P),
+            ee_f.ctypes.data_as(C_I32P), cm_f.ctypes.data_as(C_I32P), co_f.ctypes.data_as(C_I32P),
+        ))
+        dt_frz = (time.perf_counter() - t0) * 1e3
+        assert ok_f == 2 and co_f[0] == 1 and co_f[n_cws - 1] == 1
+        assert np.all(st0_f[1 : n_cws - 1] == 777) and np.all(io_f[1 : n_cws - 1] == 7) and np.all(xh_f[1 : n_cws - 1] == -999.0)
+        print(f"    [PASS] skip_mask freezing ({n_cws-2}/{n_cws} frozen, 2 active): {dt_frz:.2f} ms (frozen buffers untouched)")
+
+    _run_full_packet_test("Long-Burst 5.00 MB (M_CW=16384)", 7, 5, 16384, 8192, 15872, 1028, 196, [76.25, 76.75], [1, 8, 12], max_8t_ms_at_last=95.0)
+    _run_full_packet_test("Short-Burst 196 KB (M_CW=9216, 14+1)", 8, 9, 9216, 4608, 8832, 1031, 15, [76.20, 76.75], [1, 8], max_8t_ms_at_last=10.0)
+
     return winner
 
 
@@ -1316,6 +1474,86 @@ def run_bench_4(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
         f"+-1e5/NaN/Inf clamped to max(ess_amp)={int(ea_w.max())} <= {max_bkt_tight}; ess_decode returned {rc_wild} cleanly (0 crashes)."
     )
 
+    # 4D. In-thread mlc_decode_cws_full_batch Chase-1 (1-slip, 2-slip, AND 3-slip failed rollback + hard_slice x_hat!)
+    cw_k_info = codec.k0 + codec.k1 + codec.n_blks * band["k_ess"] + N * 7
+    cw_bytes = cw_k_info // 8
+    info_in = np.zeros((4, cw_k_info), dtype=np.uint8)
+    prbs = np.empty((4, cw_bytes), dtype=np.uint8)
+    crc_mask = np.ones(4, dtype=np.uint8)
+    for ci_i in range(4):
+        pl = rng.integers(0, 256, size=cw_bytes - 4, dtype=np.uint8).tobytes()
+        raw = pl + struct.pack(">I", zlib.crc32(pl) & 0xFFFFFFFF)
+        m = np.random.default_rng(0x534D2026 ^ ci_i).integers(0, 256, size=cw_bytes, dtype=np.uint8)
+        prbs[ci_i] = m
+        info_in[ci_i, : cw_bytes * 8] = np.unpackbits(np.frombuffer(raw, dtype=np.uint8) ^ m)
+    x_4 = np.empty((4, N), dtype=np.float32)
+    bes = np.array([band["ess_slot"]], dtype=np.int32)
+    bnb = np.array([codec.n_blks], dtype=np.int32)
+    assert lib.mlc_encode_cws_batch(
+        codec.slot_l0, codec.slot_l1, 4, N, N_ess, 1,
+        codec.d_scale.ctypes.data_as(C_F32P), codec.band_id.ctypes.data_as(C_U8P), codec.mid_bits_band.ctypes.data_as(C_U8P),
+        bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P), cw_k_info,
+        info_in.ctypes.data_as(C_U8P), 4, x_4.ctypes.data_as(C_F32P),
+    ) == 4
+    y_4 = x_4.astype(np.float64) + rng.normal(0.0, sigma_clean, size=(4, N))
+    # CW 0: clean; CW 1: 1-slip; CW 2: 2-slip; CW 3: 3-slip (unrecoverable -> must fail CRC & cleanly roll back!)
+    for ci_i, n_inj in [(1, 1), (2, 2), (3, 3)]:
+        for k_j in range(n_inj):
+            s = 300 + k_j * 1024
+            a_i = int(round(float(x_4[ci_i, s]) / d_sc))
+            y_4[ci_i, s] = (a_i + (4.18 if a_i < 0 else -4.18)) * d_sc
+    y_4f = np.ascontiguousarray(y_4.astype(np.float32))
+    s2_4 = np.full((4, N), sigma_clean ** 2, dtype=np.float32)
+    io_4 = np.zeros_like(info_in)
+    xh_4 = np.empty_like(x_4)
+    st0_4 = np.empty(4, dtype=np.int32); st1_4 = np.empty(4, dtype=np.int32)
+    ee_4 = np.empty(4, dtype=np.int32); cm_4 = np.empty(4, dtype=np.int32); co_4 = np.empty(4, dtype=np.int32)
+    ok_4 = int(lib.mlc_decode_cws_full_batch(
+        codec.slot_l0, codec.slot_l1, 4, N, N_ess, 1, None,
+        y_4f.ctypes.data_as(C_F32P), s2_4.ctypes.data_as(C_F32P),
+        codec.d_scale.ctypes.data_as(C_F32P), codec.band_id.ctypes.data_as(C_U8P),
+        codec.mid_bits_band.ctypes.data_as(C_U8P), codec.max_bkt_band.ctypes.data_as(C_U8P),
+        codec.log_prior_bands.ctypes.data_as(C_F32P), bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P),
+        cw_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, crc_mask.ctypes.data_as(C_U8P), prbs.ctypes.data_as(C_U8P), 4,
+        io_4.ctypes.data_as(C_U8P), xh_4.ctypes.data_as(C_F32P),
+        st0_4.ctypes.data_as(C_I32P), st1_4.ctypes.data_as(C_I32P),
+        ee_4.ctypes.data_as(C_I32P), cm_4.ctypes.data_as(C_I32P), co_4.ctypes.data_as(C_I32P),
+    ))
+    assert ok_4 == 3 and cm_4[0] == 0 and cm_4[1] in (1, 2) and cm_4[2] == 3 and cm_4[3] == -1
+    assert co_4[0] == 1 and co_4[1] == 1 and co_4[2] == 1 and co_4[3] == 0
+    for ci_i in (0, 1, 2):
+        assert np.array_equal(io_4[ci_i, : cw_bytes * 8], info_in[ci_i, : cw_bytes * 8])
+        assert np.allclose(xh_4[ci_i], x_4[ci_i], atol=1e-6)
+    # Verify CW 3 failed Chase-1 produced exact mlc_hard_slice fallback in x_hat_out and clean rollback vs crc_mode=0
+    xh_ref3 = np.empty(N, dtype=np.float32)
+    lib.mlc_hard_slice(
+        y_4f[3].ctypes.data_as(C_F32P), codec.d_scale.ctypes.data_as(C_F32P),
+        codec.band_id.ctypes.data_as(C_U8P), codec.mid_bits_band.ctypes.data_as(C_U8P),
+        codec.max_bkt_band.ctypes.data_as(C_U8P), N, xh_ref3.ctypes.data_as(C_F32P),
+    )
+    assert np.array_equal(xh_4[3], xh_ref3), "Failed Chase-1 x_hat fallback mismatch!"
+    io_nc = np.zeros((1, cw_k_info), dtype=np.uint8)
+    s0_nc = np.empty(1, dtype=np.int32); s1_nc = np.empty(1, dtype=np.int32)
+    ee_nc = np.empty(1, dtype=np.int32); cm_nc = np.empty(1, dtype=np.int32); co_nc = np.empty(1, dtype=np.int32)
+    lib.mlc_decode_cws_full_batch(
+        codec.slot_l0, codec.slot_l1, 1, N, N_ess, 1, None,
+        np.ascontiguousarray(y_4f[3]).ctypes.data_as(C_F32P), np.ascontiguousarray(s2_4[3]).ctypes.data_as(C_F32P),
+        codec.d_scale.ctypes.data_as(C_F32P), codec.band_id.ctypes.data_as(C_U8P),
+        codec.mid_bits_band.ctypes.data_as(C_U8P), codec.max_bkt_band.ctypes.data_as(C_U8P),
+        codec.log_prior_bands.ctypes.data_as(C_F32P), bes.ctypes.data_as(C_I32P), bnb.ctypes.data_as(C_I32P),
+        cw_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        0, None, None, 1,
+        io_nc.ctypes.data_as(C_U8P), None,
+        s0_nc.ctypes.data_as(C_I32P), s1_nc.ctypes.data_as(C_I32P),
+        ee_nc.ctypes.data_as(C_I32P), cm_nc.ctypes.data_as(C_I32P), co_nc.ctypes.data_as(C_I32P),
+    )
+    assert np.array_equal(io_4[3], io_nc[0]), "Failed Chase-1 did not cleanly roll back info_bits_out!"
+    print(
+        f"  [PASS] In-Thread mlc_decode_cws_full_batch Chase-1 + Rollback: "
+        f"clean={cm_4[0]}, 1-slip={cm_4[1]}, 2-slip={cm_4[2]}, 3-slip={cm_4[3]} (exact rollback & hard_slice x_hat verified)."
+    )
+
 
 # =============================================================================
 # [5/5] ASan + UBSan (+ TSan) Compile & Zero-Error Native C Smoke Test
@@ -1469,12 +1707,105 @@ int main(void) {
     }
     assert(mlc_ldpc_decode_sp_batch(0, n_cw, llr_b, b0_h, st0, 20, 1.0f, 8) == n_cw);
 
+    // 3. Full M_CW=9216 AND M_CW=16384 8-thread mlc_encode_cws_batch + mlc_decode_cws_full_batch
+    //    (exercising skip_mask freezing, PRBS+CRC32 crc_mode=1, in-thread Chase-1 + rollback, x_hat, NaN/Inf)
+    const int geoms[2][6] = {
+        {16, 16, 288, 4,  92,  96}, // M_CW = 9,216  (36 ESS blocks)
+        {16, 16, 512, 4, 124, 128}, // M_CW = 16,384 (64 ESS blocks)
+    };
+    for (int g = 0; g < 2; g++) {
+        int mb0 = geoms[g][0], kb0 = geoms[g][1], z0 = geoms[g][2];
+        int mb1 = geoms[g][3], kb1 = geoms[g][4], z1 = geoms[g][5];
+        int N_g = (mb0 + kb0) * z0;
+        int K0_g = kb0 * z0, K1_g = kb1 * z1;
+        int n_blks_g = N_g / 256;
+
+        int32_t *Hg0 = (int32_t *)malloc((size_t)(mb0 * kb0) * sizeof(int32_t));
+        int32_t *Hg1 = (int32_t *)malloc((size_t)(mb1 * kb1) * sizeof(int32_t));
+        for (int i = 0; i < mb0 * kb0; i++) Hg0[i] = -1;
+        for (int c = 0; c < kb0; c++) {
+            Hg0[((c) % mb0) * kb0 + c] = (c * 17 + 3) % z0;
+            Hg0[((c + 5) % mb0) * kb0 + c] = (c * 29 + 7) % z0;
+            Hg0[((c + 11) % mb0) * kb0 + c] = (c * 43 + 11) % z0;
+        }
+        for (int i = 0; i < mb1 * kb1; i++) Hg1[i] = -1;
+        for (int c = 0; c < kb1; c++) {
+            Hg1[((c) & 3) * kb1 + c] = (c * 3 + 1) % z1;
+            Hg1[((c + 1) & 3) * kb1 + c] = (c * 7 + 5) % z1;
+            Hg1[((c + 2) & 3) * kb1 + c] = (c * 11 + 9) % z1;
+        }
+        assert(mlc_ldpc_init(4 + 2 * g, mb0, kb0, z0, Hg0) == 0);
+        assert(mlc_ldpc_init(5 + 2 * g, mb1, kb1, z1, Hg1) == 0);
+        free(Hg0); free(Hg1);
+
+        int n_cws_g = 12;
+        int cw_k_g = K0_g + K1_g + n_blks_g * k1 + N_g * 7;
+        int cw_bytes_g = cw_k_g / 8;
+        uint8_t *bid_g = (uint8_t *)calloc((size_t)N_g, 1);
+        float *dsc_g = (float *)malloc((size_t)N_g * sizeof(float));
+        for (int i = 0; i < N_g; i++) dsc_g[i] = 1.0f / 2048.0f;
+        uint8_t mid_g[1] = {6};
+        uint8_t mbkt_g[1] = {(uint8_t)ess_get_max_bkt(1)};
+        int32_t bes_g[1] = {1};
+        int32_t bnb_g[1] = {n_blks_g};
+
+        uint8_t *info_g = (uint8_t *)calloc((size_t)(n_cws_g * cw_k_g), 1);
+        uint8_t *prbs_g = (uint8_t *)malloc((size_t)(n_cws_g * cw_bytes_g));
+        uint8_t *raw_g  = (uint8_t *)malloc((size_t)cw_bytes_g);
+        uint8_t *crcm_g = (uint8_t *)malloc((size_t)n_cws_g);
+        uint8_t *skip_g = (uint8_t *)calloc((size_t)n_cws_g, 1);
+        for (int c = 0; c < n_cws_g; c++) {
+            crcm_g[c] = 1;
+            for (int bi = 0; bi < cw_bytes_g - 4; bi++) raw_g[bi] = (uint8_t)((c * 31 + bi * 17 + g) & 0xFF);
+            uint32_t crc = mlc_crc32(raw_g, cw_bytes_g - 4);
+            raw_g[cw_bytes_g - 4] = (uint8_t)(crc >> 24);
+            raw_g[cw_bytes_g - 3] = (uint8_t)(crc >> 16);
+            raw_g[cw_bytes_g - 2] = (uint8_t)(crc >> 8);
+            raw_g[cw_bytes_g - 1] = (uint8_t)(crc & 0xFFu);
+            for (int bi = 0; bi < cw_bytes_g; bi++) {
+                uint8_t m = (uint8_t)((c * 13 + bi * 29 + 7) & 0xFF);
+                prbs_g[c * cw_bytes_g + bi] = m;
+                uint8_t scr = raw_g[bi] ^ m;
+                uint8_t *dst = info_g + (size_t)c * (size_t)cw_k_g + ((size_t)bi << 3);
+                for (int b = 0; b < 8; b++) dst[b] = (uint8_t)((scr >> (7 - b)) & 1u);
+            }
+        }
+        float *x_g   = (float *)malloc((size_t)(n_cws_g * N_g) * sizeof(float));
+        float *s2_g  = (float *)malloc((size_t)(n_cws_g * N_g) * sizeof(float));
+        float *xh_g  = (float *)malloc((size_t)(n_cws_g * N_g) * sizeof(float));
+        uint8_t *io_g = (uint8_t *)calloc((size_t)(n_cws_g * cw_k_g), 1);
+        int32_t st0_g[12], st1_g[12], ee_g[12], cm_g[12], co_g[12];
+
+        assert(mlc_encode_cws_batch(4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1,
+                                    dsc_g, bid_g, mid_g, bes_g, bnb_g, cw_k_g, info_g, 8, x_g) == n_cws_g);
+        for (int i = 0; i < n_cws_g * N_g; i++) s2_g[i] = (0.55f / 2048.0f) * (0.55f / 2048.0f);
+        // CW 0 frozen; CW 1 gets 1-sym Stage-2 slip; CW 11 gets NaN/Inf torture
+        skip_g[0] = 1; st0_g[0] = 777;
+        x_g[1 * N_g + 500] += 4.20f / 2048.0f;
+        x_g[11 * N_g + 0] = NAN;
+        x_g[11 * N_g + 1] = INFINITY;
+
+        int32_t ok_g = mlc_decode_cws_full_batch(
+            4 + 2 * g, 5 + 2 * g, n_cws_g, N_g, 256, 1, skip_g,
+            x_g, s2_g, dsc_g, bid_g, mid_g, mbkt_g, lp, bes_g, bnb_g, cw_k_g,
+            40, 1.0f, 40, 0.80f, 1, crcm_g, prbs_g, 8,
+            io_g, xh_g, st0_g, st1_g, ee_g, cm_g, co_g
+        );
+        assert(st0_g[0] == 777); // frozen CW untouched!
+        assert(ok_g >= 10 && co_g[1] == 1 && cm_g[1] == 1 && co_g[2] == 1 && cm_g[2] == 0);
+        assert(memcmp(io_g + (size_t)1 * (size_t)cw_k_g, info_g + (size_t)1 * (size_t)cw_k_g, (size_t)(cw_bytes_g * 8)) == 0);
+        assert(memcmp(io_g + (size_t)2 * (size_t)cw_k_g, info_g + (size_t)2 * (size_t)cw_k_g, (size_t)(cw_bytes_g * 8)) == 0);
+
+        free(bid_g); free(dsc_g); free(info_g); free(prbs_g); free(raw_g);
+        free(crcm_g); free(skip_g); free(x_g); free(s2_g); free(xh_g); free(io_g);
+    }
+
     free(llr_b); free(y_batch); free(s2_batch);
     free(b0_h); free(b1_h); free(ea_h); free(mv_h); free(sg_h); free(qu_h);
     free(pl_in); free(pl_out);
     free(b0_tx); free(b1_tx); free(ea_tx); free(mv_tx); free(sg_tx); free(ai_tx); free(x_tx);
     ess_free(0); ess_free(1); ess_free(2);
-    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d)\n", passed, n_cw, sm);
+    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d, M_CW=9216+16384_8T_OK)\n", passed, n_cw, sm);
     return 0;
 }
 """

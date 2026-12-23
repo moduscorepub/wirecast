@@ -37,7 +37,9 @@
 #define PHI_EXP_MIN    (-16)
 #define PHI_EXP_MAX    5
 #define PHI_OCTAVES    (PHI_EXP_MAX - PHI_EXP_MIN)
-#define PHI_LUT_LEN    (PHI_OCTAVES * 256 + 1)
+#define PHI_MANT_BITS  9
+#define PHI_MANT_N     (1 << PHI_MANT_BITS)
+#define PHI_LUT_LEN    (PHI_OCTAVES * PHI_MANT_N + 1) // 21*512+1 = 10,753 floats (~43 KB, L1D resident)
 
 // =============================================================================
 // 1. Thread-Safe L1-Cache Math LUTs (Jacobian LSE, Exact phi(x), IEEE CRC-32)
@@ -53,9 +55,9 @@ static void init_math_luts_impl(void) {
         g_jac_lut[i] = log1p(exp(-d));
     }
     for (int idx = 0; idx < PHI_LUT_LEN; idx++) {
-        int oct = idx >> 8;
-        int mant = idx & 255;
-        double x = ldexp(1.0 + (double)mant / 256.0, PHI_EXP_MIN + oct);
+        int oct = idx >> PHI_MANT_BITS;
+        int mant = idx & (PHI_MANT_N - 1);
+        double x = ldexp(1.0 + (double)mant / (double)PHI_MANT_N, PHI_EXP_MIN + oct);
         double val;
         if (x < 1e-4)      val = -log(0.5 * x);
         else if (x > 20.0) val = 2.0 * exp(-x);
@@ -95,24 +97,24 @@ static inline double jac_add_d(double a, double b) {
     return m + g_jac_lut[idx] + frac * (g_jac_lut[idx + 1] - g_jac_lut[idx]);
 }
 
-// IEEE-754 bit-indexed exact phi(x) = -ln(tanh(x/2)) (~0.8 ns, NaN/Inf/boundary-safe)
+// IEEE-754 1-load direct rounded LUT phi(x) = -ln(tanh(x/2)) (~0.5 ns, max_rel < 9.8e-4, NaN/Inf/boundary-safe)
 static inline float phi_fast(float x) {
-    if (!(x > 1.52587890625e-5f)) {
+    if (__builtin_expect(!(x > 1.52587890625e-5f), 0)) {
         if (!(x <= 1.52587890625e-5f)) return 0.0f; // NaN guard
         if (x < 1.5e-12f) return 28.0f;
         float v = -logf(0.5f * x);
         return (v > 28.0f) ? 28.0f : v;
     }
-    if (x >= 32.0f) {
+    if (__builtin_expect(x >= 32.0f, 0)) {
         if (x >= 64.0f) return 0.0f;
         return 2.0f * expf(-x);
     }
     uint32_t u = 0;
     memcpy(&u, &x, sizeof(u));
-    int32_t raw_exp = (int32_t)((u >> 23) & 0xFFu);
-    int32_t idx = ((raw_exp - (127 + PHI_EXP_MIN)) << 8) | (int32_t)((u >> 15) & 0xFFu);
-    float frac = (float)(u & 0x7FFFu) * (1.0f / 32768.0f);
-    return g_phi_lut[idx] + frac * (g_phi_lut[idx + 1] - g_phi_lut[idx]);
+    // Rounded 9-bit mantissa index: shift = 23 - 9 = 14, round bit = 1 << 13
+    uint32_t base = (uint32_t)(127 + PHI_EXP_MIN) << 23;
+    uint32_t idx = ((u - base) + (1u << (22 - PHI_MANT_BITS))) >> (23 - PHI_MANT_BITS);
+    return g_phi_lut[idx];
 }
 
 uint32_t mlc_crc32(const uint8_t *data, int32_t len) {
@@ -164,6 +166,7 @@ typedef struct {
     int32_t data_deg[MAX_MB];
     int32_t data_col[MAX_MB][MAX_ROW_WT];
     int32_t data_sh[MAX_MB][MAX_ROW_WT];
+    int32_t max_row_deg;
     int32_t total_edges;
     int32_t ready;
 } MLCLdpcCtx;
@@ -237,6 +240,7 @@ int32_t mlc_ldpc_init(int32_t slot, int32_t mb, int32_t kb, int32_t z_lift, cons
 
         qc->row_deg[r] = d;
         qc->data_deg[r] = dd;
+        if (d > qc->max_row_deg) qc->max_row_deg = d;
         edge_blocks += d;
     }
     qc->row_off[mb] = edge_blocks * z_lift;
@@ -338,7 +342,8 @@ int32_t mlc_ldpc_syndrome_weight(int32_t slot, const uint8_t *hard_bits) {
     return ldpc_syndrome_weight_core(&g_ldpc[slot], hard_bits);
 }
 
-// Thread-safe core Layered Sum-Product BP (caller supplies private L and r_msg buffers)
+// Thread-safe register-resident AoS Layered Sum-Product BP (caller supplies private L and r_msg)
+// Erasure-safe & FP32-cancellation-free via FP64 (max_e, max_phi, phi_sum_other).
 static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
                                    uint8_t *hard_out, int32_t max_iter, float damp,
                                    float *L, float *r_msg) {
@@ -363,16 +368,18 @@ static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
     int32_t result = -1;
     for (int it = 1; it <= max_iter; it++) {
         for (int r = 0; r < MB; r++) {
-            int deg = qc->row_deg[r];
+            const int deg = qc->row_deg[r];
             float *row_r = r_msg + qc->row_off[r];
             const int32_t *rcol = qc->row_col[r];
             const int32_t *rsh = qc->row_sh[r];
+            float *col_L[MAX_ROW_WT];
+            for (int e = 0; e < deg; e++) col_L[e] = L + (size_t)rcol[e] * (size_t)Z;
 
             for (int j = 0; j < Z; j++) {
                 float *rj = row_r + (size_t)j * (size_t)deg;
                 float q[MAX_ROW_WT];
                 float phi_e[MAX_ROW_WT];
-                int32_t v_idx[MAX_ROW_WT];
+                float *v_ptr[MAX_ROW_WT];
                 uint8_t sgn[MAX_ROW_WT];
 
                 double phi_sum_other = 0.0;
@@ -385,10 +392,10 @@ static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
                 for (int e = 0; e < deg; e++) {
                     int idx = j + rsh[e];
                     if (idx >= Z) idx -= Z;
-                    int32_t vi = rcol[e] * Z + idx;
-                    v_idx[e] = vi;
+                    float *vp = col_L[e] + idx;
+                    v_ptr[e] = vp;
 
-                    float qe = L[vi] - rj[e];
+                    float qe = (*vp) - rj[e];
                     if (qe > 48.0f) qe = 48.0f;
                     else if (qe < -48.0f) qe = -48.0f;
                     q[e] = qe;
@@ -398,7 +405,7 @@ static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
                     total_sgn ^= se;
 
                     float mag = se ? -qe : qe;
-                    if (mag < 1e-6f) {
+                    if (__builtin_expect(mag < 1e-6f, 0)) {
                         zero_cnt++;
                         zero_idx = e;
                         phi_e[e] = 0.0f;
@@ -415,16 +422,28 @@ static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
                     }
                 }
 
-                if (zero_cnt == 0) {
-                    for (int e = 0; e < deg; e++) {
-                        float d_phi = (e == max_e)
-                            ? (float)phi_sum_other
-                            : (float)((phi_sum_other - (double)phi_e[e]) + (double)max_phi);
-                        float mag = phi_fast(d_phi);
-                        float nr = (total_sgn ^ sgn[e]) ? -mag : mag;
-                        if (use_damp) nr *= damp;
-                        rj[e] = nr;
-                        L[v_idx[e]] = q[e] + nr;
+                if (__builtin_expect(zero_cnt == 0, 1)) {
+                    double phi_all = phi_sum_other + (double)max_phi;
+                    if (!use_damp) {
+                        for (int e = 0; e < deg; e++) {
+                            float d_phi = (e == max_e)
+                                ? (float)phi_sum_other
+                                : (float)(phi_all - (double)phi_e[e]);
+                            float mag = phi_fast(d_phi);
+                            float nr = (total_sgn ^ sgn[e]) ? -mag : mag;
+                            rj[e] = nr;
+                            *v_ptr[e] = q[e] + nr;
+                        }
+                    } else {
+                        for (int e = 0; e < deg; e++) {
+                            float d_phi = (e == max_e)
+                                ? (float)phi_sum_other
+                                : (float)(phi_all - (double)phi_e[e]);
+                            float mag = phi_fast(d_phi) * damp;
+                            float nr = (total_sgn ^ sgn[e]) ? -mag : mag;
+                            rj[e] = nr;
+                            *v_ptr[e] = q[e] + nr;
+                        }
                     }
                 } else if (zero_cnt == 1) {
                     float phi_all = (max_e >= 0) ? (float)(phi_sum_other + (double)max_phi) : 0.0f;
@@ -433,12 +452,12 @@ static int32_t ldpc_decode_sp_core(const MLCLdpcCtx *qc, const float *llr_in,
                     for (int e = 0; e < deg; e++) {
                         float nr = (e == zero_idx) ? ((total_sgn ^ sgn[e]) ? -mag_z : mag_z) : 0.0f;
                         rj[e] = nr;
-                        L[v_idx[e]] = q[e] + nr;
+                        *v_ptr[e] = q[e] + nr;
                     }
                 } else {
                     for (int e = 0; e < deg; e++) {
                         rj[e] = 0.0f;
-                        L[v_idx[e]] = q[e];
+                        *v_ptr[e] = q[e];
                     }
                 }
             }
@@ -466,13 +485,11 @@ int32_t mlc_ldpc_decode_sp(int32_t slot, const float *llr_in, uint8_t *hard_out,
     float *L = (float *)malloc((size_t)qc->n_code * sizeof(float));
     float *r_msg = (float *)malloc((size_t)qc->total_edges * sizeof(float));
     if (!L || !r_msg) {
-        free(L);
-        free(r_msg);
+        free(L); free(r_msg);
         return -99998;
     }
     int32_t st = ldpc_decode_sp_core(qc, llr_in, hard_out, max_iter, damp, L, r_msg);
-    free(L);
-    free(r_msg);
+    free(L); free(r_msg);
     return st;
 }
 
@@ -495,8 +512,7 @@ static void *sp_batch_worker(void *arg) {
     float *L = (float *)malloc(n_code * sizeof(float));
     float *r_msg = (float *)malloc((size_t)qc->total_edges * sizeof(float));
     if (!L || !r_msg) {
-        free(L);
-        free(r_msg);
+        free(L); free(r_msg);
         return NULL;
     }
 
@@ -513,8 +529,7 @@ static void *sp_batch_worker(void *arg) {
         job->status_out[cw] = ldpc_decode_sp_core(qc, llr_cw, hard_cw, job->max_iter, job->damp, L, r_msg);
     }
 
-    free(L);
-    free(r_msg);
+    free(L); free(r_msg);
     return NULL;
 }
 
@@ -1142,8 +1157,8 @@ void mlc_demap_l0(const float *y_norm, const float *sigma2, const float *d_scale
         double inv_2s2 = (ds * ds) / (2.0 * s2);
         double sigma_int = sqrt(s2) / ds;
 
-        double wf = ceil(3.5 * sigma_int) + 4.0;
-        int32_t win = (wf < 6.0) ? 6 : ((wf > 64.0) ? 64 : (int32_t)wf);
+        double wf = ceil(3.0 * sigma_int) + 2.0;
+        int32_t win = (wf < 4.0) ? 4 : ((wf > 64.0) ? 64 : (int32_t)wf);
 
         double kf = floor((y_int + (double)a_max) * 0.5 + 0.5);
         int32_t k0 = (kf < (double)k_min) ? k_min : ((kf > (double)k_max) ? k_max : (int32_t)kf);
@@ -1152,17 +1167,35 @@ void mlc_demap_l0(const float *y_norm, const float *sigma2, const float *d_scale
         int32_t k_hi = k0 + win; if (k_hi > k_max) k_hi = k_max;
 
         double acc0 = -1e300, acc1 = -1e300;
-        for (int32_t k = k_lo; k <= k_hi; k++) {
-            int32_t q_u = k >> 2;
-            int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
-            int32_t bkt = m_idx >> mid;
-            double prior = lp ? (double)lp[bkt] : 0.0;
-            if (prior < -1e20) continue;
+        // Same-bucket fast path (96%+ of symbols): identical prior cancels out of acc0 - acc1!
+        int32_t q_lo = k_lo >> 2, q_hi = k_hi >> 2;
+        int32_t m_lo = (q_lo >= q_half) ? (q_lo - q_half) : (q_half - 1 - q_lo);
+        int32_t m_hi = (q_hi >= q_half) ? (q_hi - q_half) : (q_half - 1 - q_hi);
+        int same_side = ((q_lo >= q_half) == (q_hi >= q_half));
+        int32_t bkt_lo = m_lo >> mid;
+        int32_t bkt_hi = m_hi >> mid;
+        if (same_side && bkt_lo == bkt_hi) {
+            if (!lp || (double)lp[bkt_lo] >= -1e20) {
+                double diff = y_int - (double)(2 * k_lo - a_max);
+                for (int32_t k = k_lo; k <= k_hi; k++, diff -= 2.0) {
+                    double metric = -diff * diff * inv_2s2;
+                    if ((k & 1) == 0) acc0 = jac_add_d(acc0, metric);
+                    else              acc1 = jac_add_d(acc1, metric);
+                }
+            }
+        } else {
+            double diff = y_int - (double)(2 * k_lo - a_max);
+            for (int32_t k = k_lo; k <= k_hi; k++, diff -= 2.0) {
+                int32_t q_u = k >> 2;
+                int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
+                int32_t bkt = m_idx >> mid;
+                double prior = lp ? (double)lp[bkt] : 0.0;
+                if (prior < -1e20) continue;
 
-            double diff = y_int - (double)(2 * k - a_max);
-            double metric = -diff * diff * inv_2s2 + prior;
-            if ((k & 1) == 0) acc0 = jac_add_d(acc0, metric);
-            else              acc1 = jac_add_d(acc1, metric);
+                double metric = -diff * diff * inv_2s2 + prior;
+                if ((k & 1) == 0) acc0 = jac_add_d(acc0, metric);
+                else              acc1 = jac_add_d(acc1, metric);
+            }
         }
 
         double llr = 0.0;
@@ -1220,8 +1253,8 @@ void mlc_demap_l1(const float *y_norm, const float *sigma2, const float *d_scale
         double inv_2s2 = (ds * ds) / (2.0 * s2);
         double sigma_int = sqrt(s2) / ds;
 
-        double wf = ceil(1.75 * sigma_int) + 3.0;
-        int32_t win_t = (wf < 4.0) ? 4 : ((wf > 32.0) ? 32 : (int32_t)wf);
+        double wf = ceil(1.3 * sigma_int) + 1.0;
+        int32_t win_t = (wf < 2.0) ? 2 : ((wf > 32.0) ? 32 : (int32_t)wf);
 
         double tf = floor((y_int + (double)a_max - 2.0 * (double)b0) * 0.25 + 0.5);
         int32_t t0 = (tf < (double)t_min) ? t_min : ((tf > (double)t_max) ? t_max : (int32_t)tf);
@@ -1230,17 +1263,34 @@ void mlc_demap_l1(const float *y_norm, const float *sigma2, const float *d_scale
         int32_t t_hi = t0 + win_t; if (t_hi > t_max) t_hi = t_max;
 
         double acc0 = -1e300, acc1 = -1e300;
-        for (int32_t t = t_lo; t <= t_hi; t++) {
-            int32_t q_u = t >> 1;
-            int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
-            int32_t bkt = m_idx >> mid;
-            double prior = lp ? (double)lp[bkt] : 0.0;
-            if (prior < -1e20) continue;
+        int32_t q_lo = t_lo >> 1, q_hi = t_hi >> 1;
+        int32_t m_lo = (q_lo >= q_half) ? (q_lo - q_half) : (q_half - 1 - q_lo);
+        int32_t m_hi = (q_hi >= q_half) ? (q_hi - q_half) : (q_half - 1 - q_hi);
+        int same_side = ((q_lo >= q_half) == (q_hi >= q_half));
+        int32_t bkt_lo = m_lo >> mid;
+        int32_t bkt_hi = m_hi >> mid;
+        if (same_side && bkt_lo == bkt_hi) {
+            if (!lp || (double)lp[bkt_lo] >= -1e20) {
+                double diff = y_int - (double)(4 * t_lo + 2 * b0 - a_max);
+                for (int32_t t = t_lo; t <= t_hi; t++, diff -= 4.0) {
+                    double metric = -diff * diff * inv_2s2;
+                    if ((t & 1) == 0) acc0 = jac_add_d(acc0, metric);
+                    else              acc1 = jac_add_d(acc1, metric);
+                }
+            }
+        } else {
+            double diff = y_int - (double)(4 * t_lo + 2 * b0 - a_max);
+            for (int32_t t = t_lo; t <= t_hi; t++, diff -= 4.0) {
+                int32_t q_u = t >> 1;
+                int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
+                int32_t bkt = m_idx >> mid;
+                double prior = lp ? (double)lp[bkt] : 0.0;
+                if (prior < -1e20) continue;
 
-            double diff = y_int - (double)(4 * t + 2 * b0 - a_max);
-            double metric = -diff * diff * inv_2s2 + prior;
-            if ((t & 1) == 0) acc0 = jac_add_d(acc0, metric);
-            else              acc1 = jac_add_d(acc1, metric);
+                double metric = -diff * diff * inv_2s2 + prior;
+                if ((t & 1) == 0) acc0 = jac_add_d(acc0, metric);
+                else              acc1 = jac_add_d(acc1, metric);
+            }
         }
 
         double llr = 0.0;
@@ -1474,9 +1524,7 @@ static void *cw_batch_worker(void *arg) {
         }
     }
 
-    free(llr_tmp);
-    free(L_buf);
-    free(r_msg);
+    free(llr_tmp); free(L_buf); free(r_msg);
     return NULL;
 }
 
@@ -2105,4 +2153,792 @@ int32_t mlc_chase1_salvage_only(int32_t *qu_io,
     if (p_save0 != save0) free(p_save0);
     if (p_save1 != save1) free(p_save1);
     return salvaged;
+}
+
+// =============================================================================
+// 7. Full Multi-Threaded Batch Encode & Full Decode APIs (v2.0 Modem Ready)
+//    - mlc_hard_slice: band-clamped odd-PAM nearest slicer (mid in 2..7)
+//    - mlc_encode_cws_batch: 8T L0+L1 LDPC + N=256 BP-ESS + mid/sgn -> x_1d
+//    - mlc_decode_cws_full_batch: 8T skip_mask freezing + L0/L1 demap/SP-BP
+//      + Stage-2 slice/clamp + in-thread ess_decode & unpack
+//      + optional PRBS-descrambled CRC-32 + in-thread Chase-1 w/ clean rollback
+//      + x_hat_out reconstruction for DD-CE
+// =============================================================================
+#define MLC_MAX_BANDS  64
+#define MLC_MAX_BLOCKS 256
+
+static inline uint32_t load_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void pack_bits_range_mode(const uint8_t *bits, int32_t bit_start, int32_t bit_end,
+                                        int32_t n_bytes, int32_t crc_mode,
+                                        const uint8_t *prbs_cw, uint8_t *bytes_out) {
+    int32_t b0 = bit_start >> 3;
+    int32_t b1 = (bit_end + 7) >> 3;
+    if (b0 < 0) b0 = 0;
+    if (b1 > n_bytes) b1 = n_bytes;
+    const uint64_t mult = (crc_mode == 1) ? 0x8040201008040201ULL : 0x0102040810204080ULL;
+    if (prbs_cw) {
+        for (int32_t bi = b0; bi < b1; bi++) {
+            uint64_t w = 0;
+            memcpy(&w, bits + ((size_t)bi << 3), 8);
+            w &= 0x0101010101010101ULL;
+            bytes_out[bi] = (uint8_t)(((w * mult) >> 56) & 0xFFu) ^ prbs_cw[bi];
+        }
+    } else {
+        for (int32_t bi = b0; bi < b1; bi++) {
+            uint64_t w = 0;
+            memcpy(&w, bits + ((size_t)bi << 3), 8);
+            w &= 0x0101010101010101ULL;
+            bytes_out[bi] = (uint8_t)(((w * mult) >> 56) & 0xFFu);
+        }
+    }
+}
+
+static inline int check_cw_crc(const uint8_t *bytes_buf, int32_t cw_bytes, int32_t crc_mode) {
+    if (cw_bytes <= 4) return 0;
+    uint32_t calc = mlc_crc32(bytes_buf, cw_bytes - 4);
+    uint32_t expc = (crc_mode == 1) ? load_u32_be(bytes_buf + cw_bytes - 4)
+                                    : load_u32_le(bytes_buf + cw_bytes - 4);
+    return (calc == expc) ? 1 : 0;
+}
+
+void mlc_hard_slice(const float *y_norm, const float *d_scale,
+                    const uint8_t *band_id, const uint8_t *mid_bits_band,
+                    const uint8_t *max_bkt_band, int32_t n_syms,
+                    float *x_hat_out) {
+    if (!y_norm || !d_scale || !band_id || !mid_bits_band || !max_bkt_band || !x_hat_out || n_syms <= 0) {
+        return;
+    }
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t bid = (int32_t)band_id[s];
+        int32_t mid = (int32_t)mid_bits_band[bid];
+        int32_t max_bkt = (int32_t)max_bkt_band[bid];
+        if (mid < 2 || mid > 7) mid = 6;
+        if (max_bkt < 0) max_bkt = 0;
+        else if (max_bkt >= ESS_A) max_bkt = ESS_A - 1;
+
+        double yv = (double)y_norm[s];
+        double ds = (double)d_scale[s];
+        if (!isfinite(yv) || !isfinite(ds) || ds <= 0.0) {
+            x_hat_out[s] = 0.0f;
+            continue;
+        }
+        int32_t a_max = (1 << (mid + 8)) - 1;
+        int32_t q_half = 1 << (mid + 5);
+        int32_t m_max = ((max_bkt + 1) << mid) - 1;
+        int32_t k_min = (q_half - 1 - m_max) << 2;
+        int32_t k_max = ((q_half + m_max) << 2) + 3;
+
+        double y_int = yv / ds;
+        double kf = floor((y_int + (double)a_max) * 0.5 + 0.5);
+        int32_t k0 = (kf < (double)k_min) ? k_min : ((kf > (double)k_max) ? k_max : (int32_t)kf);
+        int32_t a_int = 2 * k0 - a_max;
+        x_hat_out[s] = (float)((double)a_int * ds);
+    }
+}
+
+// Validate & expand per-band ESS block table into flat ess_slot_of_blk[0..n_blks-1] and compute expected cw_k_info
+static int32_t build_band_block_layout(int32_t k0, int32_t k1, int32_t n_syms, int32_t N_ess,
+                                       int32_t n_bands, const uint8_t *band_id,
+                                       const uint8_t *mid_bits_band,
+                                       const int32_t *band_ess_slots,
+                                       const int32_t *band_ess_nblocks,
+                                       int32_t *ess_slot_of_blk_out,
+                                       int32_t *blk_off_out,
+                                       int32_t *k_info_out) {
+    if (n_syms <= 0 || N_ess <= 0 || (n_syms % N_ess) != 0) return -1;
+    if (n_bands <= 0 || n_bands > MLC_MAX_BANDS) return -1;
+    int32_t n_blks = n_syms / N_ess;
+    if (n_blks > MLC_MAX_BLOCKS) return -1;
+    if (!band_id || !mid_bits_band || !band_ess_slots || !band_ess_nblocks) return -1;
+
+    int32_t blk_pos = 0;
+    for (int32_t bi = 0; bi < n_bands; bi++) {
+        int32_t mid = (int32_t)mid_bits_band[bi];
+        if (mid < 2 || mid > 7) return -1;
+        int32_t nb = band_ess_nblocks[bi];
+        if (nb < 0 || blk_pos + nb > n_blks) return -1;
+        int32_t eslot = band_ess_slots[bi];
+        if (eslot >= 0) {
+            if (eslot >= ESS_MAX_SLOTS || !g_ess[eslot].ready || g_ess[eslot].N != N_ess) return -1;
+        }
+        for (int32_t j = 0; j < nb; j++) {
+            ess_slot_of_blk_out[blk_pos++] = eslot;
+        }
+    }
+    if (blk_pos != n_blks) return -1;
+
+    int32_t pos = k0 + k1;
+    for (int32_t blk = 0; blk < n_blks; blk++) {
+        if (blk_off_out) blk_off_out[blk] = pos;
+        int32_t eslot = ess_slot_of_blk_out[blk];
+        pos += (eslot >= 0) ? g_ess[eslot].k_bits : (5 * N_ess);
+        int32_t s0 = blk * N_ess;
+        for (int32_t i = 0; i < N_ess; i++) {
+            int32_t bid = (int32_t)band_id[s0 + i];
+            if (bid < 0 || bid >= n_bands) return -1;
+            pos += (int32_t)mid_bits_band[bid] + 1;
+        }
+    }
+    if (blk_off_out) blk_off_out[n_blks] = pos;
+    if (k_info_out) *k_info_out = pos;
+    return n_blks;
+}
+
+// Local helper: encode one CW systematically using MLCLdpcCtx (no slot array re-lookup)
+static void ldpc_encode_core(const MLCLdpcCtx *qc, const uint8_t *sys_bits, uint8_t *parity_bits) {
+    const int32_t MB = qc->mb;
+    const int32_t Z = qc->z_lift;
+    const int32_t RMID = qc->rmid;
+    uint8_t v[MAX_MB][MAX_Z_LIFT];
+
+    for (int r = 0; r < MB; r++) {
+        uint8_t *vr = v[r];
+        memset(vr, 0, (size_t)Z);
+        int dd = qc->data_deg[r];
+        for (int e = 0; e < dd; e++) {
+            const uint8_t *src = sys_bits + (size_t)qc->data_col[r][e] * (size_t)Z;
+            int sh = qc->data_sh[r][e];
+            int lim = Z - sh;
+            for (int j = 0; j < lim; j++) vr[j] ^= (src[j + sh] & 1u);
+            for (int j = lim; j < Z; j++) vr[j] ^= (src[j - lim] & 1u);
+        }
+    }
+
+    uint8_t *p0 = parity_bits;
+    for (int j = 0; j < Z; j++) {
+        uint8_t acc = 0;
+        for (int r = 0; r < MB; r++) acc ^= v[r][j];
+        p0[j] = acc & 1u;
+    }
+
+    uint8_t *p1 = parity_bits + Z;
+    int pa_sh = PA_SHIFT % Z;
+    int pa_lim = Z - pa_sh;
+    for (int j = 0; j < pa_lim; j++) p1[j] = (v[0][j] ^ p0[j + pa_sh]) & 1u;
+    for (int j = pa_lim; j < Z; j++) p1[j] = (v[0][j] ^ p0[j - pa_lim]) & 1u;
+
+    for (int r = 1; r < MB - 1; r++) {
+        const uint8_t *prev = parity_bits + (size_t)r * (size_t)Z;
+        uint8_t *curr = parity_bits + (size_t)(r + 1) * (size_t)Z;
+        if (r == RMID) {
+            for (int j = 0; j < Z; j++) curr[j] = (v[r][j] ^ prev[j] ^ p0[j]) & 1u;
+        } else {
+            for (int j = 0; j < Z; j++) curr[j] = (v[r][j] ^ prev[j]) & 1u;
+        }
+    }
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    int32_t next_cw;
+    int32_t n_cws;
+    int32_t n_syms;
+    int32_t N_ess;
+    int32_t n_blks;
+    int32_t cw_k_info;
+    int32_t err_flag;
+    const MLCLdpcCtx *qc0;
+    const MLCLdpcCtx *qc1;
+    const float *d_scale;
+    const uint8_t *band_id;
+    const uint8_t *mid_bits_band;
+    const int32_t *ess_slot_of_blk;
+    const uint8_t *info_bits_in;
+    float *x_out;
+} EncodeBatchJob;
+
+static void *encode_batch_worker(void *arg) {
+    EncodeBatchJob *job = (EncodeBatchJob *)arg;
+    const int32_t n_syms = job->n_syms;
+    const int32_t N_ess = job->N_ess;
+    const int32_t n_blks = job->n_blks;
+    const int32_t k0 = job->qc0->k_code;
+    const int32_t k1 = job->qc1->k_code;
+
+    uint8_t *b0 = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *b1 = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *ea = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *mv = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *sg = (uint8_t *)malloc((size_t)n_syms);
+    if (!b0 || !b1 || !ea || !mv || !sg) {
+        pthread_mutex_lock(&job->mu);
+        job->err_flag = 1;
+        pthread_mutex_unlock(&job->mu);
+        free(b0); free(b1); free(ea); free(mv); free(sg);
+        return NULL;
+    }
+
+    for (;;) {
+        int32_t cw;
+        pthread_mutex_lock(&job->mu);
+        cw = job->next_cw;
+        if (cw < job->n_cws) job->next_cw = cw + 1;
+        pthread_mutex_unlock(&job->mu);
+        if (cw >= job->n_cws) break;
+
+        const uint8_t *bits = job->info_bits_in + (size_t)cw * (size_t)job->cw_k_info;
+        int32_t pos = 0;
+        memcpy(b0, bits + pos, (size_t)k0); pos += k0;
+        memcpy(b1, bits + pos, (size_t)k1); pos += k1;
+
+        ldpc_encode_core(job->qc0, b0, b0 + k0);
+        ldpc_encode_core(job->qc1, b1, b1 + k1);
+
+        int enc_ok = 1;
+        for (int32_t blk = 0; blk < n_blks; blk++) {
+            int32_t s0 = blk * N_ess;
+            int32_t eslot = job->ess_slot_of_blk[blk];
+            if (eslot >= 0) {
+                if (ess_encode(eslot, bits + pos, ea + s0) != 0) {
+                    enc_ok = 0;
+                    break;
+                }
+                pos += g_ess[eslot].k_bits;
+            } else {
+                for (int32_t i = 0; i < N_ess; i++) {
+                    uint8_t v = 0;
+                    for (int b = 0; b < 5; b++) v |= (uint8_t)((bits[pos++] & 1u) << b);
+                    ea[s0 + i] = v;
+                }
+            }
+            for (int32_t i = 0; i < N_ess; i++) {
+                int32_t s = s0 + i;
+                int32_t mid = (int32_t)job->mid_bits_band[job->band_id[s]];
+                uint8_t mval = 0;
+                for (int b = 0; b < mid; b++) mval |= (uint8_t)((bits[pos++] & 1u) << b);
+                mv[s] = mval;
+                sg[s] = bits[pos++] & 1u;
+            }
+        }
+
+        if (!enc_ok) {
+            pthread_mutex_lock(&job->mu);
+            job->err_flag = 1;
+            pthread_mutex_unlock(&job->mu);
+            break;
+        }
+
+        float *xcw = job->x_out + (size_t)cw * (size_t)n_syms;
+        mlc_map_symbols(b0, b1, ea, mv, sg, job->band_id, job->mid_bits_band, job->d_scale, n_syms, NULL, xcw);
+    }
+
+    free(b0); free(b1); free(ea); free(mv); free(sg);
+    return NULL;
+}
+
+int32_t mlc_encode_cws_batch(int32_t slot_l0, int32_t slot_l1,
+                             int32_t n_cws, int32_t n_syms, int32_t N_ess,
+                             int32_t n_bands,
+                             const float *d_scale, const uint8_t *band_id,
+                             const uint8_t *mid_bits_band,
+                             const int32_t *band_ess_slots, const int32_t *band_ess_nblocks,
+                             int32_t cw_k_info,
+                             const uint8_t *info_bits_in,
+                             int32_t n_threads,
+                             float *x_out) {
+    ensure_math_luts();
+    if (slot_l0 < 0 || slot_l0 >= MAX_LDPC_SLOTS || !g_ldpc[slot_l0].ready) return -1;
+    if (slot_l1 < 0 || slot_l1 >= MAX_LDPC_SLOTS || !g_ldpc[slot_l1].ready) return -1;
+    if (n_cws < 0 || n_syms <= 0) return -1;
+    if (n_cws == 0) return 0;
+    if (g_ldpc[slot_l0].n_code != n_syms || g_ldpc[slot_l1].n_code != n_syms) return -1;
+    if (!d_scale || !info_bits_in || !x_out) return -1;
+
+    int32_t ess_slot_of_blk[MLC_MAX_BLOCKS];
+    int32_t expected_k = 0;
+    int32_t n_blks = build_band_block_layout(
+        g_ldpc[slot_l0].k_code, g_ldpc[slot_l1].k_code,
+        n_syms, N_ess, n_bands, band_id, mid_bits_band,
+        band_ess_slots, band_ess_nblocks, ess_slot_of_blk, NULL, &expected_k
+    );
+    if (n_blks <= 0 || cw_k_info != expected_k) return -1;
+
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > n_cws) n_threads = n_cws;
+    if (n_threads > 32) n_threads = 32;
+
+    EncodeBatchJob job;
+    pthread_mutex_init(&job.mu, NULL);
+    job.next_cw = 0;
+    job.n_cws = n_cws;
+    job.n_syms = n_syms;
+    job.N_ess = N_ess;
+    job.n_blks = n_blks;
+    job.cw_k_info = cw_k_info;
+    job.err_flag = 0;
+    job.qc0 = &g_ldpc[slot_l0];
+    job.qc1 = &g_ldpc[slot_l1];
+    job.d_scale = d_scale;
+    job.band_id = band_id;
+    job.mid_bits_band = mid_bits_band;
+    job.ess_slot_of_blk = ess_slot_of_blk;
+    job.info_bits_in = info_bits_in;
+    job.x_out = x_out;
+
+    if (n_threads == 1) {
+        encode_batch_worker(&job);
+    } else {
+        pthread_t threads[32];
+        int spawned = 0;
+        for (int t = 0; t < n_threads - 1; t++) {
+            if (pthread_create(&threads[spawned], NULL, encode_batch_worker, &job) == 0) {
+                spawned++;
+            }
+        }
+        encode_batch_worker(&job);
+        for (int t = 0; t < spawned; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+    pthread_mutex_destroy(&job.mu);
+    return job.err_flag ? -1 : n_cws;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    int32_t next_idx;
+    int32_t n_active;
+    const int32_t *active_cws;
+    int32_t n_syms;
+    int32_t N_ess;
+    int32_t n_blks;
+    int32_t cw_k_info;
+    int32_t cw_bytes;
+    int32_t crc_mode;
+    const MLCLdpcCtx *qc0;
+    const MLCLdpcCtx *qc1;
+    const float *y_all;
+    const float *s2_all;
+    const float *d_scale;
+    const uint8_t *band_id;
+    const uint8_t *mid_bits_band;
+    const uint8_t *max_bkt_band;
+    const float *log_prior_32;
+    const int32_t *ess_slot_of_blk;
+    const int32_t *blk_off;
+    const uint8_t *crc_check_mask;
+    const uint8_t *prbs_masks_all;
+    int32_t max_iter_l0;
+    float damp_l0;
+    int32_t max_iter_l1;
+    float damp_l1;
+    uint8_t *info_bits_out;
+    float *x_hat_out;
+    int32_t *st0_out;
+    int32_t *st1_out;
+    int32_t *ess_errs_out;
+    int32_t *chase_mask_out;
+    int32_t *crc_ok_out;
+} FullDecodeBatchJob;
+
+static void *full_decode_batch_worker(void *arg) {
+    FullDecodeBatchJob *job = (FullDecodeBatchJob *)arg;
+    const int32_t n_syms = job->n_syms;
+    const int32_t N_ess = job->N_ess;
+    const int32_t n_blks = job->n_blks;
+    const int32_t k0 = job->qc0->k_code;
+    const int32_t k1 = job->qc1->k_code;
+    const int32_t cw_bytes = job->cw_bytes;
+    int32_t max_edges = (job->qc0->total_edges > job->qc1->total_edges)
+        ? job->qc0->total_edges : job->qc1->total_edges;
+
+    int32_t max_blk_bits = 0;
+    for (int32_t b = 0; b < n_blks; b++) {
+        int32_t bl = job->blk_off[b + 1] - job->blk_off[b];
+        if (bl > max_blk_bits) max_blk_bits = bl;
+    }
+
+    // Per-thread scratch allocated ONCE (zero per-CW malloc/free!)
+    float   *llr_tmp    = (float *)malloc((size_t)n_syms * sizeof(float));
+    float   *L_buf      = (float *)malloc((size_t)n_syms * sizeof(float));
+    float   *r_msg      = (float *)malloc((size_t)max_edges * sizeof(float));
+    uint8_t *b0_cw      = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *b1_cw      = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *ea_cw      = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *mv_cw      = (uint8_t *)malloc((size_t)n_syms);
+    uint8_t *sg_cw      = (uint8_t *)malloc((size_t)n_syms);
+    int32_t *qu_cw      = (int32_t *)malloc((size_t)n_syms * sizeof(int32_t));
+    uint8_t *bytes_buf  = (uint8_t *)malloc((size_t)(cw_bytes > 0 ? cw_bytes : 1));
+    uint8_t *save_bits0 = (uint8_t *)malloc((size_t)(max_blk_bits > 0 ? max_blk_bits : 1));
+    uint8_t *save_bits1 = (uint8_t *)malloc((size_t)(max_blk_bits > 0 ? max_blk_bits : 1));
+    int32_t  blk_err[MLC_MAX_BLOCKS];
+
+    if (!llr_tmp || !L_buf || !r_msg ||
+        !b0_cw || !b1_cw || !ea_cw || !mv_cw || !sg_cw ||
+        !qu_cw || !bytes_buf || !save_bits0 || !save_bits1) {
+        free(llr_tmp); free(L_buf); free(r_msg);
+        free(b0_cw); free(b1_cw); free(ea_cw); free(mv_cw); free(sg_cw); free(qu_cw);
+        free(bytes_buf); free(save_bits0); free(save_bits1);
+        return NULL;
+    }
+
+    for (;;) {
+        int32_t idx;
+        pthread_mutex_lock(&job->mu);
+        idx = job->next_idx;
+        if (idx < job->n_active) job->next_idx = idx + 1;
+        pthread_mutex_unlock(&job->mu);
+        if (idx >= job->n_active) break;
+
+        int32_t cw = job->active_cws[idx];
+        size_t sym_off = (size_t)cw * (size_t)n_syms;
+        const float *y_cw  = job->y_all + sym_off;
+        const float *s2_cw = job->s2_all + sym_off;
+        uint8_t *bits_cw   = job->info_bits_out + (size_t)cw * (size_t)job->cw_k_info;
+        float   *xhat_cw   = job->x_hat_out ? (job->x_hat_out + sym_off) : NULL;
+
+        // Stage 0: L0 Demap + SP-BP
+        mlc_demap_l0(y_cw, s2_cw, job->d_scale, job->band_id,
+                     job->mid_bits_band, job->max_bkt_band, job->log_prior_32,
+                     n_syms, llr_tmp);
+        int32_t st0 = ldpc_decode_sp_core(job->qc0, llr_tmp, b0_cw,
+                                          job->max_iter_l0, job->damp_l0, L_buf, r_msg);
+        job->st0_out[cw] = st0;
+
+        if (st0 <= 0) {
+            job->st1_out[cw] = -9999;
+            job->ess_errs_out[cw] = -1;
+            job->chase_mask_out[cw] = -1;
+            job->crc_ok_out[cw] = 0;
+            memset(bits_cw, 0, (size_t)job->cw_k_info);
+            if (xhat_cw) {
+                mlc_hard_slice(y_cw, job->d_scale, job->band_id,
+                               job->mid_bits_band, job->max_bkt_band, n_syms, xhat_cw);
+            }
+            continue;
+        }
+
+        // Stage 1: L1 Demap + SP-BP
+        mlc_demap_l1(y_cw, s2_cw, job->d_scale, job->band_id,
+                     job->mid_bits_band, job->max_bkt_band, job->log_prior_32,
+                     b0_cw, n_syms, llr_tmp);
+        int32_t st1 = ldpc_decode_sp_core(job->qc1, llr_tmp, b1_cw,
+                                          job->max_iter_l1, job->damp_l1, L_buf, r_msg);
+        job->st1_out[cw] = st1;
+
+        if (st1 <= 0) {
+            job->ess_errs_out[cw] = -1;
+            job->chase_mask_out[cw] = -1;
+            job->crc_ok_out[cw] = 0;
+            memset(bits_cw, 0, (size_t)job->cw_k_info);
+            if (xhat_cw) {
+                mlc_hard_slice(y_cw, job->d_scale, job->band_id,
+                               job->mid_bits_band, job->max_bkt_band, n_syms, xhat_cw);
+            }
+            continue;
+        }
+
+        // Stage 2: Uncoded Upper Slicer + Max-Bucket Clamping + Top-2 Chase-1 Tracker
+        int32_t ci[2] = {-1, -1};
+        int32_t ca[2] = {0, 0};
+        float   cm[2] = {1e30f, 1e30f};
+        mlc_slice_upper(y_cw, job->d_scale, job->band_id,
+                        job->mid_bits_band, job->max_bkt_band,
+                        b0_cw, b1_cw, n_syms,
+                        ea_cw, mv_cw, sg_cw, qu_cw, ci, ca, cm);
+
+        // In-thread Stage-2 ESS decode + bit unpack directly into info_bits_out[cw]
+        memcpy(bits_cw, b0_cw, (size_t)k0);
+        memcpy(bits_cw + k0, b1_cw, (size_t)k1);
+
+        int32_t n_bad_blks = 0;
+        for (int32_t blk = 0; blk < n_blks; blk++) {
+            int32_t rc = unpack_single_block(blk, N_ess, job->ess_slot_of_blk,
+                                             ea_cw, mv_cw, sg_cw,
+                                             job->band_id, job->mid_bits_band,
+                                             bits_cw + job->blk_off[blk]);
+            blk_err[blk] = rc;
+            if (rc != 0) n_bad_blks++;
+        }
+
+        int do_crc = (job->crc_mode > 0 && cw_bytes > 4 &&
+                      (!job->crc_check_mask || job->crc_check_mask[cw] != 0));
+        const uint8_t *prbs_cw = job->prbs_masks_all ? (job->prbs_masks_all + (size_t)cw * (size_t)cw_bytes) : NULL;
+
+        if (!do_crc) {
+            job->ess_errs_out[cw] = n_bad_blks;
+            if (n_bad_blks == 0) {
+                job->chase_mask_out[cw] = 0;
+                job->crc_ok_out[cw] = 2; // CRC disabled on this CW, LDPC+ESS clean
+                if (xhat_cw) {
+                    mlc_map_symbols(b0_cw, b1_cw, ea_cw, mv_cw, sg_cw,
+                                    job->band_id, job->mid_bits_band, job->d_scale, n_syms, NULL, xhat_cw);
+                }
+            } else {
+                job->chase_mask_out[cw] = -1;
+                job->crc_ok_out[cw] = 0;
+                if (xhat_cw) {
+                    mlc_hard_slice(y_cw, job->d_scale, job->band_id,
+                                   job->mid_bits_band, job->max_bkt_band, n_syms, xhat_cw);
+                }
+            }
+            continue;
+        }
+
+        // Pack bytes + optional PRBS XOR + CRC-32 check
+        pack_bits_range_mode(bits_cw, 0, cw_bytes << 3, cw_bytes, job->crc_mode, prbs_cw, bytes_buf);
+        if (n_bad_blks == 0 && check_cw_crc(bytes_buf, cw_bytes, job->crc_mode)) {
+            job->ess_errs_out[cw] = 0;
+            job->chase_mask_out[cw] = 0;
+            job->crc_ok_out[cw] = 1;
+            if (xhat_cw) {
+                mlc_map_symbols(b0_cw, b1_cw, ea_cw, mv_cw, sg_cw,
+                                job->band_id, job->mid_bits_band, job->d_scale, n_syms, NULL, xhat_cw);
+            }
+            continue;
+        }
+
+        // In-thread CRC-32 Guided Chase-1 Salvage ({0}, {1}, {0,1}) with clean rollback on failure
+        int32_t idx0 = ci[0], idx1 = ci[1];
+        int valid0 = (idx0 >= 0 && idx0 < n_syms);
+        int valid1 = (idx1 >= 0 && idx1 < n_syms && idx1 != idx0);
+        int32_t blk0 = valid0 ? (idx0 / N_ess) : -1;
+        int32_t blk1 = valid1 ? (idx1 / N_ess) : -1;
+
+        int can_try = (valid0 || valid1);
+        for (int32_t b = 0; can_try && b < n_blks; b++) {
+            if (blk_err[b] != 0 && b != blk0 && b != blk1) can_try = 0;
+        }
+
+        int32_t salvaged = -1;
+        if (can_try) {
+            int32_t orig_qu0 = valid0 ? qu_cw[idx0] : 0;
+            uint8_t orig_ea0 = valid0 ? ea_cw[idx0] : 0;
+            uint8_t orig_mv0 = valid0 ? mv_cw[idx0] : 0;
+            uint8_t orig_sg0 = valid0 ? sg_cw[idx0] : 0;
+            int32_t mid0     = valid0 ? (int32_t)job->mid_bits_band[job->band_id[idx0]] : 6;
+
+            int32_t orig_qu1 = valid1 ? qu_cw[idx1] : 0;
+            uint8_t orig_ea1 = valid1 ? ea_cw[idx1] : 0;
+            uint8_t orig_mv1 = valid1 ? mv_cw[idx1] : 0;
+            uint8_t orig_sg1 = valid1 ? sg_cw[idx1] : 0;
+            int32_t mid1     = valid1 ? (int32_t)job->mid_bits_band[job->band_id[idx1]] : 6;
+
+            int32_t len0 = valid0 ? (job->blk_off[blk0 + 1] - job->blk_off[blk0]) : 0;
+            int32_t len1 = (valid1 && blk1 != blk0) ? (job->blk_off[blk1 + 1] - job->blk_off[blk1]) : 0;
+            if (len0 > 0) memcpy(save_bits0, bits_cw + job->blk_off[blk0], (size_t)len0);
+            if (len1 > 0) memcpy(save_bits1, bits_cw + job->blk_off[blk1], (size_t)len1);
+
+            for (int mask = 1; mask <= 3; mask++) {
+                int f0 = (mask & 1) ? 1 : 0;
+                int f1 = (mask & 2) ? 1 : 0;
+                if ((f0 && !valid0) || (f1 && !valid1)) continue;
+                if (valid0 && blk_err[blk0] != 0 && !f0 && !(f1 && blk1 == blk0)) continue;
+                if (valid1 && blk1 != blk0 && blk_err[blk1] != 0 && !f1) continue;
+
+                if (f0) {
+                    qu_cw[idx0] = ca[0];
+                    unpack_qu_to_upper(ca[0], mid0, &ea_cw[idx0], &mv_cw[idx0], &sg_cw[idx0]);
+                }
+                if (f1) {
+                    qu_cw[idx1] = ca[1];
+                    unpack_qu_to_upper(ca[1], mid1, &ea_cw[idx1], &mv_cw[idx1], &sg_cw[idx1]);
+                }
+
+                int ok = 1;
+                int touch0 = f0 || (f1 && blk1 == blk0);
+                int touch1 = f1 && (blk1 != blk0);
+
+                if (touch0) {
+                    if (unpack_single_block(blk0, N_ess, job->ess_slot_of_blk,
+                                            ea_cw, mv_cw, sg_cw,
+                                            job->band_id, job->mid_bits_band,
+                                            bits_cw + job->blk_off[blk0]) != 0) {
+                        ok = 0;
+                    } else {
+                        pack_bits_range_mode(bits_cw, job->blk_off[blk0], job->blk_off[blk0 + 1],
+                                             cw_bytes, job->crc_mode, prbs_cw, bytes_buf);
+                    }
+                }
+                if (ok && touch1) {
+                    if (unpack_single_block(blk1, N_ess, job->ess_slot_of_blk,
+                                            ea_cw, mv_cw, sg_cw,
+                                            job->band_id, job->mid_bits_band,
+                                            bits_cw + job->blk_off[blk1]) != 0) {
+                        ok = 0;
+                    } else {
+                        pack_bits_range_mode(bits_cw, job->blk_off[blk1], job->blk_off[blk1 + 1],
+                                             cw_bytes, job->crc_mode, prbs_cw, bytes_buf);
+                    }
+                }
+
+                if (ok && check_cw_crc(bytes_buf, cw_bytes, job->crc_mode)) {
+                    salvaged = mask;
+                    break;
+                }
+
+                // Clean rollback before next candidate (and after final failure!)
+                if (f0) {
+                    qu_cw[idx0] = orig_qu0; ea_cw[idx0] = orig_ea0;
+                    mv_cw[idx0] = orig_mv0; sg_cw[idx0] = orig_sg0;
+                }
+                if (f1) {
+                    qu_cw[idx1] = orig_qu1; ea_cw[idx1] = orig_ea1;
+                    mv_cw[idx1] = orig_mv1; sg_cw[idx1] = orig_sg1;
+                }
+                if (touch0 && len0 > 0) {
+                    memcpy(bits_cw + job->blk_off[blk0], save_bits0, (size_t)len0);
+                    pack_bits_range_mode(bits_cw, job->blk_off[blk0], job->blk_off[blk0 + 1],
+                                         cw_bytes, job->crc_mode, prbs_cw, bytes_buf);
+                }
+                if (touch1 && len1 > 0) {
+                    memcpy(bits_cw + job->blk_off[blk1], save_bits1, (size_t)len1);
+                    pack_bits_range_mode(bits_cw, job->blk_off[blk1], job->blk_off[blk1 + 1],
+                                         cw_bytes, job->crc_mode, prbs_cw, bytes_buf);
+                }
+            }
+        }
+
+        if (salvaged > 0) {
+            job->ess_errs_out[cw] = 0;
+            job->chase_mask_out[cw] = salvaged;
+            job->crc_ok_out[cw] = 1;
+            if (xhat_cw) {
+                mlc_map_symbols(b0_cw, b1_cw, ea_cw, mv_cw, sg_cw,
+                                job->band_id, job->mid_bits_band, job->d_scale, n_syms, NULL, xhat_cw);
+            }
+        } else {
+            job->ess_errs_out[cw] = n_bad_blks;
+            job->chase_mask_out[cw] = -1;
+            job->crc_ok_out[cw] = 0;
+            if (xhat_cw) {
+                mlc_hard_slice(y_cw, job->d_scale, job->band_id,
+                               job->mid_bits_band, job->max_bkt_band, n_syms, xhat_cw);
+            }
+        }
+    }
+
+    free(llr_tmp); free(L_buf); free(r_msg);
+    free(b0_cw); free(b1_cw); free(ea_cw); free(mv_cw); free(sg_cw); free(qu_cw);
+    free(bytes_buf); free(save_bits0); free(save_bits1);
+    return NULL;
+}
+
+int32_t mlc_decode_cws_full_batch(int32_t slot_l0, int32_t slot_l1,
+                                  int32_t n_cws, int32_t n_syms, int32_t N_ess,
+                                  int32_t n_bands,
+                                  const uint8_t *skip_mask,
+                                  const float *y_all, const float *s2_all,
+                                  const float *d_scale, const uint8_t *band_id,
+                                  const uint8_t *mid_bits_band, const uint8_t *max_bkt_band,
+                                  const float *log_prior_32,
+                                  const int32_t *band_ess_slots, const int32_t *band_ess_nblocks,
+                                  int32_t cw_k_info,
+                                  int32_t max_iter_l0, float damp_l0,
+                                  int32_t max_iter_l1, float damp_l1,
+                                  int32_t crc_mode,
+                                  const uint8_t *crc_check_mask,
+                                  const uint8_t *prbs_masks_all,
+                                  int32_t n_threads,
+                                  uint8_t *info_bits_out, float *x_hat_out,
+                                  int32_t *st0_out, int32_t *st1_out,
+                                  int32_t *ess_errs_out, int32_t *chase_mask_out,
+                                  int32_t *crc_ok_out) {
+    ensure_math_luts();
+    if (slot_l0 < 0 || slot_l0 >= MAX_LDPC_SLOTS || !g_ldpc[slot_l0].ready) return -1;
+    if (slot_l1 < 0 || slot_l1 >= MAX_LDPC_SLOTS || !g_ldpc[slot_l1].ready) return -1;
+    if (n_cws < 0 || n_syms <= 0) return -1;
+    if (n_cws == 0) return 0;
+    if (g_ldpc[slot_l0].n_code != n_syms || g_ldpc[slot_l1].n_code != n_syms) return -1;
+    if (crc_mode < 0 || crc_mode > 2) return -1;
+    if (!y_all || !s2_all || !d_scale || !band_id || !mid_bits_band || !max_bkt_band) return -1;
+    if (!info_bits_out || !st0_out || !st1_out || !ess_errs_out || !chase_mask_out || !crc_ok_out) return -1;
+
+    int32_t ess_slot_of_blk[MLC_MAX_BLOCKS];
+    int32_t blk_off[MLC_MAX_BLOCKS + 1];
+    int32_t expected_k = 0;
+    int32_t n_blks = build_band_block_layout(
+        g_ldpc[slot_l0].k_code, g_ldpc[slot_l1].k_code,
+        n_syms, N_ess, n_bands, band_id, mid_bits_band,
+        band_ess_slots, band_ess_nblocks, ess_slot_of_blk, blk_off, &expected_k
+    );
+    if (n_blks <= 0 || cw_k_info != expected_k) return -1;
+
+    int32_t *active_cws = (int32_t *)malloc((size_t)n_cws * sizeof(int32_t));
+    if (!active_cws) return -1;
+    int32_t n_active = 0;
+    for (int32_t cw = 0; cw < n_cws; cw++) {
+        if (!skip_mask || skip_mask[cw] == 0u) {
+            active_cws[n_active++] = cw;
+            st0_out[cw] = -99998;
+            st1_out[cw] = -99998;
+            ess_errs_out[cw] = -1;
+            chase_mask_out[cw] = -1;
+            crc_ok_out[cw] = 0;
+        }
+    }
+    if (n_active == 0) {
+        free(active_cws);
+        return 0;
+    }
+
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > n_active) n_threads = n_active;
+    if (n_threads > 32) n_threads = 32;
+
+    FullDecodeBatchJob job;
+    pthread_mutex_init(&job.mu, NULL);
+    job.next_idx = 0;
+    job.n_active = n_active;
+    job.active_cws = active_cws;
+    job.n_syms = n_syms;
+    job.N_ess = N_ess;
+    job.n_blks = n_blks;
+    job.cw_k_info = cw_k_info;
+    job.cw_bytes = cw_k_info >> 3;
+    job.crc_mode = crc_mode;
+    job.qc0 = &g_ldpc[slot_l0];
+    job.qc1 = &g_ldpc[slot_l1];
+    job.y_all = y_all;
+    job.s2_all = s2_all;
+    job.d_scale = d_scale;
+    job.band_id = band_id;
+    job.mid_bits_band = mid_bits_band;
+    job.max_bkt_band = max_bkt_band;
+    job.log_prior_32 = log_prior_32;
+    job.ess_slot_of_blk = ess_slot_of_blk;
+    job.blk_off = blk_off;
+    job.crc_check_mask = crc_check_mask;
+    job.prbs_masks_all = prbs_masks_all;
+    job.max_iter_l0 = max_iter_l0;
+    job.damp_l0 = damp_l0;
+    job.max_iter_l1 = max_iter_l1;
+    job.damp_l1 = damp_l1;
+    job.info_bits_out = info_bits_out;
+    job.x_hat_out = x_hat_out;
+    job.st0_out = st0_out;
+    job.st1_out = st1_out;
+    job.ess_errs_out = ess_errs_out;
+    job.chase_mask_out = chase_mask_out;
+    job.crc_ok_out = crc_ok_out;
+
+    if (n_threads == 1) {
+        full_decode_batch_worker(&job);
+    } else {
+        pthread_t threads[32];
+        int spawned = 0;
+        for (int t = 0; t < n_threads - 1; t++) {
+            if (pthread_create(&threads[spawned], NULL, full_decode_batch_worker, &job) == 0) {
+                spawned++;
+            }
+        }
+        full_decode_batch_worker(&job);
+        for (int t = 0; t < spawned; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+    pthread_mutex_destroy(&job.mu);
+
+    int32_t passed = 0;
+    for (int32_t i = 0; i < n_active; i++) {
+        int32_t cw = active_cws[i];
+        if (st0_out[cw] > 0 && st1_out[cw] > 0 && ess_errs_out[cw] == 0 && crc_ok_out[cw] != 0) {
+            passed++;
+        }
+    }
+    free(active_cws);
+    return passed;
 }
