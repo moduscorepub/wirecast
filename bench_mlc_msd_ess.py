@@ -28,6 +28,7 @@ C_SRC = HERE / "mlc_msd_ess.c"
 DYLIB = HERE / ("libmlc_msd_ess.dylib" if sys.platform == "darwin" else "libmlc_msd_ess.so")
 
 C_U8P = ctypes.POINTER(ctypes.c_uint8)
+C_I8P = ctypes.POINTER(ctypes.c_int8)
 C_I32P = ctypes.POINTER(ctypes.c_int32)
 C_F32P = ctypes.POINTER(ctypes.c_float)
 C_F64P = ctypes.POINTER(ctypes.c_double)
@@ -72,6 +73,8 @@ def compile_and_load(force_rebuild: bool = False) -> ctypes.CDLL:
     ]
     lib.mlc_ldpc_decode_sp_batch.restype = ctypes.c_int32
 
+    lib.ess_get_allocated_bytes.argtypes = []
+    lib.ess_get_allocated_bytes.restype = ctypes.c_int64
     lib.ess_free.argtypes = [ctypes.c_int32]
     lib.ess_get_limbs.argtypes = []
     lib.ess_get_limbs.restype = ctypes.c_int32
@@ -173,6 +176,15 @@ def compile_and_load(force_rebuild: bool = False) -> ctypes.CDLL:
         C_I32P, C_I32P,
     ]
     lib.mlc_decode_cws_full_batch_diag.restype = ctypes.c_int32
+    lib.mlc_decode_cws_packed_batch_diag.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        C_U8P, C_F32P, C_F32P, C_F32P, C_U8P, C_U8P, C_U8P, C_F32P, C_I32P, C_I32P,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+        ctypes.c_int32, C_U8P, C_U8P, ctypes.c_int32,
+        C_U8P, C_F32P, C_I32P, C_I32P, C_I32P,
+        C_F32P, C_U8P, C_U8P, C_I8P, C_I32P,
+    ]
+    lib.mlc_decode_cws_packed_batch_diag.restype = ctypes.c_int32
 
     lib.kaiser_sinc_warp_f64.argtypes = [
         C_F64P, ctypes.c_int64, C_F64P, ctypes.c_int64,
@@ -798,6 +810,59 @@ def run_bench_1(lib: ctypes.CDLL) -> None:
             f"{rex:6.3f} ({dbex:+6.3f} dB) | {r_c256:6.3f} ({db_c256:+6.3f} dB) | {r_c6144:6.3f} ({db_c6144:+6.3f} dB)"
         )
     lib.ess_free(3)
+
+    # 1E. FL3 Zero-Copy Sweep View RAM, O(1) Binding & Refcount Lifetime Proof (32 slots <= 10 MB!)
+    for s in range(32):
+        lib.ess_free(s)
+    assert int(lib.ess_get_allocated_bytes()) == 0, f"Expected 0 ESS bytes after free, got {lib.ess_get_allocated_bytes()}"
+
+    L_max_fl3 = 6000
+    k_fl3 = np.zeros(L_max_fl3 + 1, dtype=np.int32)
+    assert int(lib.ess_init_sweep(0, N_ess, L_max_fl3, w12.ctypes.data_as(C_I32P), k_fl3.ctypes.data_as(C_I32P))) > 1100
+    base_bytes = int(lib.ess_get_allocated_bytes())
+    expected_tbl_bytes = (N_ess + 1) * (L_max_fl3 + 1) * 4
+    assert base_bytes == expected_tbl_bytes, f"Unexpected table bytes: {base_bytes} vs {expected_tbl_bytes}"
+
+    t0 = time.perf_counter()
+    L_views = [180 + s * 185 for s in range(1, 32)]
+    for idx_v, Lv in enumerate(L_views):
+        slot_v = idx_v + 1
+        kv = int(lib.ess_init_from_sweep(slot_v, 0, Lv))
+        assert kv == int(k_fl3[Lv]) and kv > 0
+    t_bind31_ms = (time.perf_counter() - t0) * 1e3
+    after31_bytes = int(lib.ess_get_allocated_bytes())
+    assert after31_bytes == base_bytes, f"Zero-copy violation! base={base_bytes}, after31={after31_bytes}"
+    assert after31_bytes <= 10 * 1024 * 1024, f"ESS RAM exceeded 10 MB cap: {after31_bytes}"
+
+    # Free the parent sweep slot 0 while all 31 zero-copy views remain live -> refcount keeps table pinned!
+    lib.ess_free(0)
+    assert int(lib.ess_get_allocated_bytes()) == base_bytes, "Table freed prematurely while views alive!"
+    for test_slot, test_L in [(15, L_views[14]), (31, L_views[30])]:
+        kt = int(lib.ess_get_k_bits(test_slot))
+        assert kt == int(k_fl3[test_L])
+        b_in = rng.integers(0, 2, size=kt, dtype=np.uint8)
+        a_v = np.empty(N_ess, dtype=np.uint8)
+        b_out = np.empty(kt, dtype=np.uint8)
+        assert lib.ess_encode(test_slot, b_in.ctypes.data_as(C_U8P), a_v.ctypes.data_as(C_U8P)) == 0
+        assert lib.ess_decode(test_slot, a_v.ctypes.data_as(C_U8P), b_out.ctypes.data_as(C_U8P)) == 0
+        assert np.array_equal(b_in, b_out), f"View slot {test_slot} failed after parent sweep free!"
+        # Also verify bit-exact equality vs independent direct ess_init in slot 0
+        assert int(lib.ess_init(0, N_ess, test_L, w12.ctypes.data_as(C_I32P))) == kt
+        a_d = np.empty(N_ess, dtype=np.uint8)
+        assert lib.ess_encode(0, b_in.ctypes.data_as(C_U8P), a_d.ctypes.data_as(C_U8P)) == 0
+        assert np.array_equal(a_v, a_d), f"View slot {test_slot} diverged from direct ess_init!"
+        lib.ess_free(0)
+
+    for s in range(32):
+        lib.ess_free(s)
+    assert int(lib.ess_get_allocated_bytes()) == 0, f"Leaked ESS bytes after releasing all slots: {lib.ess_get_allocated_bytes()}"
+    legacy_mb = (31 * base_bytes) / (1024 * 1024)
+    print(
+        f"\n  [PASS] FL3 Zero-Copy Sweep Views (32 slots, L_max={L_max_fl3}): "
+        f"{after31_bytes / 1e6:.2f} MB ({after31_bytes / (1024 * 1024):.2f} MiB <= 10 MB cap) vs "
+        f"{legacy_mb:.1f} MiB legacy (31.0x RAM savings) | 31 O(1) binds in {t_bind31_ms:.3f} ms | "
+        f"refcount survival after ess_free(0) + 0 B leak verified!"
+    )
 
 
 # =============================================================================
@@ -1699,6 +1764,238 @@ def run_bench_4(lib: ctypes.CDLL, winner: dict, trials: int) -> None:
         f"chase_band_hist={list(mb_hist)} exact, chase_sym_pair exact, hist-only & skip_mask verified."
     )
 
+    # 4F. FL1 Bit-Packed CW Byte Contract (mlc_decode_cws_packed_batch_diag):
+    #     Verify 100% bit-exact parity vs np.packbits(full_batch_diag) on:
+    #       (a) Multi-Band M_CW=16,384 (clean, 1-slip, 2-slip, 3-slip rollback, skip_mask, crc_mode=0, nullable outs)
+    #       (b) Multi-Band M_CW=9,216 with EXPLICIT cw_k_info % 8 != 0 (matching N=2048!) & non-zero trailing bits
+    #       (c) Single-CW streaming inline fast path (n_cws == 1, zero pthread_create, warm TLS scratch)
+    mb_packed_len = (mb_k_info + 7) // 8
+    pk_bytes = np.zeros((n_diag, mb_packed_len), dtype=np.uint8)
+    pk_xh = np.empty((n_diag, N), dtype=np.float32)
+    pk_st0 = np.empty(n_diag, dtype=np.int32)
+    pk_st1 = np.empty(n_diag, dtype=np.int32)
+    pk_ee = np.empty(n_diag, dtype=np.int32)
+    pk_rel = np.empty(n_diag, dtype=np.float32)
+    pk_crc = np.empty(n_diag, dtype=np.uint8)
+    pk_ch1 = np.empty(n_diag, dtype=np.uint8)
+    pk_ch1_b = np.full((n_diag, 2), 99, dtype=np.int8)
+    pk_hist = np.full(3, -5, dtype=np.int32)
+
+    ok_pk = int(lib.mlc_decode_cws_packed_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, None,
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, mb_crcm.ctypes.data_as(C_U8P), mb_prbs.ctypes.data_as(C_U8P), 4,
+        pk_bytes.ctypes.data_as(C_U8P), pk_xh.ctypes.data_as(C_F32P),
+        pk_st0.ctypes.data_as(C_I32P), pk_st1.ctypes.data_as(C_I32P), pk_ee.ctypes.data_as(C_I32P),
+        pk_rel.ctypes.data_as(C_F32P), pk_crc.ctypes.data_as(C_U8P),
+        pk_ch1.ctypes.data_as(C_U8P), pk_ch1_b.ctypes.data_as(C_I8P), pk_hist.ctypes.data_as(C_I32P),
+    ))
+    assert ok_pk == 4, f"Packed batch expected 4/5 pass, got {ok_pk}"
+    assert np.array_equal(pk_st0, mb_st0) and np.array_equal(pk_st1, mb_st1) and np.array_equal(pk_ee, mb_ee)
+    assert list(pk_hist) == [1, 1, 2], f"Packed hist mismatch: {list(pk_hist)}"
+    for ci_i in range(n_diag):
+        ref_pk = np.packbits(mb_io[ci_i])
+        assert np.array_equal(pk_bytes[ci_i], ref_pk), f"Packed bytes mismatch on CW {ci_i}!"
+        if ci_i == 3:
+            assert pk_crc[ci_i] == 0 and pk_ch1[ci_i] == 0 and pk_rel[ci_i] == 0.0
+            assert list(pk_ch1_b[ci_i]) == [-1, -1]
+        else:
+            exp_rel = np.float32(10.0 + 10.0 / max(int(pk_st0[ci_i] + pk_st1[ci_i]), 1))
+            assert pk_crc[ci_i] == 1 and abs(float(pk_rel[ci_i]) - float(exp_rel)) < 1e-6
+            assert np.allclose(pk_xh[ci_i], mb_x[ci_i], atol=1e-6)
+    assert pk_ch1[0] == 0 and list(pk_ch1_b[0]) == [-1, -1]
+    assert pk_ch1[1] in (1, 2) and set(int(b) for b in pk_ch1_b[1] if b >= 0) == {0}
+    assert pk_ch1[2] == 3 and set(int(b) for b in pk_ch1_b[2] if b >= 0) == {1, 2}
+    assert pk_ch1[4] in (1, 2) and set(int(b) for b in pk_ch1_b[4] if b >= 0) == {2}
+
+    # Verify crc_mode=0 returns cw_crc_ok_out == 2, all optional NULL pointers work, and skip_mask preserves frozen rows
+    pk_nocrc = np.zeros((n_diag, mb_packed_len), dtype=np.uint8)
+    pk_crc0 = np.zeros(n_diag, dtype=np.uint8)
+    pk_rel0 = np.zeros(n_diag, dtype=np.float32)
+    ok_nc = int(lib.mlc_decode_cws_packed_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, None,
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        0, None, None, 4,
+        pk_nocrc.ctypes.data_as(C_U8P), None, None, None, None,
+        pk_rel0.ctypes.data_as(C_F32P), pk_crc0.ctypes.data_as(C_U8P), None, None, None,
+    ))
+    assert ok_nc >= 1 and pk_crc0[0] == 2 and pk_rel0[0] > 10.0
+
+    pk_skip_bytes = np.full((n_diag, mb_packed_len), 0xA5, dtype=np.uint8)
+    pk_skip_rel = np.full(n_diag, -77.0, dtype=np.float32)
+    pk_skip_crc = np.full(n_diag, 9, dtype=np.uint8)
+    pk_skip_ch1 = np.full(n_diag, 9, dtype=np.uint8)
+    pk_skip_ch1b = np.full((n_diag, 2), 42, dtype=np.int8)
+    assert int(lib.mlc_decode_cws_packed_batch_diag(
+        mb_codec.slot_l0, mb_codec.slot_l1, n_diag, N, N_ess, 3, mb_skip.ctypes.data_as(C_U8P),
+        mb_yf.ctypes.data_as(C_F32P), mb_s2.ctypes.data_as(C_F32P),
+        mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+        mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+        mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, mb_crcm.ctypes.data_as(C_U8P), mb_prbs.ctypes.data_as(C_U8P), 2,
+        pk_skip_bytes.ctypes.data_as(C_U8P), None, None, None, None,
+        pk_skip_rel.ctypes.data_as(C_F32P), pk_skip_crc.ctypes.data_as(C_U8P),
+        pk_skip_ch1.ctypes.data_as(C_U8P), pk_skip_ch1b.ctypes.data_as(C_I8P), None,
+    )) == 1
+    assert np.all(pk_skip_bytes[:3] == 0xA5) and np.all(pk_skip_rel[:3] == -77.0)
+    assert np.all(pk_skip_crc[:3] == 9) and np.all(pk_skip_ch1[:3] == 9) and np.all(pk_skip_ch1b[:3] == 42)
+    assert pk_skip_crc[3] == 0 and pk_skip_crc[4] == 1 and np.array_equal(pk_skip_bytes[4], pk_bytes[4])
+
+    # Explicit cw_k_info % 8 != 0 proof on M_CW=9,216 (matching N=2048 non-byte-multiple CW info bits!)
+    # Slots 8 (mb=16,kb=16,z=288 -> k0=4608) & 9 (mb=4,kb=92,z=96 -> k1=8832) were initialized in bench_2.
+    N_nb = 9216
+    # Find an L in sweep 0 where k_by_L[L] % 8 == 6 (so 1*k_ess0 + 35*k_ess1 has cw_k_info % 8 == 6, matching N=2048!)
+    L_odd6 = next(L for L in range(1800, 3500) if int(k_by_L[L]) % 8 == 6)
+    L_mul8 = next(L for L in range(2000, 3500) if int(k_by_L[L]) % 8 == 0)
+    b_nb0 = make_band_from_sweep(lib, 0, 27, L_odd6, mid=6, n_blks=1, N_ess=N_ess)
+    b_nb1 = make_band_from_sweep(lib, 0, 28, L_mul8, mid=5, n_blks=35, N_ess=N_ess)
+    nb_bands = [b_nb0, b_nb1]
+    nb_codec = MlcMsdEssCodec(lib, 8, 9, 16, 16, 288, 4, 92, 96, nb_bands, N_ess=N_ess)
+    nb_k_info = nb_codec.k0 + nb_codec.k1 + sum(b["n_blks"] * b["k_ess"] for b in nb_bands) + sum(
+        b["n_blks"] * N_ess * (b["mid"] + 1) for b in nb_bands
+    )
+    assert nb_k_info % 8 == 6, f"Expected cw_k_info % 8 == 6, got {nb_k_info % 8}"
+    nb_crc_bytes = nb_k_info // 8
+    nb_packed_bytes = (nb_k_info + 7) // 8
+    assert nb_packed_bytes == nb_crc_bytes + 1
+    nb_info = np.zeros((3, nb_k_info), dtype=np.uint8)
+    nb_prbs = np.empty((3, nb_crc_bytes), dtype=np.uint8)
+    nb_crcm = np.ones(3, dtype=np.uint8)
+    tail_pattern = np.array([1, 0, 1, 1, 0, 1], dtype=np.uint8)  # 6 trailing bits -> final byte 0b10110100 = 0xB4!
+    for ci_i in range(3):
+        pl = rng.integers(0, 256, size=nb_crc_bytes - 4, dtype=np.uint8).tobytes()
+        raw = pl + struct.pack(">I", zlib.crc32(pl) & 0xFFFFFFFF)
+        m = np.random.default_rng(0xF1012026 ^ ci_i).integers(0, 256, size=nb_crc_bytes, dtype=np.uint8)
+        nb_prbs[ci_i] = m
+        nb_info[ci_i, : nb_crc_bytes * 8] = np.unpackbits(np.frombuffer(raw, dtype=np.uint8) ^ m)
+        nb_info[ci_i, nb_crc_bytes * 8 :] = tail_pattern
+    nb_bes = np.array([b["ess_slot"] for b in nb_bands], dtype=np.int32)
+    nb_bnb = np.array([b["n_blks"] for b in nb_bands], dtype=np.int32)
+    nb_x = np.empty((3, N_nb), dtype=np.float32)
+    assert lib.mlc_encode_cws_batch(
+        8, 9, 3, N_nb, N_ess, 2,
+        nb_codec.d_scale.ctypes.data_as(C_F32P), nb_codec.band_id.ctypes.data_as(C_U8P),
+        nb_codec.mid_bits_band.ctypes.data_as(C_U8P), nb_bes.ctypes.data_as(C_I32P),
+        nb_bnb.ctypes.data_as(C_I32P), nb_k_info, nb_info.ctypes.data_as(C_U8P), 3, nb_x.ctypes.data_as(C_F32P),
+    ) == 3
+    nb_sig = 0.50 * nb_codec.d_scale.astype(np.float64)
+    nb_y = nb_x.astype(np.float64) + rng.normal(0.0, 1.0, size=(3, N_nb)) * nb_sig[None, :]
+    # Inject 1-slip on CW 1 in band 0, 2-slip on CW 2 across band 0 & band 1
+    for ci_i, syms in [(1, [120]), (2, [90, 5000])]:
+        for s in syms:
+            ds = float(nb_codec.d_scale[s])
+            a_i = int(round(float(nb_x[ci_i, s]) / ds))
+            nb_y[ci_i, s] = (a_i + (4.18 if a_i < 0 else -4.18)) * ds
+    nb_yf = np.ascontiguousarray(nb_y.astype(np.float32))
+    nb_s2 = np.ascontiguousarray(np.broadcast_to((nb_sig ** 2).astype(np.float32), (3, N_nb)).copy())
+
+    nb_full_bits = np.zeros_like(nb_info)
+    nb_st0 = np.empty(3, dtype=np.int32); nb_st1 = np.empty(3, dtype=np.int32)
+    nb_ee = np.empty(3, dtype=np.int32); nb_cm = np.empty(3, dtype=np.int32); nb_co = np.empty(3, dtype=np.int32)
+    assert int(lib.mlc_decode_cws_full_batch_diag(
+        8, 9, 3, N_nb, N_ess, 2, None,
+        nb_yf.ctypes.data_as(C_F32P), nb_s2.ctypes.data_as(C_F32P),
+        nb_codec.d_scale.ctypes.data_as(C_F32P), nb_codec.band_id.ctypes.data_as(C_U8P),
+        nb_codec.mid_bits_band.ctypes.data_as(C_U8P), nb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        nb_codec.log_prior_bands.ctypes.data_as(C_F32P), nb_bes.ctypes.data_as(C_I32P), nb_bnb.ctypes.data_as(C_I32P),
+        nb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, nb_crcm.ctypes.data_as(C_U8P), nb_prbs.ctypes.data_as(C_U8P), 3,
+        nb_full_bits.ctypes.data_as(C_U8P), None,
+        nb_st0.ctypes.data_as(C_I32P), nb_st1.ctypes.data_as(C_I32P),
+        nb_ee.ctypes.data_as(C_I32P), nb_cm.ctypes.data_as(C_I32P), nb_co.ctypes.data_as(C_I32P), None, None,
+    )) == 3
+
+    nb_pk = np.zeros((3, nb_packed_bytes), dtype=np.uint8)
+    nb_rel = np.empty(3, dtype=np.float32); nb_crc = np.empty(3, dtype=np.uint8)
+    nb_ch1 = np.empty(3, dtype=np.uint8); nb_ch1b = np.full((3, 2), -9, dtype=np.int8)
+    nb_hist = np.full(2, -1, dtype=np.int32)
+    assert int(lib.mlc_decode_cws_packed_batch_diag(
+        8, 9, 3, N_nb, N_ess, 2, None,
+        nb_yf.ctypes.data_as(C_F32P), nb_s2.ctypes.data_as(C_F32P),
+        nb_codec.d_scale.ctypes.data_as(C_F32P), nb_codec.band_id.ctypes.data_as(C_U8P),
+        nb_codec.mid_bits_band.ctypes.data_as(C_U8P), nb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+        nb_codec.log_prior_bands.ctypes.data_as(C_F32P), nb_bes.ctypes.data_as(C_I32P), nb_bnb.ctypes.data_as(C_I32P),
+        nb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+        1, nb_crcm.ctypes.data_as(C_U8P), nb_prbs.ctypes.data_as(C_U8P), 3,
+        nb_pk.ctypes.data_as(C_U8P), None, None, None, None,
+        nb_rel.ctypes.data_as(C_F32P), nb_crc.ctypes.data_as(C_U8P),
+        nb_ch1.ctypes.data_as(C_U8P), nb_ch1b.ctypes.data_as(C_I8P), nb_hist.ctypes.data_as(C_I32P),
+    )) == 3
+    for ci_i in range(3):
+        assert np.array_equal(nb_pk[ci_i], np.packbits(nb_full_bits[ci_i]))
+        assert np.array_equal(nb_pk[ci_i], np.packbits(nb_info[ci_i]))
+        assert int(nb_pk[ci_i, -1]) == 0xB4, f"Trailing 6-bit MSB pack failed: {nb_pk[ci_i, -1]:#x} != 0xb4"
+    assert list(nb_crc) == [1, 1, 1] and nb_ch1[0] == 0 and nb_ch1[1] in (1, 2) and nb_ch1[2] == 3
+    assert list(nb_hist) == [2, 1], f"Expected nb_hist=[2,1], got {list(nb_hist)}"
+
+    # Benchmark & verify single-CW streaming inline fast path (n_cws == 1, zero pthread_create, TLS scratch reuse)
+    one_bytes = np.zeros(mb_packed_len, dtype=np.uint8)
+    one_rel = np.zeros(1, dtype=np.float32)
+    one_crc = np.zeros(1, dtype=np.uint8)
+    one_ch1 = np.zeros(1, dtype=np.uint8)
+    one_ch1b = np.full(2, -9, dtype=np.int8)
+    one_hist = np.full(3, -9, dtype=np.int32)
+    # Verify exact parity on all 5 CWs individually (including clean, 1-slip, 2-slip, 3-slip fail!)
+    for ci_i in range(n_diag):
+        y1 = np.ascontiguousarray(mb_yf[ci_i])
+        s1 = np.ascontiguousarray(mb_s2[ci_i])
+        p1 = np.ascontiguousarray(mb_prbs[ci_i])
+        cm1 = np.array([1], dtype=np.uint8)
+        rc1 = int(lib.mlc_decode_cws_packed_batch_diag(
+            mb_codec.slot_l0, mb_codec.slot_l1, 1, N, N_ess, 3, None,
+            y1.ctypes.data_as(C_F32P), s1.ctypes.data_as(C_F32P),
+            mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+            mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+            mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+            mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+            1, cm1.ctypes.data_as(C_U8P), p1.ctypes.data_as(C_U8P), 8,
+            one_bytes.ctypes.data_as(C_U8P), None, None, None, None,
+            one_rel.ctypes.data_as(C_F32P), one_crc.ctypes.data_as(C_U8P),
+            one_ch1.ctypes.data_as(C_U8P), one_ch1b.ctypes.data_as(C_I8P), one_hist.ctypes.data_as(C_I32P),
+        ))
+        assert rc1 == (0 if ci_i == 3 else 1)
+        assert np.array_equal(one_bytes, pk_bytes[ci_i])
+        assert one_crc[0] == pk_crc[ci_i] and one_ch1[0] == pk_ch1[ci_i]
+        assert abs(float(one_rel[0]) - float(pk_rel[ci_i])) < 1e-6
+        assert np.array_equal(one_ch1b, pk_ch1_b[ci_i])
+
+    # Time 32 warm inline n_cws == 1 streaming calls on clean M_CW=16,384 CW
+    y_s1 = np.ascontiguousarray(mb_yf[0])
+    s_s1 = np.ascontiguousarray(mb_s2[0])
+    p_s1 = np.ascontiguousarray(mb_prbs[0])
+    cm_s1 = np.array([1], dtype=np.uint8)
+    t_inline = []
+    for _ in range(32):
+        ts = time.perf_counter()
+        assert int(lib.mlc_decode_cws_packed_batch_diag(
+            mb_codec.slot_l0, mb_codec.slot_l1, 1, N, N_ess, 3, None,
+            y_s1.ctypes.data_as(C_F32P), s_s1.ctypes.data_as(C_F32P),
+            mb_codec.d_scale.ctypes.data_as(C_F32P), mb_codec.band_id.ctypes.data_as(C_U8P),
+            mb_codec.mid_bits_band.ctypes.data_as(C_U8P), mb_codec.max_bkt_band.ctypes.data_as(C_U8P),
+            mb_codec.log_prior_bands.ctypes.data_as(C_F32P), mb_bes.ctypes.data_as(C_I32P), mb_bnb.ctypes.data_as(C_I32P),
+            mb_k_info, 100, ctypes.c_float(1.0), 80, ctypes.c_float(0.80),
+            1, cm_s1.ctypes.data_as(C_U8P), p_s1.ctypes.data_as(C_U8P), 8,
+            one_bytes.ctypes.data_as(C_U8P), None, None, None, None,
+            one_rel.ctypes.data_as(C_F32P), one_crc.ctypes.data_as(C_U8P),
+            one_ch1.ctypes.data_as(C_U8P), one_ch1b.ctypes.data_as(C_I8P), None,
+        )) == 1
+        t_inline.append((time.perf_counter() - ts) * 1e3)
+    print(
+        f"  [PASS] FL1 Bit-Packed Contract (mlc_decode_cws_packed_batch_diag): "
+        f"100% bit-exact vs np.packbits on M_CW=16384 & M_CW=9216 (cw_k_info={nb_k_info}, %8==6 tail=0xB4) | "
+        f"cw_rel/cw_crc_ok(0/1/2)/cw_ch1/cw_ch1_band/skip_mask/NULLs exact | "
+        f"n_cws=1 inline TLS fast-path={float(np.median(t_inline)):.3f} ms/CW!"
+    )
+
 
 # =============================================================================
 # [5/6] Thread-Safe Polyphase Kaiser-Sinc Warper Parity & 48/192 kHz Benchmark
@@ -1843,6 +2140,173 @@ static void *ks_san_concurrent_worker(void *arg) {
     // Hit cold polyphase cache concurrently from 8 outer threads, each spawning 4 inner threads!
     assert(kaiser_sinc_warp_f64(a->x_m, a->n, a->tq, a->n, taps[cfg], 256, betas[cfg], 4, a->y_m_out) == 0);
     assert(kaiser_sinc_warp_stereo_f64(a->x_s, a->n, a->tq, a->n, taps[cfg], 256, betas[cfg], 4, a->y_s_out) == 0);
+    return NULL;
+}
+
+typedef struct {
+    _Atomic int32_t *stop_flag;
+    int32_t sweep_slot;
+    int32_t L_fixed0;
+    int32_t L_fixed1;
+    int32_t n_syms;
+    int32_t cw_k_info;
+    int32_t cw_bytes;
+    int32_t packed_bytes;
+    const float *y_batch;
+    const float *s2_batch;
+    const float *d_scale;
+    const uint8_t *band_id;
+    const uint8_t *mid_band;
+    const uint8_t *mbkt_band;
+    const float *lp_2band;
+    const uint8_t *info_in;
+    const uint8_t *prbs_in;
+    const uint8_t *crcm_in;
+    const uint8_t *exp_packed;
+    const double *y_f64;
+    const double *s2_f64;
+    const double *dsc_f64;
+    int32_t f64_cw_bytes;
+    int role;
+    int32_t iters_done;
+    int32_t ok_decodes;
+} EvictStressArg;
+
+static void *fl3_evictor_worker(void *arg) {
+    EvictStressArg *a = (EvictStressArg *)arg;
+    if (a->role == 0) {
+        // Atomic live replacement across slots 1..15 (same L -> forces continuous ESSHandle alloc+swap+retire
+        // MID-DECODE while workers hold refcounted handles to old ESSHandle objects!)
+        for (int iter = 0; iter < 600; iter++) {
+            int32_t s = 1 + (iter % 15);
+            int32_t Lt = (s <= 7) ? a->L_fixed0 : a->L_fixed1;
+            int32_t kv = ess_init_from_sweep(s, a->sweep_slot, Lt);
+            assert(kv > 0);
+            assert(ess_get_k_bits(s) == kv);
+            assert(ess_get_max_bkt(s) >= 0);
+            a->iters_done++;
+        }
+    } else {
+        // Explicit ess_free(s) + varying-L reload across slots 16..31 (tests NULL slot + k_bits resize races!)
+        for (int iter = 0; iter < 600; iter++) {
+            int32_t s = 16 + (iter % 16);
+            ess_free(s);
+            int32_t Lt = 600 + ((iter * 137) % 4800);
+            int32_t kv = ess_init_from_sweep(s, a->sweep_slot, Lt);
+            assert(kv > 0);
+            int64_t mem = ess_get_allocated_bytes();
+            assert(mem > 0 && mem <= 10LL * 1024LL * 1024LL);
+            a->iters_done++;
+        }
+    }
+    return NULL;
+}
+
+static void *fl3_decode_stress_worker(void *arg) {
+    EvictStressArg *a = (EvictStressArg *)arg;
+    const int32_t n_syms = a->n_syms;
+    const int32_t pk_len = a->packed_bytes;
+    uint8_t *pk_out = (uint8_t *)malloc((size_t)4 * (size_t)pk_len);
+    uint8_t *io_out = (uint8_t *)malloc((size_t)4 * (size_t)a->cw_k_info);
+    float   *x_out  = (float *)malloc((size_t)4 * (size_t)n_syms * sizeof(float));
+    uint8_t *f64_ob = (uint8_t *)malloc((size_t)2 * (size_t)a->f64_cw_bytes);
+    uint8_t  ebits_in[1344], ebits_out[1344], eamps[256];
+    for (int i = 0; i < 1344; i++) ebits_in[i] = (uint8_t)((i * 29 + 5) & 1);
+    assert(pk_out && io_out && x_out && f64_ob);
+
+    while (atomic_load_explicit(a->stop_flag, memory_order_acquire) == 0 || a->iters_done < 24) {
+        int32_t it = a->iters_done++;
+        int32_t s_b0 = 1 + (it % 7);
+        int32_t s_b1 = 8 + (it % 8);
+        int32_t bes[2] = {s_b0, s_b1};
+        int32_t bnb[2] = {1, 3};
+
+        if (a->role == 0 || a->role == 1) {
+            // Single-CW inline streaming dispatch (n_cws == 1, warm per-thread TLS scratch, cw_k_info % 8 != 0!)
+            int32_t cw = it & 3;
+            float rel = 0.0f;
+            uint8_t crc_ok = 0u, ch1 = 0u;
+            int8_t ch1_b[2] = {-1, -1};
+            int32_t hist[2] = {0, 0};
+            int32_t rc = mlc_decode_cws_packed_batch_diag(
+                0, 1, 1, n_syms, 256, 2, NULL,
+                a->y_batch + (size_t)cw * (size_t)n_syms,
+                a->s2_batch + (size_t)cw * (size_t)n_syms,
+                a->d_scale, a->band_id, a->mid_band, a->mbkt_band, a->lp_2band,
+                bes, bnb, a->cw_k_info, 40, 1.0f, 40, 0.80f,
+                1, a->crcm_in + cw, a->prbs_in + (size_t)cw * (size_t)a->cw_bytes, 4,
+                pk_out, NULL, NULL, NULL, NULL, &rel, &crc_ok, &ch1, ch1_b, hist
+            );
+            assert(rc == 1 && crc_ok == 1u && rel > 10.0f);
+            assert(memcmp(pk_out, a->exp_packed + (size_t)cw * (size_t)pk_len, (size_t)pk_len) == 0);
+            a->ok_decodes++;
+        } else if (a->role == 2) {
+            // Multi-threaded 4-CW packed decode on churning slots 1..15
+            float rel[4]; uint8_t crc_ok[4], ch1[4]; int8_t ch1_b[8]; int32_t hist[2];
+            int32_t rc = mlc_decode_cws_packed_batch_diag(
+                0, 1, 4, n_syms, 256, 2, NULL,
+                a->y_batch, a->s2_batch, a->d_scale, a->band_id, a->mid_band, a->mbkt_band, a->lp_2band,
+                bes, bnb, a->cw_k_info, 40, 1.0f, 40, 0.80f,
+                1, a->crcm_in, a->prbs_in, 2,
+                pk_out, NULL, NULL, NULL, NULL, rel, crc_ok, ch1, ch1_b, hist
+            );
+            assert(rc == 4);
+            assert(memcmp(pk_out, a->exp_packed, (size_t)4 * (size_t)pk_len) == 0);
+            a->ok_decodes += rc;
+        } else if (a->role == 3) {
+            // Multi-threaded 4-CW full_batch_diag + encode on churning slots 1..15 + NULL-churning slots 16..31
+            int32_t st0[4], st1[4], ee[4], cm[4], co[4], hist[2];
+            int32_t rc = mlc_decode_cws_full_batch_diag(
+                0, 1, 4, n_syms, 256, 2, NULL,
+                a->y_batch, a->s2_batch, a->d_scale, a->band_id, a->mid_band, a->mbkt_band, a->lp_2band,
+                bes, bnb, a->cw_k_info, 40, 1.0f, 40, 0.80f,
+                1, a->crcm_in, a->prbs_in, 2,
+                io_out, NULL, st0, st1, ee, cm, co, hist, NULL
+            );
+            assert(rc == 4);
+            // Also probe slots 16..31 (which Evictor 1 actively ess_free()s and resizes!) -> must never crash/UAF!
+            int32_t ev_bes[2] = {16 + (it % 8), 24 + (it % 8)};
+            int32_t rc_ev = mlc_decode_cws_packed_batch_diag(
+                0, 1, 1, n_syms, 256, 2, NULL,
+                a->y_batch, a->s2_batch, a->d_scale, a->band_id, a->mid_band, a->mbkt_band, a->lp_2band,
+                ev_bes, bnb, a->cw_k_info, 20, 1.0f, 20, 0.80f,
+                0, NULL, NULL, 1,
+                pk_out, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            );
+            assert(rc_ev >= -1 && rc_ev <= 1);
+            a->ok_decodes += rc;
+        } else if (a->role == 4) {
+            // Concurrent mlc_encode_cws_batch + direct ess_encode/ess_decode on churning slots 1..31
+            int32_t rc_e = mlc_encode_cws_batch(
+                0, 1, 4, n_syms, 256, 2,
+                a->d_scale, a->band_id, a->mid_band, bes, bnb, a->cw_k_info, a->info_in, 2, x_out
+            );
+            assert(rc_e == 4);
+            int32_t s_ev = 16 + (it % 16);
+            int32_t er = ess_encode(s_ev, ebits_in, eamps);
+            if (er == 0) {
+                int32_t dr = ess_decode(s_ev, eamps, ebits_out);
+                assert(dr == 0 || dr == -1 || dr == -2);
+            }
+            a->ok_decodes += rc_e;
+        } else {
+            // Concurrent Track-3 FP64 mlc_decode_batch_f64_mt on churning slots 16..31 (NULL/resize safe!)
+            int32_t es_f64[4] = {16 + (it % 4), 20 + (it % 4), 24 + (it % 4), 28 + (it % 4)};
+            uint8_t mid_f64[2] = {9, 9};
+            uint8_t mbkt_f64[2] = {31, 31};
+            int32_t st0[2], st1[2], ee[2];
+            uint8_t cok[2], ch1[2];
+            int32_t rc_f = mlc_decode_batch_f64_mt(
+                0, 1, a->y_f64, a->s2_f64, a->dsc_f64, a->band_id, mid_f64, mbkt_f64, a->lp_2band,
+                es_f64, 256, 2, a->f64_cw_bytes, 20, 20, 0.90f, 0.85f, 0, 2,
+                f64_ob, NULL, st0, st1, ee, cok, ch1
+            );
+            assert(rc_f == 0 || rc_f == -1);
+            a->ok_decodes++;
+        }
+    }
+
+    free(pk_out); free(io_out); free(x_out); free(f64_ob);
     return NULL;
 }
 
@@ -2159,8 +2623,161 @@ int main(void) {
     free(b0_h); free(b1_h); free(ea_h); free(mv_h); free(sg_h); free(qu_h);
     free(pl_in); free(pl_out);
     free(b0_tx); free(b1_tx); free(ea_tx); free(mv_tx); free(sg_tx); free(ai_tx); free(x_tx);
-    ess_free(0); ess_free(1); ess_free(2);
-    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d, M_CW=9216+16384_diag_8T_OK, KS_warp_8x4T_OK)\n", passed, n_cw, sm);
+    for (int s = 0; s < 32; s++) ess_free(s);
+    assert(ess_get_allocated_bytes() == 0);
+
+    // 5. Phase C2 FL3 + FL1 Forced 32-Slot Concurrent LRU Eviction + Multi-Threaded CW Decode Stress Test!
+    //    - Pin ONE 6.17 MB sweep table (N=256, L_max=6000) in slot 0, populate all 31 view slots 1..31
+    //    - Assert total ESS table RAM <= 10 MB (exact 6.17 MB, 31x savings)
+    //    - Construct 2-band M_CW=1024 with EXPLICIT cw_k_info % 8 != 0 (trailing bits preserved!)
+    //    - Run 2 evictor threads + 6 concurrent worker threads (inline n_cws=1 packed, 4-CW packed,
+    //      4-CW full_diag, encode_cws_batch, direct ess_encode/decode, Track-3 FP64 batch)
+    //    - Free slot 0 while slots 1..15 remain live, verify refcount survival, then free all & assert 0 leaked bytes!
+    int32_t L_max_st = 6000;
+    int32_t *k_st = (int32_t *)malloc((size_t)(L_max_st + 1) * sizeof(int32_t));
+    assert(k_st != NULL);
+    assert(ess_init_sweep(0, 256, L_max_st, w, k_st) > 1100);
+    int64_t base_ram = ess_get_allocated_bytes();
+    assert(base_ram == (int64_t)(257 * (L_max_st + 1) * 4) && base_ram <= 10LL * 1024LL * 1024LL);
+
+    int32_t L_fix0 = -1, L_fix1 = -1;
+    for (int32_t Lc = 1500; Lc < 3500; Lc++) {
+        if (L_fix0 < 0 && (k_st[Lc] & 7) == 6) L_fix0 = Lc;
+        if (L_fix1 < 0 && (k_st[Lc] & 7) == 0) L_fix1 = Lc;
+        if (L_fix0 > 0 && L_fix1 > 0) break;
+    }
+    assert(L_fix0 > 0 && L_fix1 > 0);
+    for (int s = 1; s <= 31; s++) {
+        int32_t Lt = (s <= 7) ? L_fix0 : ((s <= 15) ? L_fix1 : (700 + s * 140));
+        assert(ess_init_from_sweep(s, 0, Lt) == k_st[Lt]);
+    }
+    assert(ess_get_allocated_bytes() == base_ram);
+
+    uint8_t st_bid[1024];
+    for (int i = 0; i < 1024; i++) st_bid[i] = (i < 256) ? 0u : 1u;
+    uint8_t st_mid[2] = {6u, 5u};
+    uint8_t st_mbkt[2] = {(uint8_t)ess_get_max_bkt(1), (uint8_t)ess_get_max_bkt(8)};
+    float st_dsc[1024];
+    double st_dsc64[1024];
+    for (int i = 0; i < 1024; i++) {
+        st_dsc[i] = (st_bid[i] == 0u) ? (1.0f / 2048.0f) : (1.0f / 1024.0f);
+        st_dsc64[i] = 1.0 / (double)(1 << 15);
+    }
+    float st_lp[64];
+    for (int b = 0; b < 2; b++) {
+        for (int a = 0; a < 32; a++) st_lp[b * 32 + a] = (a <= st_mbkt[b]) ? -logf(32.0f) : -1e30f;
+    }
+    int32_t st_k_info = 512 + 896 + k_st[L_fix0] + 3 * k_st[L_fix1] + 256 * 7 + 768 * 6;
+    assert((st_k_info & 7) == 6);
+    int32_t st_cw_bytes = st_k_info >> 3;
+    int32_t st_pk_bytes = (st_k_info + 7) >> 3;
+    assert(st_pk_bytes == st_cw_bytes + 1);
+
+    uint8_t *st_info = (uint8_t *)calloc((size_t)4 * (size_t)st_k_info, 1u);
+    uint8_t *st_prbs = (uint8_t *)malloc((size_t)4 * (size_t)st_cw_bytes);
+    uint8_t *st_exp_pk = (uint8_t *)calloc((size_t)4 * (size_t)st_pk_bytes, 1u);
+    uint8_t *st_raw = (uint8_t *)malloc((size_t)st_cw_bytes);
+    uint8_t  st_crcm[4] = {1u, 1u, 1u, 1u};
+    for (int c = 0; c < 4; c++) {
+        for (int bi = 0; bi < st_cw_bytes - 4; bi++) st_raw[bi] = (uint8_t)((c * 53 + bi * 11 + 3) & 0xFF);
+        uint32_t crc = mlc_crc32(st_raw, st_cw_bytes - 4);
+        st_raw[st_cw_bytes - 4] = (uint8_t)(crc >> 24);
+        st_raw[st_cw_bytes - 3] = (uint8_t)(crc >> 16);
+        st_raw[st_cw_bytes - 2] = (uint8_t)(crc >> 8);
+        st_raw[st_cw_bytes - 1] = (uint8_t)(crc & 0xFFu);
+        for (int bi = 0; bi < st_cw_bytes; bi++) {
+            uint8_t m = (uint8_t)((c * 17 + bi * 31 + 9) & 0xFF);
+            st_prbs[c * st_cw_bytes + bi] = m;
+            uint8_t scr = st_raw[bi] ^ m;
+            st_exp_pk[c * st_pk_bytes + bi] = scr;
+            uint8_t *dst = st_info + (size_t)c * (size_t)st_k_info + ((size_t)bi << 3);
+            for (int b = 0; b < 8; b++) dst[b] = (uint8_t)((scr >> (7 - b)) & 1u);
+        }
+        // Non-zero 6 trailing bits: 1,0,1,1,0,1 -> final packed byte 0xB4!
+        static const uint8_t tail6[6] = {1, 0, 1, 1, 0, 1};
+        memcpy(st_info + (size_t)c * (size_t)st_k_info + ((size_t)st_cw_bytes << 3), tail6, 6u);
+        st_exp_pk[c * st_pk_bytes + st_cw_bytes] = 0xB4u;
+    }
+    free(st_raw);
+
+    float *st_y  = (float *)malloc((size_t)4 * 1024u * sizeof(float));
+    float *st_s2 = (float *)malloc((size_t)4 * 1024u * sizeof(float));
+    int32_t st_bes_init[2] = {1, 8}, st_bnb_init[2] = {1, 3};
+    assert(mlc_encode_cws_batch(0, 1, 4, 1024, 256, 2, st_dsc, st_bid, st_mid, st_bes_init, st_bnb_init, st_k_info, st_info, 4, st_y) == 4);
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < 1024; i++) {
+            float sg = 0.58f * st_dsc[i];
+            st_s2[c * 1024 + i] = sg * sg;
+        }
+    }
+    // Inject deterministic 1-slip on CW 1 (band 0) and 2-slip on CW 2 (band 0 + band 1)
+    st_y[1 * 1024 + 80]  += (st_y[1 * 1024 + 80]  < 0.0f ? 4.18f : -4.18f) * st_dsc[80];
+    st_y[2 * 1024 + 90]  += (st_y[2 * 1024 + 90]  < 0.0f ? 4.18f : -4.18f) * st_dsc[90];
+    st_y[2 * 1024 + 600] += (st_y[2 * 1024 + 600] < 0.0f ? 4.18f : -4.18f) * st_dsc[600];
+
+    double *st_yf64 = (double *)calloc((size_t)2 * 1024u, sizeof(double));
+    double *st_s2f64 = (double *)malloc((size_t)2 * 1024u * sizeof(double));
+    for (int i = 0; i < 2048; i++) st_s2f64[i] = (0.55 * st_dsc64[0]) * (0.55 * st_dsc64[0]);
+
+    _Atomic int32_t stop_stress;
+    atomic_init(&stop_stress, 0);
+    pthread_t ev_th[2], wk_th[6];
+    EvictStressArg ev_args[2], wk_args[6];
+    for (int i = 0; i < 2; i++) {
+        memset(&ev_args[i], 0, sizeof(ev_args[i]));
+        ev_args[i].stop_flag = &stop_stress;
+        ev_args[i].sweep_slot = 0;
+        ev_args[i].L_fixed0 = L_fix0;
+        ev_args[i].L_fixed1 = L_fix1;
+        ev_args[i].role = i;
+        assert(pthread_create(&ev_th[i], NULL, fl3_evictor_worker, &ev_args[i]) == 0);
+    }
+    for (int i = 0; i < 6; i++) {
+        memset(&wk_args[i], 0, sizeof(wk_args[i]));
+        wk_args[i].stop_flag = &stop_stress;
+        wk_args[i].sweep_slot = 0;
+        wk_args[i].L_fixed0 = L_fix0;
+        wk_args[i].L_fixed1 = L_fix1;
+        wk_args[i].n_syms = 1024;
+        wk_args[i].cw_k_info = st_k_info;
+        wk_args[i].cw_bytes = st_cw_bytes;
+        wk_args[i].packed_bytes = st_pk_bytes;
+        wk_args[i].y_batch = st_y;
+        wk_args[i].s2_batch = st_s2;
+        wk_args[i].d_scale = st_dsc;
+        wk_args[i].band_id = st_bid;
+        wk_args[i].mid_band = st_mid;
+        wk_args[i].mbkt_band = st_mbkt;
+        wk_args[i].lp_2band = st_lp;
+        wk_args[i].info_in = st_info;
+        wk_args[i].prbs_in = st_prbs;
+        wk_args[i].crcm_in = st_crcm;
+        wk_args[i].exp_packed = st_exp_pk;
+        wk_args[i].y_f64 = st_yf64;
+        wk_args[i].s2_f64 = st_s2f64;
+        wk_args[i].dsc_f64 = st_dsc64;
+        wk_args[i].f64_cw_bytes = 2048;
+        wk_args[i].role = i;
+        assert(pthread_create(&wk_th[i], NULL, fl3_decode_stress_worker, &wk_args[i]) == 0);
+    }
+    for (int i = 0; i < 2; i++) pthread_join(ev_th[i], NULL);
+    // Free parent sweep slot 0 WHILE all 6 worker threads are STILL decoding from derived views 1..31!
+    ess_free(0);
+    assert(ess_get_allocated_bytes() == base_ram);
+    atomic_store_explicit(&stop_stress, 1, memory_order_release);
+    int32_t tot_stress_ok = 0;
+    for (int i = 0; i < 6; i++) {
+        pthread_join(wk_th[i], NULL);
+        assert(wk_args[i].ok_decodes > 0);
+        tot_stress_ok += wk_args[i].ok_decodes;
+    }
+    for (int s = 0; s < 32; s++) ess_free(s);
+    assert(ess_get_allocated_bytes() == 0);
+    free(k_st); free(st_info); free(st_prbs); free(st_exp_pk);
+    free(st_y); free(st_s2); free(st_yf64); free(st_s2f64);
+
+    printf("SAN_SMOKE_OK (passed=%d/%d, chase1_mask=%d, M_CW=9216+16384_diag_8T_OK, KS_warp_8x4T_OK, FL3_32slot_evict_ram=%.2fMB_ok=%d_leak=0B)\n",
+           passed, n_cw, sm, (double)base_ram / 1e6, tot_stress_ok);
     return 0;
 }
 """
@@ -2179,7 +2796,7 @@ def run_bench_6_sanitizers() -> None:
 
         for label, san_flags in [
             ("ASan + UBSan", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]),
-            ("TSan (8x4T)", ["-fsanitize=thread"]),
+            ("TSan (32-slot)", ["-fsanitize=thread"]),
         ]:
             bin_path = Path(td) / ("smoke_" + label.split()[0].lower())
             cmd = [

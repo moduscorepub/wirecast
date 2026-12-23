@@ -390,7 +390,7 @@ int main(void) {
         mlc_ldpc_encode(1, b1, b1 + k1);
         for (int bi = 0; bi < n_blks; bi++) {
             assert(ess_encode(eslots[bi], bits_cw + pos, eamp + bi * 256) == 0);
-            pos += g_ess[eslots[bi]].k_bits;
+            pos += ess_get_k_bits(eslots[bi]);
         }
         memcpy(sgn, bits_cw + pos, (size_t)m_cw); pos += m_cw;
         for (int s = 0; s < m_cw; s++) {

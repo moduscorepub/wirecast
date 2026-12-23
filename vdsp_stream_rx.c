@@ -1157,6 +1157,7 @@ static void tracked_eq_worker_run(TrackedEqJob *job, VdspScratch *sc) {
         }
 
         double tau_ml = ml_fit_tau_small(pj_re, pj_im, w_tot, k_pil, n_pil, pt_ds, job->n_fft, 2.0);
+        const double tau_ml_raw = tau_ml;
         double d_dt = tau_ml - pt_ds;
 
         double cL_re = 0.0, cL_im = 0.0, cR_re = 0.0, cR_im = 0.0;
@@ -1219,7 +1220,7 @@ static void tracked_eq_worker_run(TrackedEqJob *job, VdspScratch *sc) {
         }
         job->evm_L_out[ds] = evmL / w_pL_sum;
         job->evm_R_out[ds] = evmR / w_pR_sum;
-        if (job->tau_out) job->tau_out[ds] = tau_ml;
+        if (job->tau_out) job->tau_out[ds] = (job->aic_freeze == 2) ? tau_ml_raw : tau_ml;
         if (job->cL_out) { job->cL_out[(size_t)ds * 2u] = cL_re; job->cL_out[(size_t)ds * 2u + 1u] = cL_im; }
         if (job->cR_out) { job->cR_out[(size_t)ds * 2u] = cR_re; job->cR_out[(size_t)ds * 2u + 1u] = cR_im; }
 
@@ -1462,6 +1463,293 @@ int32_t vdsp_gather_pas_cws_f32(
         y_cws_out[i]  = (float)(eq_grid_c128[ei] * s2);
         s2_cws_out[i] = (float)(nvar_grid_f64[ni] * nv_mult);
     }
+    return 0;
+}
+
+// =============================================================================
+// 2d. Batched pthread vDSP_fft_zroptD Stereo Bin Extractor (No MIMO Matrix Needed)
+//     Directly accelerates training, pb-probe, recollect, and batch RX in speedcast_modem.py!
+// =============================================================================
+
+typedef struct {
+    const double  *rx_lr;
+    int64_t        n_frames;
+    const int64_t *sym_i0;
+    int32_t        n_syms;
+    int32_t        n_fft;
+    int            log2n;
+    const int32_t *bins;
+    int32_t        n_bins;
+    double        *yl_out;
+    double        *yr_out;
+    _Atomic int32_t next_sym;
+} BatchBinsJob;
+
+static void batch_bins_worker_run(BatchBinsJob *job, VdspScratch *sc) {
+    const int32_t half = job->n_fft >> 1;
+    const int32_t n_bins = job->n_bins;
+    const int32_t *bins = job->bins;
+
+    DSPDoubleSplitComplex AL = { sc->a_re,  sc->a_im  };
+    DSPDoubleSplitComplex CL = { sc->c_re,  sc->c_im  };
+    DSPDoubleSplitComplex AR = { sc->a2_re, sc->a2_im };
+    DSPDoubleSplitComplex CR = { sc->c2_re, sc->c2_im };
+    DSPDoubleSplitComplex B  = { sc->b_re,  sc->b_im  };
+
+    for (;;) {
+        int32_t ds = atomic_fetch_add_explicit(&job->next_sym, 1, memory_order_relaxed);
+        if (ds >= job->n_syms) break;
+
+        const double *sym_ptr = job->rx_lr + (size_t)job->sym_i0[ds] * 2u;
+        deinterleave_stereo_to_vdsp_split(sym_ptr, half, sc->a_re, sc->a_im, sc->a2_re, sc->a2_im);
+
+        if (job->yl_out) {
+            vDSP_fft_zroptD(g_fft_setup, &AL, 1, &CL, 1, &B, (vDSP_Length)job->log2n, kFFTDirection_Forward);
+            double *outL = job->yl_out + (size_t)ds * (size_t)n_bins * 2u;
+            for (int32_t k = 0; k < n_bins; k++) {
+                double re, im;
+                fetch_vdsp_bin_scaled(sc->c_re, sc->c_im, half, bins[k], &re, &im);
+                outL[(size_t)k * 2u]      = re;
+                outL[(size_t)k * 2u + 1u] = im;
+            }
+        }
+        if (job->yr_out) {
+            vDSP_fft_zroptD(g_fft_setup, &AR, 1, &CR, 1, &B, (vDSP_Length)job->log2n, kFFTDirection_Forward);
+            double *outR = job->yr_out + (size_t)ds * (size_t)n_bins * 2u;
+            for (int32_t k = 0; k < n_bins; k++) {
+                double re, im;
+                fetch_vdsp_bin_scaled(sc->c2_re, sc->c2_im, half, bins[k], &re, &im);
+                outR[(size_t)k * 2u]      = re;
+                outR[(size_t)k * 2u + 1u] = im;
+            }
+        }
+    }
+}
+
+static void *batch_bins_pthread_entry(void *arg) {
+    BatchBinsJob *job = (BatchBinsJob *)arg;
+    VdspScratch *sc = vdsp_alloc_scratch();
+    if (sc) {
+        batch_bins_worker_run(job, sc);
+        vdsp_destroy_scratch(sc);
+    }
+    return NULL;
+}
+
+int32_t vdsp_batch_rfft_stereo_bins_f64(
+    const double  *rx_lr,
+    int64_t        n_frames,
+    const int64_t *sym_i0,
+    int32_t        n_syms,
+    int32_t        n_fft,
+    const int32_t *bins,
+    int32_t        n_bins,
+    int32_t        n_threads,
+    double        *yl_c128_out,
+    double        *yr_c128_out
+) {
+    int log2n = vdsp_log2n_checked(n_fft);
+    if (log2n < 0 || !rx_lr || !sym_i0 || !bins || n_frames < (int64_t)n_fft || n_syms < 0 || n_bins <= 0) {
+        return -1;
+    }
+    if (n_syms == 0 || (!yl_c128_out && !yr_c128_out)) return 0;
+    if (!vdsp_ensure_init()) return -1;
+
+    const int32_t half = n_fft >> 1;
+    for (int32_t k = 0; k < n_bins; k++) {
+        if (bins[k] < 0 || bins[k] > half) return -1;
+    }
+    for (int32_t ds = 0; ds < n_syms; ds++) {
+        if (sym_i0[ds] < 0 || sym_i0[ds] + (int64_t)n_fft > n_frames) return -1;
+    }
+
+    BatchBinsJob job;
+    job.rx_lr    = rx_lr;
+    job.n_frames = n_frames;
+    job.sym_i0   = sym_i0;
+    job.n_syms   = n_syms;
+    job.n_fft    = n_fft;
+    job.log2n    = log2n;
+    job.bins     = bins;
+    job.n_bins   = n_bins;
+    job.yl_out   = yl_c128_out;
+    job.yr_out   = yr_c128_out;
+    atomic_init(&job.next_sym, 0);
+
+    int32_t nt = resolve_n_threads(n_threads, n_syms);
+    if (nt <= 1) {
+        VdspScratch *sc = vdsp_get_tls_scratch();
+        if (!sc) return -1;
+        batch_bins_worker_run(&job, sc);
+        return 0;
+    }
+
+    pthread_t th[16];
+    int32_t spawned = 0;
+    for (int32_t t = 0; t < nt - 1; t++) {
+        if (pthread_create(&th[t], NULL, batch_bins_pthread_entry, &job) == 0) {
+            spawned++;
+        } else {
+            break;
+        }
+    }
+    VdspScratch *sc_main = vdsp_get_tls_scratch();
+    if (!sc_main && spawned == 0) return -1;
+    if (sc_main) {
+        batch_bins_worker_run(&job, sc_main);
+    }
+    for (int32_t t = 0; t < spawned; t++) {
+        pthread_join(th[t], NULL);
+    }
+    return 0;
+}
+
+// =============================================================================
+// 2e. Fused C99 Causal 1-Pole AC-Coupling IIR + Centered MMSE-TEQ FIR (NEON)
+//     Exact parity (< 1e-14) with scipy.signal.lfilter([b0,b1],[1,a1]) +
+//     np.convolve(x, w)[n_taps/2 : n_taps/2 + n_frames] on interleaved stereo FP64.
+// =============================================================================
+
+int32_t vdsp_apply_iir_teq_stereo_f64(
+    const double *rx_lr,
+    int64_t       n_frames,
+    int32_t       use_iir,
+    double        b0,
+    double        b1,
+    double        a1,
+    const double *wL_fir,
+    const double *wR_fir,
+    int32_t       n_taps,
+    double       *out_lr
+) {
+    if (!rx_lr || !out_lr || n_frames < 0 || n_taps < 0 || n_taps > 64) {
+        return -1;
+    }
+    if (n_frames == 0) return 0;
+
+    const int has_fir = ((wL_fir != NULL) || (wR_fir != NULL)) && (n_taps > 0);
+
+    // Case 1: Neither IIR nor FIR -> fast copy
+    if (!use_iir && !has_fir) {
+        if (out_lr != rx_lr) {
+            memcpy(out_lr, rx_lr, (size_t)n_frames * 2u * sizeof(double));
+        }
+        return 0;
+    }
+
+    // Case 2: IIR only -> single streaming pass (supports rx_lr == out_lr!)
+    if (use_iir && !has_fir) {
+        double xL_prev = 0.0, yL_prev = 0.0;
+        double xR_prev = 0.0, yR_prev = 0.0;
+        for (int64_t i = 0; i < n_frames; i++) {
+            double xL = rx_lr[(size_t)i * 2u];
+            double xR = rx_lr[(size_t)i * 2u + 1u];
+            double yL = b0 * xL + b1 * xL_prev - a1 * yL_prev;
+            double yR = b0 * xR + b1 * xR_prev - a1 * yR_prev;
+            xL_prev = xL; yL_prev = yL;
+            xR_prev = xR; yR_prev = yR;
+            out_lr[(size_t)i * 2u]      = yL;
+            out_lr[(size_t)i * 2u + 1u] = yR;
+        }
+        return 0;
+    }
+
+    // Case 3: FIR (with optional preceding IIR)
+    const double *src_lr = rx_lr;
+    double *tmp_heap = NULL;
+    double tmp_stack[2048 * 2]; // 32 KB stack-safe for small streaming chunks
+    if (use_iir || rx_lr == out_lr) {
+        double *mid = tmp_stack;
+        if (n_frames > 2048) {
+            tmp_heap = (double *)malloc((size_t)n_frames * 2u * sizeof(double));
+            if (!tmp_heap) return -1;
+            mid = tmp_heap;
+        }
+        if (use_iir) {
+            double xL_prev = 0.0, yL_prev = 0.0;
+            double xR_prev = 0.0, yR_prev = 0.0;
+            for (int64_t i = 0; i < n_frames; i++) {
+                double xL = rx_lr[(size_t)i * 2u];
+                double xR = rx_lr[(size_t)i * 2u + 1u];
+                double yL = b0 * xL + b1 * xL_prev - a1 * yL_prev;
+                double yR = b0 * xR + b1 * xR_prev - a1 * yR_prev;
+                xL_prev = xL; yL_prev = yL;
+                xR_prev = xR; yR_prev = yR;
+                mid[(size_t)i * 2u]      = yL;
+                mid[(size_t)i * 2u + 1u] = yR;
+            }
+        } else {
+            memcpy(mid, rx_lr, (size_t)n_frames * 2u * sizeof(double));
+        }
+        src_lr = mid;
+    }
+
+    const int32_t c_mid = n_taps / 2;
+    _Alignas(16) double w_pair[64][2];
+    for (int32_t j = 0; j < n_taps; j++) {
+        w_pair[j][0] = wL_fir ? wL_fir[j] : ((j == c_mid) ? 1.0 : 0.0);
+        w_pair[j][1] = wR_fir ? wR_fir[j] : ((j == c_mid) ? 1.0 : 0.0);
+    }
+
+    int64_t i_lo = (int64_t)(n_taps - 1 - c_mid);
+    int64_t i_hi = n_frames - (int64_t)c_mid;
+    if (i_lo < 0) i_lo = 0;
+    if (i_lo > n_frames) i_lo = n_frames;
+    if (i_hi < i_lo) i_hi = i_lo;
+
+    // Left boundary (clamped zero-padded convolution)
+    for (int64_t i = 0; i < i_lo; i++) {
+        double aL = 0.0, aR = 0.0;
+        for (int32_t j = 0; j < n_taps; j++) {
+            int64_t k = i + (int64_t)c_mid - (int64_t)j;
+            if (k >= 0 && k < n_frames) {
+                aL += src_lr[(size_t)k * 2u]      * w_pair[j][0];
+                aR += src_lr[(size_t)k * 2u + 1u] * w_pair[j][1];
+            }
+        }
+        out_lr[(size_t)i * 2u]      = aL;
+        out_lr[(size_t)i * 2u + 1u] = aR;
+    }
+
+    // Interior fast path (zero bounds checks; fused L+R NEON FMA!)
+    for (int64_t i = i_lo; i < i_hi; i++) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t acc = vdupq_n_f64(0.0);
+        const double *base = src_lr + (size_t)(i + (int64_t)c_mid) * 2u;
+        for (int32_t j = 0; j < n_taps; j++) {
+            float64x2_t xv = vld1q_f64(base - (size_t)j * 2u);
+            float64x2_t wv = vld1q_f64(w_pair[j]);
+            acc = vfmaq_f64(acc, xv, wv);
+        }
+        vst1q_f64(out_lr + (size_t)i * 2u, acc);
+#else
+        double aL = 0.0, aR = 0.0;
+        const double *base = src_lr + (size_t)(i + (int64_t)c_mid) * 2u;
+        for (int32_t j = 0; j < n_taps; j++) {
+            const double *xp = base - (size_t)j * 2u;
+            aL += xp[0] * w_pair[j][0];
+            aR += xp[1] * w_pair[j][1];
+        }
+        out_lr[(size_t)i * 2u]      = aL;
+        out_lr[(size_t)i * 2u + 1u] = aR;
+#endif
+    }
+
+    // Right boundary
+    for (int64_t i = i_hi; i < n_frames; i++) {
+        double aL = 0.0, aR = 0.0;
+        for (int32_t j = 0; j < n_taps; j++) {
+            int64_t k = i + (int64_t)c_mid - (int64_t)j;
+            if (k >= 0 && k < n_frames) {
+                aL += src_lr[(size_t)k * 2u]      * w_pair[j][0];
+                aR += src_lr[(size_t)k * 2u + 1u] * w_pair[j][1];
+            }
+        }
+        out_lr[(size_t)i * 2u]      = aL;
+        out_lr[(size_t)i * 2u + 1u] = aR;
+    }
+
+    free(tmp_heap);
     return 0;
 }
 
@@ -1792,7 +2080,8 @@ static size_t pt_consume_locked_y3(
     double *tau_out,
     double *tau_detrend_out,
     size_t max_out,
-    size_t emitted_now
+    size_t emitted_now,
+    int is_flush_ext
 ) {
     // Rotate R by frozen rot_r and combine common-mode
     const double yLr = y3[0], yLi = y3[1];
@@ -1814,8 +2103,8 @@ static size_t pt_consume_locked_y3(
         pt->prev_ph_raw = ph_raw;
     }
 
-    // Online causal settled telemetry (q >= PT_Q_TELEM)
-    if (q >= PT_Q_TELEM) {
+    // Online causal settled telemetry (strictly real observed samples q >= PT_Q_TELEM, never flush mirror!)
+    if (!is_flush_ext && q >= PT_Q_TELEM) {
         // diff_lr = angle(y3L * conj(y3R * rot_r))
         double d_re = yLr * yRr + yLi * yRi;
         double d_im = yLi * yRr - yLr * yRi;
@@ -1911,17 +2200,52 @@ static size_t pt_step_stage3(
                 pt->rot_r_im = 0.0;
             }
             pt->lr_locked = 1;
+
+            // Phase-continuous symmetric left-edge mirror-startup at q_anchor_L = 6 (t_y2 = +32 samp):
+            // Eliminates Stage-3's 0..50 ms causal zero-pad transient (< 1 ns vs 250 ns!), essential
+            // for N=2048/CP=64 short-reuse bursts whose 4x N=1024 training sits in [0..90 ms]!
+            // Strictly zero extra latency (runs once at q==47 before emitting init_y3; untouched for q>=70).
+            const uint64_t q_anc = 6u;
+            double ac_re = 0.0, ac_im = 0.0;
+            double prev_br = 0.0, prev_bi = 0.0;
+            for (int i = 4; i < pt->init_count; i++) {
+                double yLr = pt->init_y3[i][0], yLi = pt->init_y3[i][1];
+                double yRr = pt->init_y3[i][2] * pt->rot_r_re - pt->init_y3[i][3] * pt->rot_r_im;
+                double yRi = pt->init_y3[i][2] * pt->rot_r_im + pt->init_y3[i][3] * pt->rot_r_re;
+                double br = yLr + yRr, bi = yLi + yRi;
+                if (i > 4) {
+                    ac_re += br * prev_br + bi * prev_bi;
+                    ac_im += bi * prev_br - br * prev_bi;
+                }
+                prev_br = br; prev_bi = bi;
+            }
+            const double w_step = (hypot(ac_re, ac_im) > 1e-18) ? atan2(ac_im, ac_re) : 0.0;
+            for (int k = 1; k <= 38; k++) {
+                const size_t i_src = (size_t)((q_anc + (uint64_t)k) & PT_HIST_MASK);
+                const size_t i_dst = (size_t)((q_anc - (uint64_t)k) & PT_HIST_MASK);
+                const double ang = -2.0 * w_step * (double)k;
+                const double ca = cos(ang), sa = sin(ang);
+                const double lre = pt->s3_hist[i_src][0], lim = pt->s3_hist[i_src][1];
+                const double rre = pt->s3_hist[i_src][2], rim = pt->s3_hist[i_src][3];
+                pt->s3_hist[i_dst][0] = lre * ca - lim * sa;
+                pt->s3_hist[i_dst][1] = lre * sa + lim * ca;
+                pt->s3_hist[i_dst][2] = rre * ca - rim * sa;
+                pt->s3_hist[i_dst][3] = rre * sa + rim * ca;
+            }
             for (int i = 0; i < pt->init_count; i++) {
+                uint64_t qi = (uint64_t)(PT_Q_BUF0 + i);
+                double y3_clean[4];
+                sym_fir_eval_quad(pt->s3_hist, qi, pt->h3, PT_L3, y3_clean);
                 emitted_now = pt_consume_locked_y3(
-                    pt, (int64_t)(PT_Q_BUF0 + i), pt->init_y3[i],
-                    tau_out, tau_detrend_out, max_out, emitted_now
+                    pt, (int64_t)qi, y3_clean,
+                    tau_out, tau_detrend_out, max_out, emitted_now, 0
                 );
             }
         }
         return emitted_now;
     }
 
-    return pt_consume_locked_y3(pt, q, y3, tau_out, tau_detrend_out, max_out, emitted_now);
+    return pt_consume_locked_y3(pt, q, y3, tau_out, tau_detrend_out, max_out, emitted_now, 0);
 }
 
 static size_t pt_push_one_sample(
@@ -2136,7 +2460,40 @@ int64_t pilot_tracker_flush(
         for (int i = 0; i < pt->init_count; i++) {
             emitted = pt_consume_locked_y3(
                 pt, (int64_t)(PT_Q_BUF0 + i), pt->init_y3[i],
-                tau_out, NULL, max_tau_out, emitted
+                tau_out, NULL, max_tau_out, emitted, 0
+            );
+        }
+    }
+
+    // Phase-continuous symmetric mirror-drain of Stage-3 (PT_M3 = 32 steps @ fs/64, < 5 us!):
+    // Recovers real DPLL modulation all the way to n_in - (gd1 + gd2) = n_in - 352 samples
+    // so even N=2048/CP=64 10 ms short-tail bursts track 35 Hz DPLL through the very last symbol!
+    if (pt->lr_locked && pt->q_s2 > (uint64_t)(PT_M3 + 4)) {
+        const uint64_t q_anchor = pt->q_s2 - 1u;
+        double slope = pt->last_slope_samp_per_samp;
+        if (pt->ols_n < 16u && pt->ph_ring_cnt >= 2) {
+            double dph_step = pt->ph_ring[pt->ph_ring_cnt - 1] - pt->ph_ring[pt->ph_ring_cnt - 2];
+            slope = -(dph_step * pt->inv_rad_per_s) / (double)PT_DEC_TOT;
+        }
+        const double w_step = -slope * (double)PT_DEC_TOT * pt->omega_nco;
+        for (int k = 1; k <= PT_M3; k++) {
+            const uint64_t q_src = q_anchor - (uint64_t)k;
+            const uint64_t q_dst = q_anchor + (uint64_t)k;
+            const size_t i_src = (size_t)(q_src & PT_HIST_MASK);
+            const size_t i_dst = (size_t)(q_dst & PT_HIST_MASK);
+            const double ang = 2.0 * w_step * (double)k;
+            const double ca = cos(ang), sa = sin(ang);
+            const double lre = pt->s3_hist[i_src][0], lim = pt->s3_hist[i_src][1];
+            const double rre = pt->s3_hist[i_src][2], rim = pt->s3_hist[i_src][3];
+            pt->s3_hist[i_dst][0] = lre * ca - lim * sa;
+            pt->s3_hist[i_dst][1] = lre * sa + lim * ca;
+            pt->s3_hist[i_dst][2] = rre * ca - rim * sa;
+            pt->s3_hist[i_dst][3] = rre * sa + rim * ca;
+
+            double y3[4];
+            sym_fir_eval_quad(pt->s3_hist, q_dst, pt->h3, PT_L3, y3);
+            emitted = pt_consume_locked_y3(
+                pt, (int64_t)q_dst, y3, tau_out, NULL, max_tau_out, emitted, 1
             );
         }
     }
@@ -2267,4 +2624,102 @@ int32_t pilot_tracker_run_causal_f64(
     pilot_tracker_get_stats(pt, pil_floor_ns_out, est_ppm_out, pil_rx_dbfs_out, NULL, NULL, NULL);
     pilot_tracker_destroy(pt);
     return 0;
+}
+
+// =============================================================================
+// 4. Zero-Copy Streaming Ingest: SPSC StereoRing -> CausalPilotTracker + Rescue f32 Archive
+// =============================================================================
+
+static inline void copy_span_to_capture_f32(
+    const double *span_lr,
+    size_t        span_abs,
+    size_t        span_len,
+    float        *capture_f32_out,
+    size_t        capture_base_frame,
+    size_t        capture_cap_frames
+) {
+    if (!capture_f32_out || capture_cap_frames == 0u || span_len == 0u) return;
+    size_t src_off = 0u;
+    size_t dst_off = 0u;
+    if (span_abs < capture_base_frame) {
+        size_t skip = capture_base_frame - span_abs;
+        if (skip >= span_len) return;
+        src_off = skip;
+        dst_off = 0u;
+    } else {
+        dst_off = span_abs - capture_base_frame;
+        if (dst_off >= capture_cap_frames) return;
+    }
+    size_t rem_src = span_len - src_off;
+    size_t rem_dst = capture_cap_frames - dst_off;
+    size_t n_copy = (rem_src < rem_dst) ? rem_src : rem_dst;
+    const double *src = span_lr + 2u * src_off;
+    float *dst = capture_f32_out + 2u * dst_off;
+    size_t n2 = n_copy * 2u;
+    for (size_t i = 0u; i < n2; i++) {
+        dst[i] = (float)src[i];
+    }
+}
+
+int64_t stream_rx_ingest_from_ring(
+    const StereoRing   *ring,
+    CausalPilotTracker *pt,
+    size_t             *abs_cursor_io,
+    size_t              max_frames,
+    double             *tau_out,
+    size_t              max_tau_out,
+    int64_t            *tau_emitted_out,
+    float              *capture_f32_out,
+    size_t              capture_base_frame,
+    size_t              capture_cap_frames
+) {
+    if (!ring || !ring->buf_lr || !abs_cursor_io) return -1;
+    if (tau_emitted_out) *tau_emitted_out = 0;
+    if (max_frames == 0u) return 0;
+
+    size_t rd = atomic_load_explicit(&ring->rd, memory_order_relaxed);
+    size_t wr = atomic_load_explicit(&ring->wr, memory_order_acquire);
+    size_t cur = *abs_cursor_io;
+    if (cur < rd || cur > wr) return -1;
+
+    size_t avail = wr - cur;
+    size_t n_take = (avail <= max_frames) ? avail : max_frames;
+    if (n_take == 0u) return 0;
+
+    size_t start_idx = cur & ring->mask;
+    size_t first = ring->cap - start_idx;
+    if (first > n_take) first = n_take;
+    size_t second = n_take - first;
+
+    int64_t tot_em = 0;
+
+    // Span 1: [start_idx .. start_idx + first)
+    const double *span1 = ring->buf_lr + 2u * start_idx;
+    if (pt) {
+        int64_t em1 = pilot_tracker_push_block(pt, span1, first, tau_out, max_tau_out);
+        if (em1 < 0) return -1;
+        tot_em += em1;
+    }
+    copy_span_to_capture_f32(span1, cur, first, capture_f32_out, capture_base_frame, capture_cap_frames);
+
+    // Span 2 (wrap-around): [0 .. second)
+    if (second > 0u) {
+        const double *span2 = ring->buf_lr;
+        size_t cur2 = cur + first;
+        if (pt) {
+            size_t rem_tau = (tau_out && (size_t)tot_em < max_tau_out) ? (max_tau_out - (size_t)tot_em) : 0u;
+            int64_t em2 = pilot_tracker_push_block(
+                pt, span2, second,
+                tau_out ? (tau_out + tot_em) : NULL,
+                rem_tau
+            );
+            if (em2 < 0) return -1;
+            tot_em += em2;
+        }
+        copy_span_to_capture_f32(span2, cur2, second, capture_f32_out, capture_base_frame, capture_cap_frames);
+    }
+
+    *abs_cursor_io = cur + n_take;
+    if (tau_emitted_out) *tau_emitted_out = tot_em;
+    return (int64_t)n_take;
 }

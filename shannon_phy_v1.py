@@ -806,6 +806,8 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
         lib.ess_get_k_bits.restype = ctypes.c_int32
         lib.ess_get_max_bkt.argtypes = [ctypes.c_int32]
         lib.ess_get_max_bkt.restype = ctypes.c_int32
+        lib.ess_get_allocated_bytes.argtypes = []
+        lib.ess_get_allocated_bytes.restype = ctypes.c_int64
         lib.ess_init.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_i32p]
         lib.ess_init.restype = ctypes.c_int32
         lib.ess_init_sweep.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_i32p, c_i32p]
@@ -860,6 +862,16 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
             c_i32p, c_i32p,
         ]
         lib.mlc_decode_cws_full_batch_diag.restype = ctypes.c_int32
+        c_i8p = ctypes.POINTER(ctypes.c_int8)
+        lib.mlc_decode_cws_packed_batch_diag.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_u8p, c_f32p, c_f32p, c_f32p, c_u8p, c_u8p, c_u8p, c_f32p, c_i32p, c_i32p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+            ctypes.c_int32, c_u8p, c_u8p, ctypes.c_int32,
+            c_u8p, c_f32p, c_i32p, c_i32p, c_i32p,
+            c_f32p, c_u8p, c_u8p, c_i8p, c_i32p,
+        ]
+        lib.mlc_decode_cws_packed_batch_diag.restype = ctypes.c_int32
         lib.kaiser_sinc_warp_f64.argtypes = [
             c_f64p, ctypes.c_int64, c_f64p, ctypes.c_int64,
             ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32, c_f64p,
@@ -908,40 +920,45 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
         return lib
 
 
-def _alloc_mlc_ess_slot(lib: ctypes.CDLL, L_target: int) -> tuple[int, int, int, np.ndarray]:
-    """Deduplicated global ESS slot allocator (slots 1..31) backed by single-pass sweep slot 0."""
+def _alloc_mlc_ess_slot_locked(lib: ctypes.CDLL, L_target: int) -> tuple[int, int, int, np.ndarray]:
+    """Caller must hold _MLC_INIT_LOCK. Deduplicated ESS slot allocator (slots 1..31) over sweep slot 0."""
     c_f64p = ctypes.POINTER(ctypes.c_double)
     L_int = int(max(1, min(_MLC_ESS_L_MAX, L_target)))
-    with _MLC_INIT_LOCK:
-        slot = _MLC_ESS_SLOT_BY_L.get(L_int)
-        if slot is not None:
-            if slot in _MLC_ESS_SLOT_LRU:
-                _MLC_ESS_SLOT_LRU.remove(slot)
-            _MLC_ESS_SLOT_LRU.append(slot)
-        else:
-            used_slots = set(_MLC_ESS_SLOT_BY_L.values())
-            free_slot = next((s for s in range(1, _MLC_ESS_MAX_SLOTS) if s not in used_slots), None)
-            if free_slot is None:
-                # Evict least-recently-used slot cleanly if >31 unique L_targets were ever requested
-                free_slot = _MLC_ESS_SLOT_LRU.pop(0)
-                for old_L, old_s in list(_MLC_ESS_SLOT_BY_L.items()):
-                    if old_s == free_slot:
-                        del _MLC_ESS_SLOT_BY_L[old_L]
-                        break
-            k_rc = int(lib.ess_init_from_sweep(free_slot, _MLC_ESS_SWEEP_SLOT, L_int))
-            if k_rc < 0:
-                raise RuntimeError(f"ess_init_from_sweep failed for slot={free_slot}, L={L_int} (rc={k_rc})")
-            slot = free_slot
-            _MLC_ESS_SLOT_BY_L[L_int] = slot
-            _MLC_ESS_SLOT_LRU.append(slot)
+    slot = _MLC_ESS_SLOT_BY_L.get(L_int)
+    if slot is not None:
+        if slot in _MLC_ESS_SLOT_LRU:
+            _MLC_ESS_SLOT_LRU.remove(slot)
+        _MLC_ESS_SLOT_LRU.append(slot)
+    else:
+        used_slots = set(_MLC_ESS_SLOT_BY_L.values())
+        free_slot = next((s for s in range(1, _MLC_ESS_MAX_SLOTS) if s not in used_slots), None)
+        if free_slot is None:
+            # Evict least-recently-used slot cleanly if >31 unique L_targets were ever requested
+            free_slot = _MLC_ESS_SLOT_LRU.pop(0)
+            for old_L, old_s in list(_MLC_ESS_SLOT_BY_L.items()):
+                if old_s == free_slot:
+                    del _MLC_ESS_SLOT_BY_L[old_L]
+                    break
+        k_rc = int(lib.ess_init_from_sweep(free_slot, _MLC_ESS_SWEEP_SLOT, L_int))
+        if k_rc < 0:
+            raise RuntimeError(f"ess_init_from_sweep failed for slot={free_slot}, L={L_int} (rc={k_rc})")
+        slot = free_slot
+        _MLC_ESS_SLOT_BY_L[L_int] = slot
+        _MLC_ESS_SLOT_LRU.append(slot)
 
-        k_ess = int(lib.ess_get_k_bits(slot))
-        max_bkt = int(lib.ess_get_max_bkt(slot))
-        p_marg = np.zeros(32, dtype=np.float64)
-        rc_m = int(lib.ess_get_marginal(slot, p_marg.ctypes.data_as(c_f64p)))
-        if rc_m != 0:
-            raise RuntimeError(f"ess_get_marginal failed for slot={slot}")
-        return slot, k_ess, max_bkt, p_marg
+    k_ess = int(lib.ess_get_k_bits(slot))
+    max_bkt = int(lib.ess_get_max_bkt(slot))
+    p_marg = np.zeros(32, dtype=np.float64)
+    rc_m = int(lib.ess_get_marginal(slot, p_marg.ctypes.data_as(c_f64p)))
+    if rc_m != 0:
+        raise RuntimeError(f"ess_get_marginal failed for slot={slot}")
+    return slot, k_ess, max_bkt, p_marg
+
+
+def _alloc_mlc_ess_slot(lib: ctypes.CDLL, L_target: int) -> tuple[int, int, int, np.ndarray]:
+    """Deduplicated global ESS slot allocator (slots 1..31) backed by single-pass sweep slot 0."""
+    with _MLC_INIT_LOCK:
+        return _alloc_mlc_ess_slot_locked(lib, L_target)
 
 
 class MlcMsdCodec:
@@ -1066,15 +1083,17 @@ class MlcMsdCodec:
             + sum(b["n_blks"] * b["k_ess"] + b["n_syms"] * (b["mid"] + 1) for b in self.bands)
         )
 
-    def _ensure_ess_slots(self) -> None:
-        """Guarantee every band's L_target is resident in its assigned ESS slot (safe after >31-slot LRU eviction)."""
-        for bi, b in enumerate(self.bands):
-            cur_slot = int(self.band_ess_slots[bi])
-            L_val = int(b["L"])
-            if _MLC_ESS_SLOT_BY_L.get(L_val) != cur_slot:
-                new_slot, _, _, _ = _alloc_mlc_ess_slot(self.lib, L_val)
-                b["ess_slot"] = new_slot
-                self.band_ess_slots[bi] = new_slot
+    def _ensure_ess_slots(self) -> np.ndarray:
+        """FL3 thread-safe ESS slot check/refresh under _MLC_INIT_LOCK; returns a fresh int32 slot snapshot."""
+        with _MLC_INIT_LOCK:
+            for bi, b in enumerate(self.bands):
+                cur_slot = int(self.band_ess_slots[bi])
+                L_val = int(b["L"])
+                if _MLC_ESS_SLOT_BY_L.get(L_val) != cur_slot:
+                    new_slot, _, _, _ = _alloc_mlc_ess_slot_locked(self.lib, L_val)
+                    b["ess_slot"] = new_slot
+                    self.band_ess_slots[bi] = new_slot
+            return np.ascontiguousarray(self.band_ess_slots.copy(), dtype=np.int32)
 
     @staticmethod
     def _resolve_threads(n_work: int, n_threads: int) -> int:
@@ -1098,14 +1117,14 @@ class MlcMsdCodec:
         x_out = np.empty((n_cws, self.m_code), dtype=np.float32)
         if n_cws == 0:
             return x_out
-        self._ensure_ess_slots()
+        band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_cws, n_threads)
         rc = int(self.lib.mlc_encode_cws_batch(
             self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
             self.d_scale_vec.ctypes.data_as(c_f32p),
             self.band_id.ctypes.data_as(c_u8p),
             self.mid_bits_band.ctypes.data_as(c_u8p),
-            self.band_ess_slots.ctypes.data_as(c_i32p),
+            band_slots_snap.ctypes.data_as(c_i32p),
             self.band_ess_nblocks.ctypes.data_as(c_i32p),
             self.k_info_cw,
             bits_c.ctypes.data_as(c_u8p),
@@ -1175,7 +1194,7 @@ class MlcMsdCodec:
         if n_active == 0:
             return info_bits_out, x_hat_out, st0_out, st1_out, ess_errs_out, chase_mask_out, crc_ok_out
 
-        self._ensure_ess_slots()
+        band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_active, n_threads)
         rc = int(self.lib.mlc_decode_cws_full_batch(
             self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
@@ -1187,7 +1206,7 @@ class MlcMsdCodec:
             self.mid_bits_band.ctypes.data_as(c_u8p),
             self.max_bkt_band.ctypes.data_as(c_u8p),
             self.log_prior_mat.ctypes.data_as(c_f32p),
-            self.band_ess_slots.ctypes.data_as(c_i32p),
+            band_slots_snap.ctypes.data_as(c_i32p),
             self.band_ess_nblocks.ctypes.data_as(c_i32p),
             self.k_info_cw,
             int(max_iter_l0), ctypes.c_float(damp_l0),
@@ -1269,7 +1288,7 @@ class MlcMsdCodec:
                 chase_mask_out, crc_ok_out, chase_band_hist, chase_sym_pair,
             )
 
-        self._ensure_ess_slots()
+        band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_active, n_threads)
         rc = int(self.lib.mlc_decode_cws_full_batch_diag(
             self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
@@ -1281,7 +1300,7 @@ class MlcMsdCodec:
             self.mid_bits_band.ctypes.data_as(c_u8p),
             self.max_bkt_band.ctypes.data_as(c_u8p),
             self.log_prior_mat.ctypes.data_as(c_f32p),
-            self.band_ess_slots.ctypes.data_as(c_i32p),
+            band_slots_snap.ctypes.data_as(c_i32p),
             self.band_ess_nblocks.ctypes.data_as(c_i32p),
             self.k_info_cw,
             int(max_iter_l0), ctypes.c_float(damp_l0),
@@ -1305,6 +1324,152 @@ class MlcMsdCodec:
         return (
             info_bits_out, x_hat_out, st0_out, st1_out, ess_errs_out,
             chase_mask_out, crc_ok_out, chase_band_hist, chase_sym_pair,
+        )
+
+    def ess_allocated_bytes(self) -> int:
+        """Return total C99 BP-ESS heap bytes currently allocated across all live refcounted tables."""
+        return int(self.lib.ess_get_allocated_bytes())
+
+    def decode_cws_packed_batch_diag(
+        self,
+        y_batch: np.ndarray,
+        sigma2_batch: np.ndarray,
+        skip_mask: Optional[np.ndarray] = None,
+        max_iter_l0: int = 100,
+        damp_l0: float = 0.90,
+        max_iter_l1: int = 80,
+        damp_l1: float = 0.85,
+        crc_mode: int = 0,
+        crc_check_mask: Optional[np.ndarray] = None,
+        prbs_masks_all: Optional[np.ndarray] = None,
+        n_threads: int = 0,
+        need_xhat: bool = False,
+        info_bytes_out: Optional[np.ndarray] = None,
+        x_hat_out: Optional[np.ndarray] = None,
+    ) -> tuple[
+        np.ndarray,
+        Optional[np.ndarray],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        """FL1 bit-packed C99 batch/inline decoder (MSB-first packed bytes + CW-granular metadata).
+        When n_cws == 1, executes inline in C99 with zero pthread_create overhead.
+        Returns (info_bytes_out[n_cws, ceil(k/8)], x_hat_out_or_None, st0, st1, ess_errs,
+                 cw_rel[f32], cw_crc_ok[u8], cw_ch1[u8], cw_ch1_band[n_cws, 2 i8], chase_band_hist[i32])."""
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
+        c_i8p = ctypes.POINTER(ctypes.c_int8)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_f32p = ctypes.POINTER(ctypes.c_float)
+
+        y_f = np.ascontiguousarray(y_batch, dtype=np.float32)
+        s2_f = np.ascontiguousarray(sigma2_batch, dtype=np.float32)
+        if y_f.ndim != 2 or y_f.shape[1] != self.m_code:
+            raise ValueError(f"y_batch shape {y_f.shape} must be (n_cws, {self.m_code})")
+        if s2_f.shape != y_f.shape:
+            raise ValueError(f"sigma2_batch shape {s2_f.shape} != y_batch shape {y_f.shape}")
+        n_cws = int(y_f.shape[0])
+        cw_bytes_packed = (self.k_info_cw + 7) // 8
+
+        skip_u8: Optional[np.ndarray] = None
+        if skip_mask is not None:
+            skip_u8 = np.ascontiguousarray(skip_mask, dtype=np.uint8)
+            if skip_u8.shape != (n_cws,):
+                raise ValueError(f"skip_mask shape {skip_u8.shape} != ({n_cws},)")
+        crc_u8: Optional[np.ndarray] = None
+        if crc_check_mask is not None:
+            crc_u8 = np.ascontiguousarray(crc_check_mask, dtype=np.uint8)
+            if crc_u8.shape != (n_cws,):
+                raise ValueError(f"crc_check_mask shape {crc_u8.shape} != ({n_cws},)")
+        prbs_u8: Optional[np.ndarray] = None
+        if prbs_masks_all is not None:
+            prbs_u8 = np.ascontiguousarray(prbs_masks_all, dtype=np.uint8)
+            cw_bytes = self.k_info_cw // 8
+            if prbs_u8.shape != (n_cws, cw_bytes):
+                raise ValueError(f"prbs_masks_all shape {prbs_u8.shape} != ({n_cws}, {cw_bytes})")
+
+        if info_bytes_out is not None:
+            if (
+                info_bytes_out.shape != (n_cws, cw_bytes_packed)
+                or info_bytes_out.dtype != np.uint8
+                or not info_bytes_out.flags.c_contiguous
+            ):
+                raise ValueError(f"info_bytes_out must be contiguous uint8 ({n_cws}, {cw_bytes_packed})")
+            out_bytes = info_bytes_out
+        else:
+            out_bytes = np.zeros((n_cws, cw_bytes_packed), dtype=np.uint8)
+
+        out_xhat: Optional[np.ndarray] = None
+        if need_xhat:
+            if x_hat_out is not None:
+                if (
+                    x_hat_out.shape != (n_cws, self.m_code)
+                    or x_hat_out.dtype != np.float32
+                    or not x_hat_out.flags.c_contiguous
+                ):
+                    raise ValueError(f"x_hat_out must be contiguous float32 ({n_cws}, {self.m_code})")
+                out_xhat = x_hat_out
+            else:
+                out_xhat = np.empty((n_cws, self.m_code), dtype=np.float32)
+
+        st0_out = np.zeros(n_cws, dtype=np.int32)
+        st1_out = np.zeros(n_cws, dtype=np.int32)
+        ess_errs_out = np.zeros(n_cws, dtype=np.int32)
+        cw_rel_out = np.zeros(n_cws, dtype=np.float32)
+        cw_crc_ok_out = np.zeros(n_cws, dtype=np.uint8)
+        cw_ch1_out = np.zeros(n_cws, dtype=np.uint8)
+        cw_ch1_band_out = np.full((n_cws, 2), -1, dtype=np.int8)
+        chase_band_hist = np.zeros(self.n_bands, dtype=np.int32)
+
+        n_active = n_cws if skip_u8 is None else int(np.sum(skip_u8 == 0))
+        if n_active == 0:
+            return (
+                out_bytes, out_xhat, st0_out, st1_out, ess_errs_out,
+                cw_rel_out, cw_crc_ok_out, cw_ch1_out, cw_ch1_band_out, chase_band_hist,
+            )
+
+        band_slots_snap = self._ensure_ess_slots()
+        nt = 1 if n_cws == 1 else self._resolve_threads(n_active, n_threads)
+        rc = int(self.lib.mlc_decode_cws_packed_batch_diag(
+            self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
+            skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+            y_f.ctypes.data_as(c_f32p),
+            s2_f.ctypes.data_as(c_f32p),
+            self.d_scale_vec.ctypes.data_as(c_f32p),
+            self.band_id.ctypes.data_as(c_u8p),
+            self.mid_bits_band.ctypes.data_as(c_u8p),
+            self.max_bkt_band.ctypes.data_as(c_u8p),
+            self.log_prior_mat.ctypes.data_as(c_f32p),
+            band_slots_snap.ctypes.data_as(c_i32p),
+            self.band_ess_nblocks.ctypes.data_as(c_i32p),
+            self.k_info_cw,
+            int(max_iter_l0), ctypes.c_float(damp_l0),
+            int(max_iter_l1), ctypes.c_float(damp_l1),
+            int(crc_mode),
+            crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
+            prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
+            nt,
+            out_bytes.ctypes.data_as(c_u8p),
+            out_xhat.ctypes.data_as(c_f32p) if out_xhat is not None else c_f32p(),
+            st0_out.ctypes.data_as(c_i32p),
+            st1_out.ctypes.data_as(c_i32p),
+            ess_errs_out.ctypes.data_as(c_i32p),
+            cw_rel_out.ctypes.data_as(c_f32p),
+            cw_crc_ok_out.ctypes.data_as(c_u8p),
+            cw_ch1_out.ctypes.data_as(c_u8p),
+            cw_ch1_band_out.ctypes.data_as(c_i8p),
+            chase_band_hist.ctypes.data_as(c_i32p),
+        ))
+        if rc < 0:
+            raise RuntimeError(f"mlc_decode_cws_packed_batch_diag failed (rc={rc})")
+        return (
+            out_bytes, out_xhat, st0_out, st1_out, ess_errs_out,
+            cw_rel_out, cw_crc_ok_out, cw_ch1_out, cw_ch1_band_out, chase_band_hist,
         )
 
     def hard_slice(self, y_1d: np.ndarray) -> np.ndarray:
@@ -1595,7 +1760,9 @@ def fit_mmse_teq(
         ssnr_db = 10.0 * math.log10((in_e + 1e-15) / max(1.0 - in_e, 1e-15))
         W_f = np.abs(np.fft.rfft(w, n=n_fft)[active_bins])
         rip_db = 20.0 * math.log10((float(W_f.max()) + 1e-12) / (float(W_f.min()) + 1e-12))
-        score = ssnr_db - 0.15 * max(0.0, rip_db - 12.0)
+        # Penalize passband notches >= 12 dB at 1.0 dB/dB so edge-anchor solutions (e.g. c_a=25/26)
+        # cannot gain +3 dB fake SSNR by carving a -17 dB notch into Band 0 after RC IIR pole-shifting!
+        score = ssnr_db - 1.0 * max(0.0, rip_db - 12.0)
         if score > best_score:
             best_score = score
             best_w = w
@@ -1803,6 +1970,395 @@ def volterra_4x_data_aided_nlc(
 #     - extract_brickwall_clock_pilot: Pass-1 100% data-free brickwall LP clock-pilot pre-warp
 #     - subsymbol_matched_filter_warp: Pass-2 187.5 Hz joint L+R 257-tap Wiener matched-filter warp
 # =============================================================================
+
+_VDSP_RX_LOCK = threading.Lock()
+_LIB_VDSP_RX: Optional[ctypes.CDLL] = None
+
+
+def load_vdsp_stream_rx_lib(force_rebuild: bool = False) -> ctypes.CDLL:
+    """Auto-compile (with -framework Accelerate) and load Track-1 libvdsp_stream_rx.dylib."""
+    global _LIB_VDSP_RX
+    with _VDSP_RX_LOCK:
+        if _LIB_VDSP_RX is not None and not force_rebuild:
+            return _LIB_VDSP_RX
+        here = Path(__file__).resolve().parent
+        src = here / "vdsp_stream_rx.c"
+        if not src.exists():
+            raise FileNotFoundError(f"vdsp_stream_rx.c not found at {src}")
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        lib_path = here / f"libvdsp_stream_rx{ext}"
+        need_build = force_rebuild or (not lib_path.exists()) or (src.stat().st_mtime > lib_path.stat().st_mtime)
+        if need_build:
+            tmp_path = here / f".libvdsp_stream_rx.{os.getpid()}.tmp{ext}"
+            cmd = [
+                "clang", "-O3", "-mcpu=native", "-Wall", "-Wextra", "-Werror",
+                "-fno-math-errno", "-fno-trapping-math",
+                "-shared", "-fPIC", "-pthread",
+                str(src), "-o", str(tmp_path),
+                "-framework", "Accelerate", "-lm",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise RuntimeError(f"Failed to compile vdsp_stream_rx.c:\n{res.stderr}")
+            os.replace(tmp_path, lib_path)
+
+        lib = ctypes.CDLL(str(lib_path))
+        c_vp = ctypes.c_void_p
+        c_sz = ctypes.c_size_t
+        c_i32 = ctypes.c_int32
+        c_i64 = ctypes.c_int64
+        c_u64 = ctypes.c_uint64
+        c_f32p = ctypes.POINTER(ctypes.c_float)
+        c_f64 = ctypes.c_double
+        c_f64p = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_i64p = ctypes.POINTER(ctypes.c_int64)
+        c_u64p = ctypes.POINTER(ctypes.c_uint64)
+
+        # SPSC StereoRing
+        lib.ring_struct_size.argtypes = []
+        lib.ring_struct_size.restype = c_sz
+        lib.ring_create.argtypes = [c_sz]
+        lib.ring_create.restype = c_vp
+        lib.ring_destroy.argtypes = [c_vp]
+        lib.ring_destroy.restype = None
+        lib.ring_capacity.argtypes = [c_vp]
+        lib.ring_capacity.restype = c_sz
+        lib.ring_wr_pos.argtypes = [c_vp]
+        lib.ring_wr_pos.restype = c_sz
+        lib.ring_rd_pos.argtypes = [c_vp]
+        lib.ring_rd_pos.restype = c_sz
+        lib.ring_dropped_frames.argtypes = [c_vp]
+        lib.ring_dropped_frames.restype = c_u64
+        lib.ring_overflow_events.argtypes = [c_vp]
+        lib.ring_overflow_events.restype = c_u64
+        lib.ring_available.argtypes = [c_vp]
+        lib.ring_available.restype = c_sz
+        lib.ring_free_space.argtypes = [c_vp]
+        lib.ring_free_space.restype = c_sz
+        lib.ring_push_interleaved.argtypes = [c_vp, c_f64p, c_sz]
+        lib.ring_push_interleaved.restype = c_sz
+        lib.ring_push_interleaved_f32.argtypes = [c_vp, c_f32p, c_sz]
+        lib.ring_push_interleaved_f32.restype = c_sz
+        lib.ring_read_window.argtypes = [c_vp, c_sz, c_sz, c_f64p, c_sz]
+        lib.ring_read_window.restype = c_sz
+        lib.ring_read_abs_window.argtypes = [c_vp, c_sz, c_sz, c_f64p]
+        lib.ring_read_abs_window.restype = c_sz
+        lib.ring_consume.argtypes = [c_vp, c_sz]
+        lib.ring_consume.restype = c_sz
+        lib.ring_advance_to.argtypes = [c_vp, c_sz]
+        lib.ring_advance_to.restype = c_sz
+
+        # vDSP RFFT & MIMO EQ & Gather
+        lib.vdsp_rfft_exact.argtypes = [c_f64p, c_i32, c_f64p, c_f64p]
+        lib.vdsp_rfft_exact.restype = c_i32
+        lib.vdsp_rfft_exact_c128.argtypes = [c_f64p, c_i32, c_f64p]
+        lib.vdsp_rfft_exact_c128.restype = c_i32
+        lib.mimo_eq_bins_f64.argtypes = [
+            c_f64p, c_f64p, c_f64p, c_f64p, c_f64p, c_f64p, c_i32,
+            c_f64p, c_f64p, c_f64p, c_f64p, c_f64p,
+        ]
+        lib.mimo_eq_bins_f64.restype = c_i32
+        lib.vdsp_batch_rfft_mimo_eq_f64.argtypes = [
+            c_f64p, c_i64, c_i64p, c_i32, c_i32,
+            c_i32p, c_i32,
+            c_f64p, c_f64p, c_f64p, c_f64p,
+            c_i32p, c_i32,
+            c_f64p, c_f64p, c_f64p,
+            c_i32,
+            c_f64p, c_f64p, c_f64p, c_f64p,
+        ]
+        lib.vdsp_batch_rfft_mimo_eq_f64.restype = c_i32
+        lib.vdsp_batch_rfft_mimo_eq_tracked_f64.argtypes = [
+            c_f64p, c_i64, c_i64p, c_f64p, c_i32, c_i32,
+            c_i32p, c_i32,
+            c_i32p, c_i32,
+            c_i32p, c_i32,
+            c_f64p, c_f64p, c_f64p, c_f64p,
+            c_f64p, c_f64p, c_f64p, c_f64p,
+            c_f64p, c_f64p,
+            c_i32, c_i32,
+            c_f64p, c_f64p, c_f64p, c_f64p, c_f64p,
+            c_f64p, c_f64p, c_f64p, c_i32p, c_i32p,
+        ]
+        lib.vdsp_batch_rfft_mimo_eq_tracked_f64.restype = c_i32
+        lib.vdsp_gather_pas_cws_f32.argtypes = [
+            c_f64p, c_f64p, c_i64, c_i64,
+            c_i32p, c_i32p, c_i32, c_i32, c_i32, c_f64,
+            c_f32p, c_f32p,
+        ]
+        lib.vdsp_gather_pas_cws_f32.restype = c_i32
+        lib.vdsp_batch_rfft_stereo_bins_f64.argtypes = [
+            c_f64p, c_i64, c_i64p, c_i32, c_i32,
+            c_i32p, c_i32, c_i32, c_f64p, c_f64p,
+        ]
+        lib.vdsp_batch_rfft_stereo_bins_f64.restype = c_i32
+        lib.vdsp_apply_iir_teq_stereo_f64.argtypes = [
+            c_f64p, c_i64, c_i32, c_f64, c_f64, c_f64,
+            c_f64p, c_f64p, c_i32, c_f64p,
+        ]
+        lib.vdsp_apply_iir_teq_stereo_f64.restype = c_i32
+        c_szp = ctypes.POINTER(c_sz)
+        lib.stream_rx_ingest_from_ring.argtypes = [
+            c_vp, c_vp, c_szp, c_sz, c_f64p, c_sz, c_i64p, c_f32p, c_sz, c_sz,
+        ]
+        lib.stream_rx_ingest_from_ring.restype = c_i64
+
+        # Causal 2-Stage Polyphase 22.5 kHz Pilot Tracker
+        lib.pilot_tracker_struct_size.argtypes = []
+        lib.pilot_tracker_struct_size.restype = c_sz
+        lib.pilot_tracker_create.argtypes = [c_f64, c_f64, c_f64, c_f64]
+        lib.pilot_tracker_create.restype = c_vp
+        lib.pilot_tracker_destroy.argtypes = [c_vp]
+        lib.pilot_tracker_destroy.restype = None
+        lib.pilot_tracker_group_delay_samples.argtypes = []
+        lib.pilot_tracker_group_delay_samples.restype = c_i32
+        lib.pilot_tracker_push_block_ex.argtypes = [c_vp, c_f64p, c_sz, c_f64p, c_f64p, c_sz]
+        lib.pilot_tracker_push_block_ex.restype = c_i64
+        lib.pilot_tracker_push_block.argtypes = [c_vp, c_f64p, c_sz, c_f64p, c_sz]
+        lib.pilot_tracker_push_block.restype = c_i64
+        lib.pilot_tracker_push_block_f32.argtypes = [c_vp, c_f32p, c_sz, c_f64p, c_sz]
+        lib.pilot_tracker_push_block_f32.restype = c_i64
+        lib.pilot_tracker_flush.argtypes = [c_vp, c_f64p, c_sz]
+        lib.pilot_tracker_flush.restype = c_i64
+        lib.pilot_tracker_get_stats.argtypes = [c_vp, c_f64p, c_f64p, c_f64p, c_i32p, c_u64p, c_i64p]
+        lib.pilot_tracker_get_stats.restype = c_i32
+        lib.pilot_tracker_run_causal_f64.argtypes = [
+            c_f64p, c_sz, c_f64, c_f64, c_f64, c_f64, c_sz, c_i64,
+            c_f64p, c_f64p, c_f64p, c_f64p,
+        ]
+        lib.pilot_tracker_run_causal_f64.restype = c_i32
+
+        _LIB_VDSP_RX = lib
+        return lib
+
+
+def vdsp_rfft_c128(x: np.ndarray, n_fft: int) -> np.ndarray:
+    """Exact double-precision RFFT via Apple Accelerate vDSP_fft_zroptD (< 2e-15 parity vs np.fft.rfft)."""
+    x_c = np.ascontiguousarray(x, dtype=np.float64)
+    if x_c.ndim != 1 or len(x_c) != n_fft:
+        return np.fft.rfft(x_c, n=n_fft)
+    lib = load_vdsp_stream_rx_lib()
+    out = np.empty(n_fft // 2 + 1, dtype=np.complex128)
+    c_f64p = ctypes.POINTER(ctypes.c_double)
+    rc = int(lib.vdsp_rfft_exact_c128(
+        x_c.ctypes.data_as(c_f64p), ctypes.c_int32(n_fft), out.ctypes.data_as(c_f64p)
+    ))
+    if rc != 0:
+        return np.fft.rfft(x_c, n=n_fft)
+    return out
+
+
+def vdsp_batch_rfft_stereo_bins(
+    rx_lr: np.ndarray,
+    sym_i0: np.ndarray,
+    n_fft: int,
+    bins: np.ndarray,
+    n_threads: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch pthread vDSP_fft_zroptD stereo bin extraction -> (YL[n_syms, n_bins], YR[n_syms, n_bins]) complex128."""
+    lib = load_vdsp_stream_rx_lib()
+    rx_c = np.ascontiguousarray(rx_lr, dtype=np.float64)
+    i0_c = np.ascontiguousarray(sym_i0, dtype=np.int64)
+    bins_c = np.ascontiguousarray(bins, dtype=np.int32)
+    n_syms = len(i0_c)
+    n_bins = len(bins_c)
+    yl = np.empty((n_syms, n_bins), dtype=np.complex128)
+    yr = np.empty((n_syms, n_bins), dtype=np.complex128)
+    if n_syms == 0:
+        return yl, yr
+    nt = max(1, min(n_syms, n_threads if n_threads > 0 else min(12, os.cpu_count() or 8)))
+    c_f64p = ctypes.POINTER(ctypes.c_double)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    rc = int(lib.vdsp_batch_rfft_stereo_bins_f64(
+        rx_c.ctypes.data_as(c_f64p), ctypes.c_int64(len(rx_c)),
+        i0_c.ctypes.data_as(c_i64p), ctypes.c_int32(n_syms), ctypes.c_int32(n_fft),
+        bins_c.ctypes.data_as(c_i32p), ctypes.c_int32(n_bins), ctypes.c_int32(nt),
+        yl.ctypes.data_as(c_f64p), yr.ctypes.data_as(c_f64p),
+    ))
+    if rc != 0:
+        raise RuntimeError(f"vdsp_batch_rfft_stereo_bins_f64 failed (rc={rc})")
+    return yl, yr
+
+
+def vdsp_apply_iir_teq_stereo(
+    rx_lr: np.ndarray,
+    use_iir: bool = False,
+    b0: float = 1.0,
+    b1: float = 0.0,
+    a1: float = 0.0,
+    wL_fir: Optional[np.ndarray] = None,
+    wR_fir: Optional[np.ndarray] = None,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Fused C99 NEON 1-pole causal IIR + centered <=64-tap stereo FIR TEQ (safe in-place)."""
+    lib = load_vdsp_stream_rx_lib()
+    rx_c = np.ascontiguousarray(rx_lr, dtype=np.float64)
+    if rx_c.ndim != 2 or rx_c.shape[1] != 2:
+        raise ValueError(f"vdsp_apply_iir_teq_stereo expects (N, 2), got {rx_c.shape}")
+    out_c = rx_c if (out is rx_lr and rx_c is rx_lr) else (
+        out if (out is not None and out.shape == rx_c.shape and out.dtype == np.float64 and out.flags.c_contiguous)
+        else np.empty_like(rx_c)
+    )
+    wL_c = np.ascontiguousarray(wL_fir, dtype=np.float64) if wL_fir is not None else None
+    wR_c = np.ascontiguousarray(wR_fir, dtype=np.float64) if wR_fir is not None else None
+    n_taps = int(len(wL_c) if wL_c is not None else (len(wR_c) if wR_c is not None else 0))
+    c_f64p = ctypes.POINTER(ctypes.c_double)
+    rc = int(lib.vdsp_apply_iir_teq_stereo_f64(
+        rx_c.ctypes.data_as(c_f64p), ctypes.c_int64(len(rx_c)),
+        ctypes.c_int32(1 if use_iir else 0),
+        ctypes.c_double(b0), ctypes.c_double(b1), ctypes.c_double(a1),
+        wL_c.ctypes.data_as(c_f64p) if wL_c is not None else c_f64p(),
+        wR_c.ctypes.data_as(c_f64p) if wR_c is not None else c_f64p(),
+        ctypes.c_int32(n_taps),
+        out_c.ctypes.data_as(c_f64p),
+    ))
+    if rc != 0:
+        raise RuntimeError(f"vdsp_apply_iir_teq_stereo_f64 failed (rc={rc})")
+    return out_c
+
+
+class StereoRing:
+    """Lock-free C11 SPSC power-of-two stereo ring buffer backed by vdsp_stream_rx.c."""
+
+    def __init__(self, cap_frames: int = 131072):
+        cap = 1
+        while cap < int(cap_frames):
+            cap <<= 1
+        self.lib = load_vdsp_stream_rx_lib()
+        self._ptr = self.lib.ring_create(ctypes.c_size_t(cap))
+        if not self._ptr:
+            raise MemoryError(f"ring_create({cap}) failed")
+        self.cap_frames = cap
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self.lib.ring_destroy(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def push_f64(self, frames_lr: np.ndarray) -> int:
+        arr = np.ascontiguousarray(frames_lr, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"StereoRing expects (N, 2), got {arr.shape}")
+        if arr.shape[0] == 0:
+            return 0
+        return int(self.lib.ring_push_interleaved(
+            self._ptr, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.c_size_t(arr.shape[0])
+        ))
+
+    def push_f32(self, frames_lr: np.ndarray) -> int:
+        arr = np.ascontiguousarray(frames_lr, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"StereoRing expects (N, 2), got {arr.shape}")
+        if arr.shape[0] == 0:
+            return 0
+        return int(self.lib.ring_push_interleaved_f32(
+            self._ptr, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_size_t(arr.shape[0])
+        ))
+
+    @property
+    def wr_pos(self) -> int:
+        return int(self.lib.ring_wr_pos(self._ptr))
+
+    @property
+    def rd_pos(self) -> int:
+        return int(self.lib.ring_rd_pos(self._ptr))
+
+    @property
+    def available(self) -> int:
+        return int(self.lib.ring_available(self._ptr))
+
+    @property
+    def dropped_frames(self) -> int:
+        return int(self.lib.ring_dropped_frames(self._ptr))
+
+    @property
+    def overflow_events(self) -> int:
+        return int(self.lib.ring_overflow_events(self._ptr))
+
+    def read_abs_window(self, abs_start: int, n_frames: int, dst: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+        if dst is None or dst.shape != (n_frames, 2) or dst.dtype != np.float64 or not dst.flags.c_contiguous:
+            out = np.empty((n_frames, 2), dtype=np.float64)
+        else:
+            out = dst
+        got = int(self.lib.ring_read_abs_window(
+            self._ptr, ctypes.c_size_t(abs_start), ctypes.c_size_t(n_frames),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ))
+        return out if got == n_frames else None
+
+    def advance_to(self, new_rd: int) -> int:
+        return int(self.lib.ring_advance_to(self._ptr, ctypes.c_size_t(new_rd)))
+
+
+class CausalPilotTracker:
+    """Causal 2-stage polyphase 22.5 kHz brickwall clock-pilot tracker (50.0 ms exact linear GD @ 48 kHz)."""
+
+    def __init__(self, fs: float = 48000.0, f_pil: float = 22500.0, f_pass: float = 90.0, f_stop: float = 118.0):
+        self.lib = load_vdsp_stream_rx_lib()
+        self._ptr = self.lib.pilot_tracker_create(
+            ctypes.c_double(fs), ctypes.c_double(f_pil), ctypes.c_double(f_pass), ctypes.c_double(f_stop)
+        )
+        if not self._ptr:
+            raise RuntimeError("pilot_tracker_create failed")
+        self.group_delay = int(self.lib.pilot_tracker_group_delay_samples())
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self.lib.pilot_tracker_destroy(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def push_block(self, rx_lr: np.ndarray, tau_out: np.ndarray) -> int:
+        arr = np.ascontiguousarray(rx_lr, dtype=np.float64)
+        out = np.ascontiguousarray(tau_out, dtype=np.float64)
+        return int(self.lib.pilot_tracker_push_block(
+            self._ptr,
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_size_t(arr.shape[0]),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_size_t(out.shape[0]),
+        ))
+
+    def flush(self, tau_out: np.ndarray) -> int:
+        out = np.ascontiguousarray(tau_out, dtype=np.float64)
+        return int(self.lib.pilot_tracker_flush(
+            self._ptr,
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_size_t(out.shape[0]),
+        ))
+
+    def stats(self) -> tuple[float, float, float, int, int, int]:
+        pil_ns = ctypes.c_double(0.0)
+        ppm = ctypes.c_double(0.0)
+        rx_db = ctypes.c_double(-120.0)
+        gd = ctypes.c_int32(0)
+        n_in = ctypes.c_uint64(0)
+        n_em = ctypes.c_int64(0)
+        rc = int(self.lib.pilot_tracker_get_stats(
+            self._ptr, ctypes.byref(pil_ns), ctypes.byref(ppm), ctypes.byref(rx_db),
+            ctypes.byref(gd), ctypes.byref(n_in), ctypes.byref(n_em),
+        ))
+        if rc != 0:
+            raise RuntimeError(f"pilot_tracker_get_stats failed (rc={rc})")
+        return float(pil_ns.value), float(ppm.value), float(rx_db.value), int(gd.value), int(n_in.value), int(n_em.value)
+
 
 _AIC_WELL_CACHE: dict[tuple, dict] = {}
 
