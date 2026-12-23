@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.util
 import hashlib
 import json
 import lzma
@@ -62,6 +63,7 @@ import time
 import wave
 import zipfile
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -311,38 +313,621 @@ def get_rs(nsym: int) -> ReedSolomonCodec:
 
 
 # =============================================================================
-# 2. Compression Layer (Auto-best of zstd / lzma / zlib / raw)
+# 2. Compression Layer (v2.1b Classical Rate-Aware Router + Clean Public Dict
+#    + FL2 Zero-Header Rolling Delta + Guardrail #1 Cold-Fallback Safety)
 # =============================================================================
 
 CODEC_RAW = 0
 CODEC_ZSTD = 1
 CODEC_LZMA = 2
 CODEC_ZLIB = 3
-CODEC_NAMES = {0: "raw", 1: "zstd", 2: "lzma", 3: "zlib"}
+CODEC_ZSTD_DELTA = 4
+CODEC_NAMES = {0: "raw", 1: "zstd", 2: "lzma", 3: "zlib", 4: "zstd-delta"}
+
+ZSTD_DICT_FILENAME = "speedcast_code_128k.zdict"
+ZSTD_DICT_ID = 0x56A96442
+ZSTD_DICT_SHA256 = "4a3bb829fdeff4d409e1b46081f2117ffd643de7ae64821a689441b7c2d059c4"
+CLASSICAL_DICT_MAX_BYTES = 153_600  # <= 150 KiB -> zstd-19 (+dict) vs plain vs raw; > 150 KiB -> single-pass lzma-6 vs raw
+ENTROPY_RAW_CUTOFF_BPB = 7.90       # Fast 4 KB (+ mid 4 KB) Shannon entropy gate -> immediate CODEC_RAW
+DELTA_PREFIX_BYTES = 8
+HEADER_V3_RESV_DELTA_BIT = 0x80
 
 
-def compress_payload(data: bytes, prefer_zstd: bool = True) -> tuple[int, bytes]:
-    candidates: list[tuple[int, bytes]] = [(CODEC_RAW, data)]
-    if prefer_zstd and _zstd is not None:
-        cctx = _zstd.ZstdCompressor(level=19)
-        candidates.append((CODEC_ZSTD, cctx.compress(data)))
-    candidates.append((CODEC_ZLIB, zlib.compress(data, level=9)))
-    if len(data) >= 512:
-        candidates.append((CODEC_LZMA, lzma.compress(data, preset=6)))
-    return min(candidates, key=lambda kv: len(kv[1]))
+class DeltaBaseMismatchError(ValueError):
+    """Raised deterministically before zstd decompression when a CODEC_ZSTD_DELTA
+    burst references a base_sha256[:8] prefix that is missing or mismatched in RX RAM cache."""
+
+    def __init__(self, expected_prefix_hex: str, available_prefixes: tuple[str, ...] = ()) -> None:
+        self.expected_prefix_hex = str(expected_prefix_hex)
+        self.available_prefixes = tuple(str(p) for p in available_prefixes)
+        avail_s = ", ".join(self.available_prefixes) if self.available_prefixes else "<empty>"
+        super().__init__(
+            f"Delta base mismatch: expected sha256[:8]={self.expected_prefix_hex}, available=[{avail_s}]"
+        )
 
 
-def decompress_payload(codec: int, data: bytes) -> bytes:
+class DeltaBaseCache:
+    """RAM-only bounded LRU cache of SHA-256-verified raw payloads for FL2 rolling delta.
+    Keyed by 8-byte sha256(raw)[:8]; strictly in-memory (zero disk writes), thread-safe."""
+
+    def __init__(self, max_entries: int = 8, max_bytes: int = 16 * 1024 * 1024) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[bytes, bytes] = OrderedDict()
+        self._total_bytes: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._total_bytes = 0
+
+    def prefixes_hex(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(k.hex() for k in self._items.keys())
+
+    def put(self, raw_bytes: bytes) -> bytes:
+        key = hashlib.sha256(raw_bytes).digest()[:DELTA_PREFIX_BYTES]
+        n_b = len(raw_bytes)
+        if n_b == 0 or n_b > self.max_bytes:
+            return key
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old)
+            self._items[key] = raw_bytes
+            self._total_bytes += n_b
+            while len(self._items) > self.max_entries or self._total_bytes > self.max_bytes:
+                _, ev = self._items.popitem(last=False)
+                self._total_bytes -= len(ev)
+        return key
+
+    def get(self, prefix8: bytes) -> Optional[bytes]:
+        if len(prefix8) != DELTA_PREFIX_BYTES:
+            return None
+        with self._lock:
+            val = self._items.get(prefix8)
+            if val is not None:
+                self._items.move_to_end(prefix8)
+            return val
+
+    def latest(self) -> Optional[bytes]:
+        with self._lock:
+            if not self._items:
+                return None
+            return next(reversed(self._items.values()))
+
+
+class _CtypesZstdLib:
+    """Thread-safe ctypes fallback wrapper around system libzstd.dylib when python-zstandard is absent."""
+
+    _CONTENTSIZE_UNKNOWN = (1 << 64) - 1
+    _CONTENTSIZE_ERROR = (1 << 64) - 2
+    _C_WINDOW_LOG = 101
+    _C_ENABLE_LDM = 160
+    _C_DICT_ID_FLAG = 202
+    _C_COMPRESSION_LEVEL = 100
+
+    def __init__(self, lib_path: str) -> None:
+        lib = ctypes.CDLL(lib_path)
+        self.lib = lib
+        self.path = lib_path
+        c_vp = ctypes.c_void_p
+        c_sz = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [c_sz]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_getErrorName.argtypes = [c_sz]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+        lib.ZSTD_compressBound.argtypes = [c_sz]
+        lib.ZSTD_compressBound.restype = c_sz
+        lib.ZSTD_createCCtx.argtypes = []
+        lib.ZSTD_createCCtx.restype = c_vp
+        lib.ZSTD_freeCCtx.argtypes = [c_vp]
+        lib.ZSTD_freeCCtx.restype = c_sz
+        lib.ZSTD_createDCtx.argtypes = []
+        lib.ZSTD_createDCtx.restype = c_vp
+        lib.ZSTD_freeDCtx.argtypes = [c_vp]
+        lib.ZSTD_freeDCtx.restype = c_sz
+        lib.ZSTD_createCDict.argtypes = [c_vp, c_sz, ctypes.c_int]
+        lib.ZSTD_createCDict.restype = c_vp
+        lib.ZSTD_freeCDict.argtypes = [c_vp]
+        lib.ZSTD_freeCDict.restype = c_sz
+        lib.ZSTD_createDDict.argtypes = [c_vp, c_sz]
+        lib.ZSTD_createDDict.restype = c_vp
+        lib.ZSTD_freeDDict.argtypes = [c_vp]
+        lib.ZSTD_freeDDict.restype = c_sz
+        lib.ZSTD_getDictID_fromDict.argtypes = [c_vp, c_sz]
+        lib.ZSTD_getDictID_fromDict.restype = ctypes.c_uint
+        lib.ZSTD_getDictID_fromFrame.argtypes = [c_vp, c_sz]
+        lib.ZSTD_getDictID_fromFrame.restype = ctypes.c_uint
+        lib.ZSTD_getFrameContentSize.argtypes = [c_vp, c_sz]
+        lib.ZSTD_getFrameContentSize.restype = ctypes.c_uint64
+        lib.ZSTD_compressCCtx.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, ctypes.c_int]
+        lib.ZSTD_compressCCtx.restype = c_sz
+        lib.ZSTD_compress_usingCDict.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, c_vp]
+        lib.ZSTD_compress_usingCDict.restype = c_sz
+        lib.ZSTD_compress_usingDict.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, c_vp, c_sz, ctypes.c_int]
+        lib.ZSTD_compress_usingDict.restype = c_sz
+        lib.ZSTD_decompressDCtx.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz]
+        lib.ZSTD_decompressDCtx.restype = c_sz
+        lib.ZSTD_decompress_usingDDict.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, c_vp]
+        lib.ZSTD_decompress_usingDDict.restype = c_sz
+        lib.ZSTD_decompress_usingDict.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, c_vp, c_sz]
+        lib.ZSTD_decompress_usingDict.restype = c_sz
+        # Optional advanced prefix/windowLog APIs (zstd >= 1.4.0)
+        self._has_adv = all(
+            hasattr(lib, fn)
+            for fn in ("ZSTD_CCtx_setParameter", "ZSTD_CCtx_refPrefix", "ZSTD_compress2")
+        )
+        if self._has_adv:
+            lib.ZSTD_CCtx_setParameter.argtypes = [c_vp, ctypes.c_int, ctypes.c_int]
+            lib.ZSTD_CCtx_setParameter.restype = c_sz
+            lib.ZSTD_CCtx_refPrefix.argtypes = [c_vp, c_vp, c_sz]
+            lib.ZSTD_CCtx_refPrefix.restype = c_sz
+            lib.ZSTD_compress2.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz]
+            lib.ZSTD_compress2.restype = c_sz
+        self._has_d_ref_prefix = hasattr(lib, "ZSTD_DCtx_refPrefix")
+        if self._has_d_ref_prefix:
+            lib.ZSTD_DCtx_refPrefix.argtypes = [c_vp, c_vp, c_sz]
+            lib.ZSTD_DCtx_refPrefix.restype = c_sz
+
+    def _check(self, rc: int, ctx: str) -> int:
+        if self.lib.ZSTD_isError(rc):
+            msg = self.lib.ZSTD_getErrorName(rc)
+            raise ValueError(f"libzstd {ctx} failed: {msg.decode('utf-8', errors='replace')}")
+        return int(rc)
+
+    def get_dict_id_from_dict(self, raw_dict: bytes) -> int:
+        return int(self.lib.ZSTD_getDictID_fromDict(raw_dict, len(raw_dict)))
+
+    def get_dict_id_from_frame(self, frame: bytes) -> int:
+        return int(self.lib.ZSTD_getDictID_fromFrame(frame, len(frame)))
+
+    def create_cdict(self, raw_dict: bytes, level: int = 19) -> int:
+        p = self.lib.ZSTD_createCDict(raw_dict, len(raw_dict), int(level))
+        if not p:
+            raise RuntimeError("ZSTD_createCDict failed")
+        return int(p)
+
+    def create_ddict(self, raw_dict: bytes) -> int:
+        p = self.lib.ZSTD_createDDict(raw_dict, len(raw_dict))
+        if not p:
+            raise RuntimeError("ZSTD_createDDict failed")
+        return int(p)
+
+    def compress_plain(self, data: bytes, level: int = 19) -> bytes:
+        cctx = self.lib.ZSTD_createCCtx()
+        if not cctx:
+            raise RuntimeError("ZSTD_createCCtx failed")
+        try:
+            cap = int(self.lib.ZSTD_compressBound(len(data)))
+            out = ctypes.create_string_buffer(max(1, cap))
+            n = self._check(self.lib.ZSTD_compressCCtx(cctx, out, cap, data, len(data), int(level)), "compressCCtx")
+            return out.raw[:n]
+        finally:
+            self.lib.ZSTD_freeCCtx(cctx)
+
+    def compress_with_cdict(self, data: bytes, cdict_ptr: int) -> bytes:
+        cctx = self.lib.ZSTD_createCCtx()
+        if not cctx:
+            raise RuntimeError("ZSTD_createCCtx failed")
+        try:
+            cap = int(self.lib.ZSTD_compressBound(len(data)))
+            out = ctypes.create_string_buffer(max(1, cap))
+            n = self._check(
+                self.lib.ZSTD_compress_usingCDict(cctx, out, cap, data, len(data), cdict_ptr),
+                "compress_usingCDict",
+            )
+            return out.raw[:n]
+        finally:
+            self.lib.ZSTD_freeCCtx(cctx)
+
+    def compress_raw_dict(self, data: bytes, base_bytes: bytes, level: int = 19) -> bytes:
+        cctx = self.lib.ZSTD_createCCtx()
+        if not cctx:
+            raise RuntimeError("ZSTD_createCCtx failed")
+        try:
+            cap = int(self.lib.ZSTD_compressBound(len(data)))
+            out = ctypes.create_string_buffer(max(1, cap))
+            if self._has_adv:
+                need_wlog = max(20, min(25, int(math.ceil(math.log2(max(len(base_bytes) + len(data), 1024))))))
+                self._check(self.lib.ZSTD_CCtx_setParameter(cctx, self._C_COMPRESSION_LEVEL, int(level)), "setLevel")
+                self._check(self.lib.ZSTD_CCtx_setParameter(cctx, self._C_WINDOW_LOG, need_wlog), "setWindowLog")
+                self._check(self.lib.ZSTD_CCtx_setParameter(cctx, self._C_ENABLE_LDM, 1), "setLDM")
+                self._check(self.lib.ZSTD_CCtx_setParameter(cctx, self._C_DICT_ID_FLAG, 0), "setDictIDFlag")
+                self._check(self.lib.ZSTD_CCtx_refPrefix(cctx, base_bytes, len(base_bytes)), "refPrefix")
+                n = self._check(self.lib.ZSTD_compress2(cctx, out, cap, data, len(data)), "compress2")
+            else:
+                n = self._check(
+                    self.lib.ZSTD_compress_usingDict(
+                        cctx, out, cap, data, len(data), base_bytes, len(base_bytes), int(level)
+                    ),
+                    "compress_usingDict",
+                )
+            return out.raw[:n]
+        finally:
+            self.lib.ZSTD_freeCCtx(cctx)
+
+    _MAX_DECOMPRESS_BYTES = 64 * 1024 * 1024
+
+    def _decompress_sized(self, frame: bytes, fn_call) -> bytes:
+        fcs = int(self.lib.ZSTD_getFrameContentSize(frame, len(frame)))
+        if fcs == self._CONTENTSIZE_ERROR:
+            raise ValueError("Invalid zstd frame header")
+        if fcs == self._CONTENTSIZE_UNKNOWN:
+            # Grow output buffer geometrically for streaming/unknown-size legacy frames
+            cap = max(65536, len(frame) * 8)
+            while cap <= self._MAX_DECOMPRESS_BYTES:
+                out = ctypes.create_string_buffer(cap)
+                rc = fn_call(out, cap)
+                if not self.lib.ZSTD_isError(rc):
+                    return out.raw[: int(rc)]
+                err_name = self.lib.ZSTD_getErrorName(rc).decode("utf-8", errors="replace")
+                if "Destination buffer is too small" in err_name:
+                    cap *= 2
+                    continue
+                raise ValueError(f"libzstd decompress failed: {err_name}")
+            raise ValueError("libzstd decompress exceeded 64 MB unknown-size ceiling")
+        if fcs > self._MAX_DECOMPRESS_BYTES:
+            raise ValueError(
+                f"libzstd frame content size {fcs:,} B exceeds {self._MAX_DECOMPRESS_BYTES:,} B safety ceiling"
+            )
+        out = ctypes.create_string_buffer(max(1, fcs))
+        n = self._check(fn_call(out, fcs), "decompress")
+        return out.raw[:n]
+
+    def decompress_plain(self, frame: bytes) -> bytes:
+        dctx = self.lib.ZSTD_createDCtx()
+        if not dctx:
+            raise RuntimeError("ZSTD_createDCtx failed")
+        try:
+            return self._decompress_sized(
+                frame, lambda out, cap: self.lib.ZSTD_decompressDCtx(dctx, out, cap, frame, len(frame))
+            )
+        finally:
+            self.lib.ZSTD_freeDCtx(dctx)
+
+    def decompress_with_ddict(self, frame: bytes, ddict_ptr: int) -> bytes:
+        dctx = self.lib.ZSTD_createDCtx()
+        if not dctx:
+            raise RuntimeError("ZSTD_createDCtx failed")
+        try:
+            return self._decompress_sized(
+                frame,
+                lambda out, cap: self.lib.ZSTD_decompress_usingDDict(dctx, out, cap, frame, len(frame), ddict_ptr),
+            )
+        finally:
+            self.lib.ZSTD_freeDCtx(dctx)
+
+    def decompress_raw_dict(self, frame: bytes, base_bytes: bytes) -> bytes:
+        dctx = self.lib.ZSTD_createDCtx()
+        if not dctx:
+            raise RuntimeError("ZSTD_createDCtx failed")
+        try:
+            if self._has_d_ref_prefix:
+                # Strict raw-content prefix (inverse of ZSTD_CCtx_refPrefix; never sniffs 0xEC30A437 dict magic!)
+                self._check(self.lib.ZSTD_DCtx_refPrefix(dctx, base_bytes, len(base_bytes)), "DCtx_refPrefix")
+                return self._decompress_sized(
+                    frame, lambda out, cap: self.lib.ZSTD_decompressDCtx(dctx, out, cap, frame, len(frame))
+                )
+            return self._decompress_sized(
+                frame,
+                lambda out, cap: self.lib.ZSTD_decompress_usingDict(
+                    dctx, out, cap, frame, len(frame), base_bytes, len(base_bytes)
+                ),
+            )
+        finally:
+            self.lib.ZSTD_freeDCtx(dctx)
+
+
+_ZSTD_INIT_LOCK = threading.RLock()
+_ZSTD_TLS = threading.local()
+_ZSTD_MAX_DECOMPRESS_BYTES = 64 * 1024 * 1024
+_CTYPES_ZSTD_SINGLETON: Optional[_CtypesZstdLib] = None
+_CTYPES_ZSTD_PROBED: bool = False
+_ZSTD_DICT_STATE: Optional[dict] = None
+
+
+def _get_ctypes_zstd() -> Optional[_CtypesZstdLib]:
+    global _CTYPES_ZSTD_SINGLETON, _CTYPES_ZSTD_PROBED
+    if _CTYPES_ZSTD_PROBED:
+        return _CTYPES_ZSTD_SINGLETON
+    with _ZSTD_INIT_LOCK:
+        if _CTYPES_ZSTD_PROBED:
+            return _CTYPES_ZSTD_SINGLETON
+        cands: list[str] = []
+        found = ctypes.util.find_library("zstd")
+        if found:
+            cands.append(found)
+        cands.extend([
+            "/opt/homebrew/lib/libzstd.dylib",
+            "/usr/local/lib/libzstd.dylib",
+            "/usr/lib/libzstd.dylib",
+            "libzstd.dylib",
+            "libzstd.so.1",
+            "libzstd.so",
+        ])
+        for p_lib in cands:
+            try:
+                _CTYPES_ZSTD_SINGLETON = _CtypesZstdLib(p_lib)
+                break
+            except OSError:
+                continue
+        _CTYPES_ZSTD_PROBED = True
+        return _CTYPES_ZSTD_SINGLETON
+
+
+def _zstd_available() -> bool:
+    return (_zstd is not None) or (_get_ctypes_zstd() is not None)
+
+
+def _zstd_frame_dict_id(frame: bytes) -> int:
+    if _zstd is not None:
+        return int(_zstd.get_frame_parameters(frame).dict_id)
+    clib = _get_ctypes_zstd()
+    if clib is not None:
+        return clib.get_dict_id_from_frame(frame)
+    raise RuntimeError("Payload uses zstd; install `zstandard` or `libzstd` to decode.")
+
+
+def _load_verified_code_dict(*, require: bool = False, dict_path: Optional[Path] = None) -> Optional[dict]:
+    """Verify SHA-256 and ZSTD_DICT_ID of speedcast_code_128k.zdict and cache singleton CDict(19)/DDict."""
+    global _ZSTD_DICT_STATE
+    if dict_path is None and _ZSTD_DICT_STATE is not None:
+        return _ZSTD_DICT_STATE
+    path = dict_path if dict_path is not None else (Path(__file__).resolve().parent / ZSTD_DICT_FILENAME)
+    clib_pre = None if _zstd is not None else _get_ctypes_zstd()
+    with _ZSTD_INIT_LOCK:
+        if dict_path is None and _ZSTD_DICT_STATE is not None:
+            return _ZSTD_DICT_STATE
+        if not path.is_file():
+            if require:
+                raise ValueError(f"Required zstd code dictionary missing: {path}")
+            return None
+        raw_dict = path.read_bytes()
+        sha_hex = hashlib.sha256(raw_dict).hexdigest()
+        if sha_hex != ZSTD_DICT_SHA256:
+            raise ValueError(
+                f"zstd dictionary SHA-256 mismatch for {path.name}: got {sha_hex}, expected {ZSTD_DICT_SHA256}"
+            )
+        state: dict = {"raw": raw_dict, "sha256": sha_hex, "dict_id": 0, "path": str(path)}
+        if _zstd is not None:
+            zd = _zstd.ZstdCompressionDict(raw_dict)
+            did = int(zd.dict_id())
+            if did != ZSTD_DICT_ID:
+                raise ValueError(
+                    f"zstd dictionary ID mismatch for {path.name}: got 0x{did:08x}, expected 0x{ZSTD_DICT_ID:08x}"
+                )
+            zd.precompute_compress(level=19)
+            state["dict_id"] = did
+            state["zstd_dict"] = zd
+        else:
+            clib = clib_pre if clib_pre is not None else _get_ctypes_zstd()
+            if clib is None:
+                if require:
+                    raise RuntimeError("No zstd backend available (install `zstandard` or `libzstd`).")
+                return None
+            did = clib.get_dict_id_from_dict(raw_dict)
+            if did != ZSTD_DICT_ID:
+                raise ValueError(
+                    f"zstd dictionary ID mismatch for {path.name}: got 0x{did:08x}, expected 0x{ZSTD_DICT_ID:08x}"
+                )
+            state["dict_id"] = did
+            state["ctypes_lib"] = clib
+            state["ctypes_cdict"] = clib.create_cdict(raw_dict, level=19)
+            state["ctypes_ddict"] = clib.create_ddict(raw_dict)
+        if dict_path is None:
+            _ZSTD_DICT_STATE = state
+        return state
+
+
+def _zstd_check_frame_size_ceiling(frame: bytes) -> None:
+    if _zstd is not None:
+        fp = _zstd.get_frame_parameters(frame)
+        cs = int(fp.content_size)
+        if cs >= 0 and cs != _CtypesZstdLib._CONTENTSIZE_UNKNOWN and cs > _ZSTD_MAX_DECOMPRESS_BYTES:
+            raise ValueError(
+                f"zstd frame content size {cs:,} B exceeds {_ZSTD_MAX_DECOMPRESS_BYTES:,} B safety ceiling"
+            )
+
+
+def _zstd_compress_plain(data: bytes) -> bytes:
+    if _zstd is not None:
+        cctx = getattr(_ZSTD_TLS, "plain_cctx", None)
+        if cctx is None:
+            cctx = _zstd.ZstdCompressor(level=19)
+            _ZSTD_TLS.plain_cctx = cctx
+        return cctx.compress(data)
+    clib = _get_ctypes_zstd()
+    if clib is None:
+        raise RuntimeError("No zstd backend available")
+    return clib.compress_plain(data, level=19)
+
+
+def _zstd_compress_with_pinned_dict(data: bytes, dstate: dict) -> bytes:
+    if "zstd_dict" in dstate and _zstd is not None:
+        zd = dstate["zstd_dict"]
+        if getattr(_ZSTD_TLS, "dict_obj", None) is not zd:
+            _ZSTD_TLS.dict_obj = zd
+            _ZSTD_TLS.dict_cctx = _zstd.ZstdCompressor(level=19, dict_data=zd)
+            _ZSTD_TLS.dict_dctx = _zstd.ZstdDecompressor(dict_data=zd)
+        return _ZSTD_TLS.dict_cctx.compress(data)
+    return dstate["ctypes_lib"].compress_with_cdict(data, dstate["ctypes_cdict"])
+
+
+def _zstd_compress_raw_dict(data: bytes, base_bytes: bytes) -> bytes:
+    if _zstd is not None:
+        d_raw = _zstd.ZstdCompressionDict(base_bytes, dict_type=_zstd.DICT_TYPE_RAWCONTENT)
+        need_wlog = max(20, min(25, int(math.ceil(math.log2(max(len(base_bytes) + len(data), 1024))))))
+        params = _zstd.ZstdCompressionParameters.from_level(
+            19, window_log=need_wlog, enable_ldm=True, write_dict_id=False
+        )
+        return _zstd.ZstdCompressor(compression_params=params, dict_data=d_raw).compress(data)
+    clib = _get_ctypes_zstd()
+    if clib is None:
+        raise RuntimeError("No zstd backend available for delta compression")
+    return clib.compress_raw_dict(data, base_bytes, level=19)
+
+
+def _zstd_decompress_raw_dict(frame: bytes, base_bytes: bytes) -> bytes:
+    if _zstd is not None:
+        _zstd_check_frame_size_ceiling(frame)
+        d_raw = _zstd.ZstdCompressionDict(base_bytes, dict_type=_zstd.DICT_TYPE_RAWCONTENT)
+        return _zstd.ZstdDecompressor(dict_data=d_raw).decompress(frame, max_output_size=_ZSTD_MAX_DECOMPRESS_BYTES)
+    clib = _get_ctypes_zstd()
+    if clib is None:
+        raise RuntimeError("Payload uses zstd-delta; install `zstandard` or `libzstd` to decode.")
+    return clib.decompress_raw_dict(frame, base_bytes)
+
+
+def _shannon_entropy_sample(data: bytes) -> float:
+    """Fast 4 KB (+ mid 4 KB when > 16 KB) Shannon entropy H0 in bits/byte."""
+    n = len(data)
+    if n < 256:
+        return 0.0
+    if n <= 4096:
+        counts = np.bincount(np.frombuffer(data, dtype=np.uint8), minlength=256)
+        tot = float(n)
+    elif n <= 16_384:
+        counts = np.bincount(np.frombuffer(data[:4096], dtype=np.uint8), minlength=256)
+        tot = 4096.0
+    else:
+        mid = (n - 4096) // 2
+        counts = (
+            np.bincount(np.frombuffer(data[:4096], dtype=np.uint8), minlength=256)
+            + np.bincount(np.frombuffer(data[mid : mid + 4096], dtype=np.uint8), minlength=256)
+        )
+        tot = 8192.0
+    nz = counts[counts > 0].astype(np.float64)
+    p = nz / tot
+    return float(-np.sum(p * np.log2(p)))
+
+
+def compress_payload(
+    data: bytes,
+    prefer_zstd: bool = True,
+    *,
+    delta_base: Optional[bytes] = None,
+    delta_cache: Optional[DeltaBaseCache] = None,
+) -> tuple[int, bytes]:
+    """v2.1b Classical Rate-Aware Source Router + FL2 Zero-Header Rolling Delta.
+    - Fast 4 KB (+ mid 4 KB) entropy gate: H0 > 7.90 b/B -> CODEC_RAW immediately.
+    - <= 150 KiB (153,600 B): races zstd-19+pinned_dict vs zstd-19 plain vs raw (lzma-6 only if zstd unavailable).
+    - > 150 KiB: single-pass lzma-6 vs raw directly (zero wasted serial zstd+zlib+lzma races).
+    - Drops zlib-9 from TX completely (CODEC_ZLIB remains supported on RX for legacy bursts).
+    - FL2 Delta: if delta_base (or delta_cache.latest()) is given, emits CODEC_ZSTD_DELTA iff 8+len(delta) < len(cold)."""
+    best_codec = CODEC_RAW
+    best_bytes = data
+    has_zstd = _zstd_available()
+
+    h0 = _shannon_entropy_sample(data)
+    if h0 <= ENTROPY_RAW_CUTOFF_BPB:
+        if len(data) <= CLASSICAL_DICT_MAX_BYTES:
+            if prefer_zstd and has_zstd:
+                z_plain = _zstd_compress_plain(data)
+                if len(z_plain) < len(best_bytes):
+                    best_codec, best_bytes = CODEC_ZSTD, z_plain
+                dstate = _load_verified_code_dict(require=False)
+                if dstate is not None:
+                    z_dict = _zstd_compress_with_pinned_dict(data, dstate)
+                    if len(z_dict) < len(best_bytes):
+                        best_codec, best_bytes = CODEC_ZSTD, z_dict
+            elif len(data) >= 512:
+                lz_b = lzma.compress(data, preset=6)
+                if len(lz_b) < len(best_bytes):
+                    best_codec, best_bytes = CODEC_LZMA, lz_b
+        else:
+            lz_b = lzma.compress(data, preset=6)
+            if len(lz_b) < len(best_bytes):
+                best_codec, best_bytes = CODEC_LZMA, lz_b
+
+    base_b = delta_base if delta_base is not None else (delta_cache.latest() if delta_cache is not None else None)
+    if base_b and has_zstd:
+        base_prefix = hashlib.sha256(base_b).digest()[:DELTA_PREFIX_BYTES]
+        delta_payload = base_prefix + _zstd_compress_raw_dict(data, base_b)
+        if len(delta_payload) < len(best_bytes):
+            best_codec, best_bytes = CODEC_ZSTD_DELTA, delta_payload
+
+    return best_codec, best_bytes
+
+
+def decompress_payload(
+    codec: int,
+    data: bytes,
+    *,
+    delta_base: Optional[bytes] = None,
+    delta_cache: Optional[DeltaBaseCache] = None,
+    expected_base_tag: Optional[int] = None,
+) -> bytes:
     if codec == CODEC_RAW:
         return data
     if codec == CODEC_ZSTD:
-        if _zstd is None:
-            raise RuntimeError("Payload uses zstd; install `pip install zstandard` to decode.")
-        return _zstd.ZstdDecompressor().decompress(data)
+        if not _zstd_available():
+            raise RuntimeError("Payload uses zstd; install `zstandard` or `libzstd` to decode.")
+        frame_did = _zstd_frame_dict_id(data)
+        if frame_did == 0:
+            if _zstd is not None:
+                _zstd_check_frame_size_ceiling(data)
+                dctx = getattr(_ZSTD_TLS, "plain_dctx", None)
+                if dctx is None:
+                    dctx = _zstd.ZstdDecompressor()
+                    _ZSTD_TLS.plain_dctx = dctx
+                return dctx.decompress(data, max_output_size=_ZSTD_MAX_DECOMPRESS_BYTES)
+            clib = _get_ctypes_zstd()
+            assert clib is not None
+            return clib.decompress_plain(data)
+        if frame_did == ZSTD_DICT_ID:
+            dstate = _load_verified_code_dict(require=True)
+            assert dstate is not None
+            if "zstd_dict" in dstate and _zstd is not None:
+                _zstd_check_frame_size_ceiling(data)
+                zd = dstate["zstd_dict"]
+                if getattr(_ZSTD_TLS, "dict_obj", None) is not zd:
+                    _ZSTD_TLS.dict_obj = zd
+                    _ZSTD_TLS.dict_cctx = _zstd.ZstdCompressor(level=19, dict_data=zd)
+                    _ZSTD_TLS.dict_dctx = _zstd.ZstdDecompressor(dict_data=zd)
+                return _ZSTD_TLS.dict_dctx.decompress(data, max_output_size=_ZSTD_MAX_DECOMPRESS_BYTES)
+            return dstate["ctypes_lib"].decompress_with_ddict(data, dstate["ctypes_ddict"])
+        raise ValueError(
+            f"Unknown zstd dictionary ID 0x{frame_did:08x} (expected 0 or 0x{ZSTD_DICT_ID:08x})"
+        )
     if codec == CODEC_LZMA:
         return lzma.decompress(data)
     if codec == CODEC_ZLIB:
         return zlib.decompress(data)
+    if codec == CODEC_ZSTD_DELTA:
+        if len(data) < DELTA_PREFIX_BYTES:
+            raise ValueError(f"Truncated zstd-delta payload ({len(data)} < {DELTA_PREFIX_BYTES} B)")
+        req_prefix = data[:DELTA_PREFIX_BYTES]
+        req_hex = req_prefix.hex()
+        avail: list[str] = []
+        matched_base: Optional[bytes] = None
+        if delta_base is not None:
+            b_pref = hashlib.sha256(delta_base).digest()[:DELTA_PREFIX_BYTES]
+            avail.append(b_pref.hex())
+            if b_pref == req_prefix:
+                matched_base = delta_base
+        if matched_base is None and delta_cache is not None:
+            matched_base = delta_cache.get(req_prefix)
+            for p_hex in delta_cache.prefixes_hex():
+                if p_hex not in avail:
+                    avail.append(p_hex)
+        if expected_base_tag is not None and (req_prefix[0] & 0x7F) != (int(expected_base_tag) & 0x7F):
+            raise DeltaBaseMismatchError(req_hex, tuple(avail))
+        if matched_base is None:
+            raise DeltaBaseMismatchError(req_hex, tuple(avail))
+        if not _zstd_available():
+            raise RuntimeError("Payload uses zstd-delta; install `zstandard` or `libzstd` to decode.")
+        return _zstd_decompress_raw_dict(data[DELTA_PREFIX_BYTES:], matched_base)
     raise ValueError(f"Unknown compression codec ID {codec}")
 
 
@@ -3335,16 +3920,19 @@ def pack_header(
     named: bool = False,
     aic_pilot: bool = False,
     short_tail: bool = False,
+    delta_base_tag: Optional[int] = None,
 ) -> bytes:
     if n_cp is None:
         n_cp = DEFAULT_N_CP
     if n_cp not in CP_TO_ID:
         raise ValueError(f"Unsupported n_cp={n_cp}; choose from {CP_TABLE}")
     cp_id = CP_TO_ID[n_cp]
-    use_v3 = (prof.id >= 16) or aic_pilot or short_tail
+    if codec == CODEC_ZSTD_DELTA and delta_base_tag is None:
+        raise ValueError("CODEC_ZSTD_DELTA requires delta_base_tag (7-bit base sha256[0] & 0x7F)")
+    use_v3 = (prof.id >= 16) or aic_pilot or short_tail or (codec == CODEC_ZSTD_DELTA) or (delta_base_tag is not None)
     if use_v3:
-        # HEADER_V3 (SF4): cleanly rejected by legacy v1.0 unpack_header; carries 8-bit prof_id, fft_code,
-        # cp_id, stereo|named|aic_pilot|short_tail flags, and 24-bit raw_len / comp_len (up to 16 MB).
+        # HEADER_V3 (SF4 / FL2): strictly 15 bytes (0 extra header bytes!); carries 8-bit prof_id, fft_code,
+        # cp_id, stereo|named|aic_pilot|short_tail flags, _resv (FL2 delta flag + 7-bit base tag), and 24-bit lengths.
         if raw_len >= (1 << 24) or comp_len >= (1 << 24):
             raise ValueError("Payload exceeds 16 MB Header v3 limit")
         if prof.n_fft not in _V3_CODE_BY_FFT:
@@ -3357,6 +3945,7 @@ def pack_header(
             | (FLAG_V3_AIC_PILOT if aic_pilot else 0)
             | (FLAG_V3_SHORT_TAIL if short_tail else 0)
         )
+        v3_resv = (HEADER_V3_RESV_DELTA_BIT | (int(delta_base_tag) & 0x7F)) if (codec == CODEC_ZSTD_DELTA) else 0
         body13 = struct.pack(
             ">2sBBBBB3s3s",
             HEADER_MAGIC,
@@ -3364,7 +3953,7 @@ def pack_header(
             prof.id & 0xFF,
             codec & 0xFF,
             v3_flags,
-            0,
+            v3_resv,
             raw_len.to_bytes(3, "big"),
             comp_len.to_bytes(3, "big"),
         )
@@ -3424,6 +4013,9 @@ def unpack_header(raw35: bytes, byte_rel: Optional[np.ndarray] = None) -> dict:
     ver = (vp >> 4) & 0x0F
     aic_pilot = False
     short_tail = False
+    delta_mode = False
+    delta_base_tag: Optional[int] = None
+    header_resv = 0
 
     if ver == HEADER_V1:
         prof_id = vp & 0x0F
@@ -3475,6 +4067,13 @@ def unpack_header(raw35: bytes, byte_rel: Optional[np.ndarray] = None) -> dict:
         is_named = bool(flags & FLAG_NAMED)
         aic_pilot = bool(flags & FLAG_V3_AIC_PILOT)
         short_tail = bool(flags & FLAG_V3_SHORT_TAIL)
+        header_resv = int(_resv)
+        delta_mode = bool(_resv & HEADER_V3_RESV_DELTA_BIT)
+        delta_base_tag = (int(_resv) & 0x7F) if delta_mode else None
+        if delta_mode and codec != CODEC_ZSTD_DELTA:
+            raise ValueError(f"HEADER_V3 delta bit set with non-delta codec={codec}")
+        if codec == CODEC_ZSTD_DELTA and not delta_mode:
+            raise ValueError("CODEC_ZSTD_DELTA requires HEADER_V3 delta flag in _resv")
         raw_len = int.from_bytes(raw_b, "big")
         comp_len = int.from_bytes(comp_b, "big")
         if base_prof.pas_mode == "mlc":
@@ -3507,6 +4106,9 @@ def unpack_header(raw35: bytes, byte_rel: Optional[np.ndarray] = None) -> dict:
         "custom_band": custom_band,
         "aic_pilot": aic_pilot,
         "short_tail": short_tail,
+        "delta_mode": delta_mode,
+        "delta_base_tag": delta_base_tag,
+        "header_resv": header_resv,
         "header_ver": ver,
         "header_rs_errs": hdr_errs,
     }
@@ -3547,6 +4149,8 @@ def encode_bytes_to_audio(
     filename: Optional[str] = None,
     warm_wake: bool = False,
     tx_rms_dbfs: Optional[float] = None,
+    delta_base: Optional[bytes] = None,
+    delta_cache: Optional[DeltaBaseCache] = None,
 ) -> tuple[np.ndarray, dict]:
     t0 = time.perf_counter()
     if cal_overrides and profile_name == "auto":
@@ -3592,7 +4196,10 @@ def encode_bytes_to_audio(
     else:
         inner_bytes = raw_bytes
         is_named = False
-    codec, comp_bytes = compress_payload(inner_bytes, prefer_zstd=prefer_zstd)
+    codec, comp_bytes = compress_payload(
+        inner_bytes, prefer_zstd=prefer_zstd, delta_base=delta_base, delta_cache=delta_cache
+    )
+    delta_base_tag = (comp_bytes[0] & 0x7F) if (codec == CODEC_ZSTD_DELTA and len(comp_bytes) >= DELTA_PREFIX_BYTES) else None
     framed_payload = comp_bytes + sha
 
     if prof.pas_mode == "mlc":
@@ -3624,6 +4231,7 @@ def encode_bytes_to_audio(
         prof, codec, len(raw_bytes), len(comp_bytes),
         n_cp=n_cp, custom_band=custom_band, stereo=stereo, named=is_named,
         aic_pilot=use_aic_pilot, short_tail=use_short_tail,
+        delta_base_tag=delta_base_tag,
     )
     hdr_bits = np.unpackbits(np.frombuffer(hdr35, dtype=np.uint8))
 
@@ -4046,6 +4654,13 @@ def encode_bytes_to_audio(
         meta["tx_pk4_r_dbfs"] = tx_pk4_r_dbfs
     if prof.notched_bins:
         meta["notched_bins"] = list(prof.notched_bins)
+    meta["delta_mode"] = (codec == CODEC_ZSTD_DELTA)
+    meta["delta_base_tag"] = delta_base_tag
+    meta["delta_base_prefix"] = comp_bytes[:DELTA_PREFIX_BYTES].hex() if codec == CODEC_ZSTD_DELTA else None
+    if codec == CODEC_ZSTD and _zstd_available():
+        meta["zstd_dict_id"] = _zstd_frame_dict_id(comp_bytes)
+    if delta_cache is not None and clean_name != "__ping__.txt":
+        delta_cache.put(raw_bytes)
     return wav, meta
 
 
@@ -7183,6 +7798,8 @@ def decode_audio_to_bytes(
     cal_overrides: Optional[dict] = None,
     chirp_hint: Optional[tuple[int, float]] = None,
     diag: bool = False,
+    delta_base: Optional[bytes] = None,
+    delta_cache: Optional[DeltaBaseCache] = None,
     _sco_ppm_applied: float = 0.0,
     _sco_pass: int = 0,
     _warp_applied: bool = False,
@@ -7224,7 +7841,7 @@ def decode_audio_to_bytes(
         return decode_audio_to_bytes(
             rx_fix, stealth=stealth, cal_overrides=cal_overrides,
             chirp_hint=(new_c, max(chirp_snr, new_snr)),
-            diag=diag,
+            diag=diag, delta_base=delta_base, delta_cache=delta_cache,
             _sco_ppm_applied=_sco_ppm_applied + coarse_ppm,
             _sco_pass=0, _warp_applied=False, _coarse_done=True,
             _rx_pk4_dbfs=_rx_pk4_dbfs, _rx_pk1_dbfs=_rx_pk1_dbfs,
@@ -7433,7 +8050,7 @@ def decode_audio_to_bytes(
                 return decode_audio_to_bytes(
                     rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                     chirp_hint=(new_c, max(chirp_snr, new_snr)),
-                    diag=diag,
+                    diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                     _sco_ppm_applied=_sco_ppm_applied + est_ppm,
                     _sco_pass=0, _warp_applied=False, _coarse_done=True,
                     _rx_pk4_dbfs=_rx_pk4_dbfs, _rx_pk1_dbfs=_rx_pk1_dbfs,
@@ -7448,7 +8065,7 @@ def decode_audio_to_bytes(
             return decode_audio_to_bytes(
                 rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                 chirp_hint=(new_c, chirp_snr),
-                diag=diag,
+                diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                 _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                 _sco_pass=_sco_pass + 1,
                 _warp_applied=_warp_applied or used_nl,
@@ -7471,11 +8088,13 @@ def decode_audio_to_bytes(
                 return decode_audio_to_bytes(
                     rx_raw_p1, stealth=stealth, cal_overrides=cal_overrides,
                     chirp_hint=(chirp_idx_raw_p1, chirp_snr),
-                    diag=diag,
+                    diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                     _aic_wide_pilot=True,
                     _rx_pk4_dbfs=_rx_pk4_dbfs, _rx_pk1_dbfs=_rx_pk1_dbfs,
                     _frozen_seed=crc_frozen,
                 )
+            except DeltaBaseMismatchError:
+                raise
             except Exception:
                 pass
         dmt_direct_bits, dmt_direct_rel, dmt_direct_csi = dmt_b, dmt_r, dmt_c
@@ -7784,7 +8403,7 @@ def decode_audio_to_bytes(
                 return decode_audio_to_bytes(
                     rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                     chirp_hint=(new_c, max(chirp_snr, new_snr)),
-                    diag=diag,
+                    diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                     _sco_ppm_applied=_sco_ppm_applied + est_ppm,
                     _sco_pass=0, _warp_applied=False, _coarse_done=True,
                     _rx_pk4_dbfs=_rx_pk4_dbfs, _rx_pk1_dbfs=_rx_pk1_dbfs,
@@ -7797,7 +8416,7 @@ def decode_audio_to_bytes(
             return decode_audio_to_bytes(
                 rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                 chirp_hint=(new_c, chirp_snr),
-                diag=diag,
+                diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                 _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                 _sco_pass=_sco_pass + 1,
                 _warp_applied=_warp_applied or used_nl,
@@ -7903,7 +8522,7 @@ def decode_audio_to_bytes(
                     return decode_audio_to_bytes(
                         rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                         chirp_hint=(new_c, chirp_snr),
-                        diag=diag,
+                        diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                         _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                         _sco_pass=_sco_pass + 1,
                         _warp_applied=_warp_applied or used_nl,
@@ -7991,7 +8610,7 @@ def decode_audio_to_bytes(
                     return decode_audio_to_bytes(
                         rx_fix, stealth=stealth, cal_overrides=cal_overrides,
                         chirp_hint=(new_c, chirp_snr),
-                        diag=diag,
+                        diag=diag, delta_base=delta_base, delta_cache=delta_cache,
                         _sco_ppm_applied=_sco_ppm_applied + warp_ppm,
                         _sco_pass=_sco_pass + 1,
                         _warp_applied=_warp_applied or used_nl,
@@ -8010,7 +8629,13 @@ def decode_audio_to_bytes(
 
     comp_rx = framed_rx[:comp_len]
     sha_expected = framed_rx[comp_len : comp_len + 32]
-    inner_rx = decompress_payload(codec, comp_rx)
+    inner_rx = decompress_payload(
+        codec,
+        comp_rx,
+        delta_base=delta_base,
+        delta_cache=delta_cache,
+        expected_base_tag=hdr.get("delta_base_tag"),
+    )
     rx_filename: Optional[str] = None
     if hdr.get("named", False):
         if len(inner_rx) < 2:
@@ -8027,6 +8652,8 @@ def decode_audio_to_bytes(
     sha_actual = hashlib.sha256(raw_rx).digest()
     if sha_actual != sha_expected:
         raise ValueError("SHA-256 mismatch after decompression!")
+    if delta_cache is not None and rx_filename != "__ping__.txt":
+        delta_cache.put(raw_rx)
 
     decode_ms = (time.perf_counter() - t0) * 1000.0
     total_ppm = _sco_ppm_applied + est_ppm
@@ -8037,6 +8664,8 @@ def decode_audio_to_bytes(
         "stereo_mimo": is_stereo,
         "filename": rx_filename,
         "codec": CODEC_NAMES[codec],
+        "delta_mode": bool(hdr.get("delta_mode", False)),
+        "delta_base_tag": hdr.get("delta_base_tag"),
         "n_fft": prof.n_fft,
         "n_cp": n_cp,
         "cp_pullback": pb_used,
@@ -8678,6 +9307,8 @@ class StreamRxSession:
         chirp_hint: Optional[tuple[int, float]] = None,
         disable_causal_teq: bool = False,
         force_rescue: bool = False,
+        delta_base: Optional[bytes] = None,
+        delta_cache: Optional[DeltaBaseCache] = None,
     ):
         self.spv1 = _get_shannon_phy()
         self.lib = self.spv1.load_vdsp_stream_rx_lib()
@@ -8688,6 +9319,8 @@ class StreamRxSession:
         self._chirp_hint = chirp_hint
         self._disable_causal_teq = bool(disable_causal_teq)
         self._force_rescue = bool(force_rescue)
+        self._delta_base = delta_base
+        self._delta_cache = delta_cache
 
         # Public telemetry attributes (also mirrored in returned stats dict)
         self.cws_decoded_before_eos: int = 0
@@ -8925,6 +9558,7 @@ class StreamRxSession:
                 capture_f32[:n_cap].astype(np.float64),
                 stealth=self.stealth, cal_overrides=self.cal_overrides,
                 chirp_hint=(pre_p, chirp_snr), diag=self.diag,
+                delta_base=self._delta_base, delta_cache=self._delta_cache,
             )
             post_ms = round(max(0.0, (time.perf_counter() - t_eos) * 1000.0), 2)
             self.post_airtime_ms = post_ms
@@ -9559,7 +10193,13 @@ class StreamRxSession:
                     )
                     comp_rx = framed_rx[:comp_len]
                     sha_expected = framed_rx[comp_len : comp_len + 32]
-                    inner_rx = decompress_payload(codec_id, comp_rx)
+                    inner_rx = decompress_payload(
+                        codec_id,
+                        comp_rx,
+                        delta_base=self._delta_base,
+                        delta_cache=self._delta_cache,
+                        expected_base_tag=hdr.get("delta_base_tag"),
+                    )
                     rx_filename: Optional[str] = None
                     if hdr.get("named", False):
                         if len(inner_rx) < 2:
@@ -9576,6 +10216,8 @@ class StreamRxSession:
                     sha_actual = hashlib.sha256(raw_rx).digest()
                     if sha_actual != sha_expected:
                         raise ValueError("SHA-256 mismatch on causal Pass-1!")
+                    if self._delta_cache is not None and rx_filename != "__ping__.txt":
+                        self._delta_cache.put(raw_rx)
 
                     post_ms = round(max(0.0, (time.perf_counter() - t_eos) * 1000.0), 2)
                     self.post_airtime_ms = post_ms
@@ -9600,6 +10242,8 @@ class StreamRxSession:
                         "stereo_mimo": True,
                         "filename": rx_filename,
                         "codec": CODEC_NAMES[codec_id],
+                        "delta_mode": bool(hdr.get("delta_mode", False)),
+                        "delta_base_tag": hdr.get("delta_base_tag"),
                         "n_fft": prof.n_fft,
                         "n_cp": n_cp,
                         "cp_pullback": pb,
@@ -9654,6 +10298,10 @@ class StreamRxSession:
                         if chase1_band_hist is not None:
                             stats["chase1_band_hist"] = [int(x) for x in chase1_band_hist]
                     return raw_rx, stats
+                except DeltaBaseMismatchError:
+                    # Guardrail #1: deterministic fail-fast without wasting rescue pass or mutating delta_cache
+                    self.ring_drops = self.ring.dropped_frames
+                    raise
                 except Exception:
                     pass
 
@@ -9684,6 +10332,7 @@ class StreamRxSession:
                 capture_f32[:n_cap].astype(np.float64),
                 stealth=self.stealth, cal_overrides=self.cal_overrides,
                 chirp_hint=(pre_p, chirp_snr), diag=self.diag,
+                delta_base=self._delta_base, delta_cache=self._delta_cache,
                 _frozen_seed=crc_seed,
             )
             post_ms = round(max(0.0, (time.perf_counter() - t_eos) * 1000.0), 2)
@@ -9736,6 +10385,7 @@ def listen_daemon_mac_b(
     target_samples: Optional[int] = None
     stream_sess: Optional[StreamRxSession] = None
     stream_tail: Optional[np.ndarray] = None
+    delta_cache = DeltaBaseCache(max_entries=8, max_bytes=16 * 1024 * 1024)
     rx_count = 0
     consec_fails = 0
     last_active_mono = time.monotonic()
@@ -9878,7 +10528,8 @@ def listen_daemon_mac_b(
                     ):
                         try:
                             stream_sess = StreamRxSession(
-                                stealth=stealth, diag=diag, chirp_hint=(chirp_rel_idx, chirp_snr)
+                                stealth=stealth, diag=diag, chirp_hint=(chirp_rel_idx, chirp_snr),
+                                delta_cache=delta_cache,
                             )
                             if len(buf) <= target_samples:
                                 stream_sess.push_f64(buf)
@@ -9919,7 +10570,8 @@ def listen_daemon_mac_b(
                     else:
                         assert buf is not None
                         payload, stats = decode_audio_to_bytes(
-                            buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr), diag=diag
+                            buf, stealth=stealth, chirp_hint=(chirp_rel_idx, chirp_snr), diag=diag,
+                            delta_cache=delta_cache,
                         )
                     consec_fails = 0
                     raw_name = stats.get("filename") or ""
@@ -9992,6 +10644,14 @@ def listen_daemon_mac_b(
                         f"{stats['profile']} CP={stats['n_cp']} | EVM={stats['pilot_evm_db']}dB{teq_s}{dd_s}{nlc_s}{xt_s}{ldpc_s} | "
                         f"RS={stats['payload_rs_corrected_bytes']}/{stats['payload_rs_erasures_declared']}{max_s} | "
                         f"ppm={stats['est_clock_drift_ppm']:+.1f}{wp_s} | {stats['decode_ms']:.0f}ms{stream_s} | sha256={stats['sha256'][:12]}",
+                        flush=True,
+                    )
+                except DeltaBaseMismatchError as e_dm:
+                    # Guardrail #1: missing/mismatched delta base is NOT a CoreAudio fault;
+                    # never mutate delta_cache, never wedge/reopen audio stream, cleanly await next cold burst.
+                    print(
+                        f"[{ts}] DELTA MISS #{rx_count}: {e_dm} (awaiting cold burst)",
+                        file=sys.stderr,
                         flush=True,
                     )
                 except Exception as e:
@@ -10503,10 +11163,157 @@ def _unit_test_pas_shannon_v1() -> None:
     assert isinstance(st_dg1["rx_pk4_dbfs"], float) and st_dg1["rx_pk4_dbfs"] >= st_dg1["rx_peak_1x_dbfs"] - 0.1
 
 
+def _unit_test_v21b_source_router_and_delta() -> None:
+    """Verify v2.1b Classical Rate-Aware Source Router, clean public dict integrity,
+    ctypes libzstd interop, legacy zlib/zstd RX compat, HEADER_V3._resv FL2 rolling delta,
+    and Guardrail #1 DeltaBaseCache non-mutation & mismatch safety."""
+    rng_v = np.random.default_rng(0x21B02026)
+
+    # 1. Entropy gate: H0 > 7.90 b/B -> immediate CODEC_RAW (skips zstd & lzma!)
+    raw_hi = rng_v.bytes(65_536)
+    assert _shannon_entropy_sample(raw_hi) > ENTROPY_RAW_CUTOFF_BPB
+    t0_e = time.perf_counter()
+    c_hi, b_hi = compress_payload(raw_hi)
+    dt_hi_ms = (time.perf_counter() - t0_e) * 1000.0
+    assert c_hi == CODEC_RAW and b_hi == raw_hi and dt_hi_ms < 50.0, f"Entropy gate failed: c={c_hi} dt={dt_hi_ms:.1f}ms"
+    assert decompress_payload(c_hi, b_hi) == raw_hi
+
+    # 2. Pinned clean public dict integrity + <= 150 KiB routing + ctypes libzstd cross-interop
+    src_full = Path(__file__).resolve().read_bytes()
+    s16k = src_full[:16_384]
+    dstate = _load_verified_code_dict(require=True)
+    assert dstate is not None and dstate["dict_id"] == ZSTD_DICT_ID and dstate["sha256"] == ZSTD_DICT_SHA256
+    c_16k, b_16k = compress_payload(s16k)
+    assert c_16k == CODEC_ZSTD and _zstd_frame_dict_id(b_16k) == ZSTD_DICT_ID
+    assert len(b_16k) < len(_zstd_compress_plain(s16k)), "Pinned public dict did not beat plain zstd-19 on 16 KB code!"
+    assert decompress_payload(CODEC_ZSTD, b_16k) == s16k
+
+    # Cross-check ctypes libzstd backend parity if libzstd is installed
+    clib = _get_ctypes_zstd()
+    if clib is not None:
+        assert clib.get_dict_id_from_dict(dstate["raw"]) == ZSTD_DICT_ID
+        assert clib.get_dict_id_from_frame(b_16k) == ZSTD_DICT_ID
+        dd_c = clib.create_ddict(dstate["raw"])
+        try:
+            assert clib.decompress_with_ddict(b_16k, dd_c) == s16k
+        finally:
+            clib.lib.ZSTD_freeDDict(dd_c)
+        cd_c = clib.create_cdict(dstate["raw"], level=19)
+        try:
+            b_16k_c = clib.compress_with_cdict(s16k, cd_c)
+        finally:
+            clib.lib.ZSTD_freeCDict(cd_c)
+        assert decompress_payload(CODEC_ZSTD, b_16k_c) == s16k
+
+    # 3. Legacy plain zstd (dict_id == 0) + legacy zlib RX + unknown dict_id rejection
+    z_plain = _zstd_compress_plain(s16k)
+    assert _zstd_frame_dict_id(z_plain) == 0 and decompress_payload(CODEC_ZSTD, z_plain) == s16k
+    z_lib = zlib.compress(s16k, level=9)
+    assert decompress_payload(CODEC_ZLIB, z_lib) == s16k
+    # Craft valid zstd frame with unknown dict_id (replace 4-byte little-endian dict_id in b_16k frame header!)
+    b_bad_did = bytearray(b_16k)
+    did_pos = b_16k.find(struct.pack("<I", ZSTD_DICT_ID))
+    assert did_pos >= 5
+    b_bad_did[did_pos : did_pos + 4] = struct.pack("<I", 0x13572468)
+    try:
+        decompress_payload(CODEC_ZSTD, bytes(b_bad_did))
+        raise AssertionError("Unknown zstd dict_id was not rejected")
+    except ValueError as exc_did:
+        assert "Unknown zstd dictionary ID" in str(exc_did), f"Unexpected dict_id msg: {exc_did}"
+
+    # 4. > 150 KiB routing -> direct single-pass lzma-6 (never zlib on TX!)
+    s451 = src_full[:451_000]
+    c_451, b_451 = compress_payload(s451)
+    assert c_451 == CODEC_LZMA and decompress_payload(c_451, b_451) == s451
+    for probe_b in (b"short text " * 8, s16k, s451):
+        c_p, _ = compress_payload(probe_b)
+        assert c_p != CODEC_ZLIB, "TX must never emit CODEC_ZLIB in v2.1b!"
+
+    # 5. FL2 Zero-Header Rolling Delta (HEADER_V3._resv strictly 15 B + 50 B edit on 451 KB < 100 B, > 4,500x!)
+    edit_pos = 220_000
+    s451_v2 = s451[:edit_pos] + (b" " * 25 + b"# v2.1b_delta_edit_50B\n  ") + s451[edit_pos + 50 :]
+    assert len(s451_v2) == len(s451)
+    c_d, b_d = compress_payload(s451_v2, delta_base=s451)
+    assert c_d == CODEC_ZSTD_DELTA and len(b_d) < 100, f"FL2 50B delta expected <100 B, got {len(b_d)} B (c={c_d})"
+    assert len(s451_v2) / float(len(b_d)) > 4500.0
+    p1_hex = hashlib.sha256(s451).digest()[:DELTA_PREFIX_BYTES].hex()
+    tag1 = hashlib.sha256(s451).digest()[0] & 0x7F
+    assert b_d[:DELTA_PREFIX_BYTES].hex() == p1_hex
+    assert decompress_payload(CODEC_ZSTD_DELTA, b_d, delta_base=s451, expected_base_tag=tag1) == s451_v2
+    if clib is not None:
+        assert clib.decompress_raw_dict(b_d[DELTA_PREFIX_BYTES:], s451) == s451_v2
+
+    # Verify HEADER_V3._resv delta signaling (strictly 15 data bytes / 35 RS bytes) & mismatch guards
+    p_mlc_s = _resolve_mlc_profile(PROFILES["pas-mlc"], 2048 * RATE_MULT)
+    h_del = pack_header(
+        p_mlc_s, CODEC_ZSTD_DELTA, len(s451_v2), len(b_d),
+        n_cp=64 * RATE_MULT, stereo=True, aic_pilot=True, short_tail=True, delta_base_tag=tag1,
+    )
+    assert len(h_del) == HEADER_TOTAL_BYTES
+    u_del = unpack_header(h_del)
+    assert u_del["header_ver"] == HEADER_V3 and u_del["codec"] == CODEC_ZSTD_DELTA
+    assert u_del["delta_mode"] is True and u_del["delta_base_tag"] == tag1
+    assert u_del["header_resv"] == (HEADER_V3_RESV_DELTA_BIT | tag1)
+
+    # 6. DeltaBaseCache bounded LRU + Guardrail #1 non-mutation on DeltaBaseMismatchError
+    dc = DeltaBaseCache(max_entries=2, max_bytes=1_000_000)
+    dc.put(b"A" * 400_000)
+    dc.put(b"B" * 400_000)
+    assert len(dc) == 2 and dc.total_bytes == 800_000
+    dc.put(b"C" * 400_000)  # evicts A by both max_entries and max_bytes!
+    assert len(dc) == 2 and dc.total_bytes == 800_000
+    snap_prefs = dc.prefixes_hex()
+    try:
+        decompress_payload(CODEC_ZSTD_DELTA, b_d, delta_cache=dc, expected_base_tag=tag1)
+        raise AssertionError("DeltaBaseMismatchError not raised on missing base")
+    except DeltaBaseMismatchError as exc_dm:
+        assert exc_dm.expected_prefix_hex == p1_hex and exc_dm.available_prefixes == snap_prefs
+    assert dc.prefixes_hex() == snap_prefs, "DeltaBaseCache mutated on mismatch!"
+
+    # 7. Regression guards for #124: 0xEC30A437-prefixed raw delta base, 256 MB OOM fcs ceiling, & 8T concurrent zstd
+    dict_raw_v1 = dstate["raw"]
+    assert dict_raw_v1[:4] == b"\x37\xa4\x30\xec"
+    dict_raw_v2 = dict_raw_v1[:65_536] + (b"Z" * 50) + dict_raw_v1[65_586:]
+    c_dm, b_dm = compress_payload(dict_raw_v2, delta_base=dict_raw_v1)
+    assert c_dm == CODEC_ZSTD_DELTA and decompress_payload(c_dm, b_dm, delta_base=dict_raw_v1) == dict_raw_v2
+    if clib is not None:
+        b_dm_c = clib.compress_raw_dict(dict_raw_v2, dict_raw_v1, level=19)
+        assert clib.decompress_raw_dict(b_dm_c, dict_raw_v1) == dict_raw_v2
+        assert clib.decompress_raw_dict(b_dm[DELTA_PREFIX_BYTES:], dict_raw_v1) == dict_raw_v2
+        # Crafted 256 MB fcs zstd frame header must be rejected before allocating!
+        crafted_oom = struct.pack("<IBQ", 0xFD2FB528, 0xE0, 256 * 1024 * 1024) + b"\x00\x00\x00"
+        try:
+            clib.decompress_plain(crafted_oom)
+            raise AssertionError("Crafted 256 MB fcs frame was not rejected by ctypes libzstd")
+        except ValueError as exc_oom:
+            assert "exceeds" in str(exc_oom) and "safety ceiling" in str(exc_oom)
+        try:
+            decompress_payload(CODEC_ZSTD, crafted_oom)
+            raise AssertionError("Crafted 256 MB fcs frame was not rejected by decompress_payload")
+        except ValueError as exc_oom2:
+            assert "exceeds" in str(exc_oom2) and "safety ceiling" in str(exc_oom2)
+
+    z_mt_errs: list[BaseException] = []
+    def _z_mt_worker(tid: int) -> None:
+        try:
+            for k in range(3):
+                c_t, b_t = compress_payload(s16k)
+                assert c_t == CODEC_ZSTD and decompress_payload(c_t, b_t) == s16k
+        except BaseException as exc_z:
+            z_mt_errs.append(exc_z)
+    z_ths = [threading.Thread(target=_z_mt_worker, args=(ti,)) for ti in range(8)]
+    for th in z_ths:
+        th.start()
+    for th in z_ths:
+        th.join()
+    assert not z_mt_errs, f"Concurrent zstd TLS error: {z_mt_errs[0]}"
+
+
 def run_selftest(bundle_zip: Optional[Path] = None) -> int:
     _unit_test_rs_erasures()
     _unit_test_clip_only_gate()
     _unit_test_pas_shannon_v1()
+    _unit_test_v21b_source_router_and_delta()
 
     strata: list[tuple[str, bytes]] = []
     if bundle_zip and bundle_zip.exists():
@@ -11173,6 +11980,101 @@ def run_selftest(bundle_zip: Optional[Path] = None) -> int:
     except Exception as e_m100:
         print(f"   [ERR StreamRx -100p]: {e_m100}")
         print(header_fmt.format("StreamRx_v2.1a", "StreamRx N2048 -100p+76dB", m_st2["profile"][:11], f"{m_st2['airtime_s']:.2f}", f"{m_st2['effective_raw_kbps']:.1f}", f"{m_st2['encode_ms']:.0f}/ERR", "-", "-", "-", "FAIL"))
+
+    # (59) Source_v2.1b: <=150 KiB zstd + clean public dict full-modem round-trip
+    total += 1
+    try:
+        src_self = Path(__file__).resolve().read_bytes()
+        s16_tx = src_self[:16_384]
+        wav_d16, m_d16 = encode_bytes_to_audio(s16_tx, profile_name="pas-mlc", stereo=True, warm_wake=True)
+        dec_d16, st_d16 = decode_audio_to_bytes(wav_d16)
+        ok_d16 = (
+            dec_d16 == s16_tx and st_d16["sha256_ok"]
+            and m_d16["codec"] == "zstd" and m_d16.get("zstd_dict_id") == ZSTD_DICT_ID
+            and (not m_d16["delta_mode"]) and (not st_d16["delta_mode"])
+        )
+        if ok_d16:
+            passed += 1
+        print(header_fmt.format(
+            "Source_v2.1b", "zstd+pubDict <=150KB", m_d16["profile"][:11], f"{m_d16['airtime_s']:.2f}",
+            f"{m_d16['effective_raw_kbps']:.1f}", f"{m_d16['encode_ms']:.0f}/{st_d16['decode_ms']:.0f}ms",
+            f"{st_d16['payload_rs_corrected_bytes']}/{st_d16['payload_rs_erasures_declared']}",
+            f"{st_d16['est_clock_drift_ppm']:+.1f}", "0", "PASS" if ok_d16 else "FAIL-META",
+        ))
+    except Exception as e_d16:
+        print(f"   [ERR Source zstd+dict]: {e_d16}")
+        print(header_fmt.format("Source_v2.1b", "zstd+pubDict <=150KB", "pas-mlc-ste", "-", "-", "-", "-", "-", "-", "FAIL"))
+
+    # (60) Source_v2.1b: FL2 50B Rolling Delta on 451KB + Guardrail #1 Missed-Burst / Restart Recovery in StreamRxSession
+    total += 1
+    try:
+        def _stream_once(wav_in: np.ndarray, d_cache: DeltaBaseCache) -> tuple[bytes, dict]:
+            rx_pad = np.vstack([np.zeros((1024, 2), dtype=np.float64), wav_in, np.zeros((1024, 2), dtype=np.float64)])
+            sx = StreamRxSession(ring_cap_frames=262144, delta_cache=d_cache)
+            sx.push_f64(rx_pad)
+            sx.mark_eos()
+            sx.start()
+            try:
+                return sx.wait_result(timeout=30.0)
+            finally:
+                sx.close()
+
+        v1 = src_self[:451_000]
+        v2 = v1[:220_000] + (b" " * 25 + b"# v2.1b_delta_edit_v2\n   ") + v1[220_050:]
+        v3 = v2[:220_000] + (b" " * 25 + b"# v2.1b_delta_edit_v3\n   ") + v2[220_050:]
+        v4 = v3[:220_000] + (b" " * 25 + b"# v2.1b_delta_edit_v4\n   ") + v3[220_050:]
+        p1_hex = hashlib.sha256(v1).digest()[:DELTA_PREFIX_BYTES].hex()
+        p2_hex = hashlib.sha256(v2).digest()[:DELTA_PREFIX_BYTES].hex()
+
+        # Burst 1 (cold v1 -> populates rx_cache)
+        w_v1, m_v1 = encode_bytes_to_audio(v1, profile_name="pas-mlc", stereo=True, warm_wake=True)
+        rx_cache = DeltaBaseCache()
+        d_v1, st_v1 = _stream_once(w_v1, rx_cache)
+        assert d_v1 == v1 and st_v1["causal_pass1_ok"] and (not m_v1["delta_mode"]) and (not st_v1["delta_mode"])
+
+        # Burst 2 (50 B delta v1 -> v2, < 100 B wire payload, > 4,500x!)
+        w_v2, m_v2 = encode_bytes_to_audio(v2, profile_name="pas-mlc", stereo=True, warm_wake=True, delta_base=v1)
+        assert m_v2["codec"] == "zstd-delta" and m_v2["delta_mode"] and m_v2["compressed_bytes"] < 100
+        d_v2, st_v2 = _stream_once(w_v2, rx_cache)
+        assert d_v2 == v2 and st_v2["causal_pass1_ok"] and st_v2["delta_mode"] and st_v2["codec"] == "zstd-delta"
+
+        # Burst 3 (delta v2 -> v3) fed to (a) fresh restart cache & (b) stale missed-burst cache (only v1)
+        w_v3_d, m_v3_d = encode_bytes_to_audio(v3, profile_name="pas-mlc", stereo=True, warm_wake=True, delta_base=v2)
+        fresh_cache = DeltaBaseCache()
+        stale_cache = DeltaBaseCache()
+        stale_cache.put(v1)
+        for c_test, exp_avail in ((fresh_cache, ()), (stale_cache, (p1_hex,))):
+            try:
+                _stream_once(w_v3_d, c_test)
+                raise AssertionError("Guardrail #1: StreamRxSession failed to raise DeltaBaseMismatchError")
+            except DeltaBaseMismatchError as exc_g1:
+                assert exc_g1.expected_prefix_hex == p2_hex and exc_g1.available_prefixes == exp_avail
+            assert c_test.prefixes_hex() == exp_avail, "Guardrail #1: delta_cache mutated on mismatch!"
+
+        # Burst 4 (cold v3 recovers BOTH fresh_cache and stale_cache cleanly!)
+        w_v3_c, m_v3_c = encode_bytes_to_audio(v3, profile_name="pas-mlc", stereo=True, warm_wake=True)
+        d_v3f, st_v3f = _stream_once(w_v3_c, fresh_cache)
+        d_v3s, st_v3s = _stream_once(w_v3_c, stale_cache)
+        assert d_v3f == v3 and d_v3s == v3 and st_v3f["causal_pass1_ok"] and (not st_v3f["delta_mode"])
+
+        # Burst 5 (rolling delta v3 -> v4 immediately succeeds after cold recovery!)
+        w_v4_d, m_v4_d = encode_bytes_to_audio(v4, profile_name="pas-mlc", stereo=True, warm_wake=True, delta_base=v3)
+        d_v4f, st_v4f = _stream_once(w_v4_d, fresh_cache)
+        ok_g1 = (
+            d_v4f == v4 and st_v4f["causal_pass1_ok"] and st_v4f["delta_mode"]
+            and m_v2["compressed_bytes"] < 100 and m_v4_d["compressed_bytes"] < 100
+        )
+        if ok_g1:
+            passed += 1
+        print(header_fmt.format(
+            "Source_v2.1b", "FL2 Delta + Guardrail #1", m_v2["profile"][:11], f"{m_v2['airtime_s']:.2f}",
+            f"{m_v2['effective_raw_kbps']:.1f}", f"{m_v2['encode_ms']:.0f}/{st_v2['post_airtime_ms']:.1f}ms",
+            f"{st_v2['payload_rs_corrected_bytes']}/{st_v2['payload_rs_erasures_declared']}",
+            f"{st_v2['est_clock_drift_ppm']:+.1f}", "0", "PASS" if ok_g1 else "FAIL-META",
+        ))
+    except Exception as e_g1:
+        print(f"   [ERR FL2 Delta+Guardrail #1]: {e_g1}")
+        print(header_fmt.format("Source_v2.1b", "FL2 Delta + Guardrail #1", "pas-mlc-ste", "-", "-", "-", "-", "-", "-", "FAIL"))
 
     # Multi-rate 96 kHz & 192 kHz PAS-16M ultrasonic water-filling smoke tests (restores original FS after!)
     orig_fs = FS
