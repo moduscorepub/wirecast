@@ -1,7 +1,12 @@
 .DS_Store
 __pycache__/
 *.pyc
+*.dylib
+*.so
+*.mr02
 libpas_ldpc.dylib
 libpas_ldpc.so
 libmlc_msd_ess.dylib
 libmlc_msd_ess.so
+libvdsp_stream_rx.*
+librans32.*

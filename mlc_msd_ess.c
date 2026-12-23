@@ -3477,3 +3477,780 @@ int32_t kaiser_sinc_warp_stereo_f64(const double *x_lr, int64_t n_in,
                                     int32_t n_threads, double *y_lr_out) {
     return ks_warp_dispatch(x_lr, n_in, tq, n_out, n_taps, n_phases, beta, n_threads, 1, y_lr_out);
 }
+
+// =============================================================================
+// 9. Track-3 FP64 mid in [2..10] Extension (1M-QAM .. 4G / 16G / 64G-QAM!)
+//    - Canonical Energy-Invariant Map for arbitrary mid in [2..10]:
+//        M = 1 << (mid + 8), a_max = M - 1, q_half = 1 << (mid + 5)
+//        k = (a + a_max) / 2 = (q_u << 2) | (b1 << 1) | b0
+//        (|a| - 1) >> (mid + 3) == ess_amp in [0..31]  (exact for all mid!)
+//    - Full FP64 y_norm / sigma2 / d_scale / x_hat + 1e-18 variance floor
+//    - Reuses P4-tuned ldpc_decode_sp_core (1-load phi_fast + register-AoS),
+//      slicing-by-8 mlc_crc32, jac_add_d, and dynamic pthread work-stealing
+//    - Incremental 1/2-block Chase-1 {0},{1},{0,1} salvage w/ clean rollback
+// =============================================================================
+int32_t mlc_encode_pam_f64(const uint8_t *b0, const uint8_t *b1,
+                           const uint8_t *sign_in, const uint8_t *ess_amp_in,
+                           const uint16_t *mid_in, const uint8_t *band_id,
+                           const uint8_t *mid_bits_band, const double *d_scale,
+                           int32_t n_syms, double *x_out) {
+    if (n_syms < 0) return -1;
+    if (n_syms == 0) return 0;
+    if (!b0 || !b1 || !sign_in || !ess_amp_in || !mid_in ||
+        !band_id || !mid_bits_band || !d_scale || !x_out) {
+        return -1;
+    }
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t mid = (int32_t)mid_bits_band[band_id[s]];
+        if (mid < 2 || mid > 10) return -1;
+        int32_t a_max = (1 << (mid + 8)) - 1;
+        int32_t q_half = 1 << (mid + 5);
+        int32_t mid_mask = (1 << mid) - 1;
+
+        int32_t m = (((int32_t)(ess_amp_in[s] & 31u)) << mid) | ((int32_t)mid_in[s] & mid_mask);
+        int32_t q_u = (sign_in[s] == 0u) ? (q_half + m) : (q_half - 1 - m);
+        int32_t c_off = (((int32_t)(b1[s] & 1u)) << 1) | ((int32_t)(b0[s] & 1u));
+        int32_t a_int = 8 * q_u + 2 * c_off - a_max;
+        x_out[s] = (double)a_int * d_scale[s];
+    }
+    return 0;
+}
+
+void mlc_demap_l0_f64(const double *y_norm, const double *sigma2, const double *d_scale,
+                      const uint8_t *band_id, const uint8_t *mid_bits_band,
+                      const float *log_prior_32, int32_t n_syms, float *llr_l0) {
+    ensure_math_luts();
+    if (!y_norm || !sigma2 || !d_scale || !band_id || !mid_bits_band || !llr_l0 || n_syms <= 0) {
+        return;
+    }
+    const double LLR_CLIP = 28.0;
+
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t b = (int32_t)band_id[s];
+        int32_t mid = (int32_t)mid_bits_band[b];
+        double yv = y_norm[s];
+        double s2 = sigma2[s];
+        double ds = d_scale[s];
+        if (mid < 2 || mid > 10 || !isfinite(yv) || !isfinite(s2) || !isfinite(ds) ||
+            s2 < 0.0 || s2 > 0.05 || ds <= 0.0) {
+            llr_l0[s] = 0.0f;
+            continue;
+        }
+        if (s2 < 1e-18) s2 = 1e-18;
+
+        const int32_t a_max = (1 << (mid + 8)) - 1;
+        const int32_t q_half = 1 << (mid + 5);
+        double y_int = yv / ds;
+        double k0_d = (y_int + (double)a_max) * 0.5;
+        if (!isfinite(k0_d) || k0_d < -64.0 || k0_d > (double)a_max + 64.0) {
+            llr_l0[s] = 0.0f;
+            continue;
+        }
+
+        double inv_2s2 = (ds * ds) / (2.0 * s2);
+        const float *lp = log_prior_32 ? (log_prior_32 + (size_t)b * (size_t)ESS_A) : NULL;
+
+        double wf = ceil(3.2 * sqrt(s2) / ds) + 3.0;
+        int32_t win = (wf < 6.0) ? 6 : ((wf > 48.0) ? 48 : (int32_t)wf);
+
+        int32_t k0 = (int32_t)llround(k0_d);
+        if (k0 < 0) k0 = 0;
+        else if (k0 > a_max) k0 = a_max;
+        int32_t k_lo = k0 - win; if (k_lo < 0) k_lo = 0;
+        int32_t k_hi = k0 + win; if (k_hi > a_max) k_hi = a_max;
+
+        double acc0 = -1e300, acc1 = -1e300;
+        // Same-bucket fast path (99%+ of symbols at mid=8..10): identical prior cancels out of acc0 - acc1!
+        int32_t q_lo = k_lo >> 2, q_hi = k_hi >> 2;
+        int32_t m_lo = (q_lo >= q_half) ? (q_lo - q_half) : (q_half - 1 - q_lo);
+        int32_t m_hi = (q_hi >= q_half) ? (q_hi - q_half) : (q_half - 1 - q_hi);
+        int same_side = ((q_lo >= q_half) == (q_hi >= q_half));
+        int32_t bkt_lo = m_lo >> mid;
+        int32_t bkt_hi = m_hi >> mid;
+
+        if (same_side && bkt_lo == bkt_hi) {
+            if (!lp || (double)lp[bkt_lo] >= -1e20) {
+                double diff = y_int - (double)(2 * k_lo - a_max);
+                for (int32_t k = k_lo; k <= k_hi; k++, diff -= 2.0) {
+                    double m = -diff * diff * inv_2s2;
+                    if (k & 1) acc1 = jac_add_d(acc1, m);
+                    else       acc0 = jac_add_d(acc0, m);
+                }
+            }
+        } else {
+            double diff = y_int - (double)(2 * k_lo - a_max);
+            for (int32_t k = k_lo; k <= k_hi; k++, diff -= 2.0) {
+                int32_t q_u = k >> 2;
+                int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
+                int32_t bkt = m_idx >> mid;
+                double prior = lp ? (double)lp[bkt] : 0.0;
+                if (prior < -1e20) continue;
+                double m = -diff * diff * inv_2s2 + prior;
+                if (k & 1) acc1 = jac_add_d(acc1, m);
+                else       acc0 = jac_add_d(acc0, m);
+            }
+        }
+
+        double llr = (acc0 > -1e200 && acc1 > -1e200) ? (acc0 - acc1) : 0.0;
+        if (llr > LLR_CLIP) llr = LLR_CLIP;
+        else if (llr < -LLR_CLIP) llr = -LLR_CLIP;
+        llr_l0[s] = (float)llr;
+    }
+}
+
+void mlc_demap_l1_f64(const double *y_norm, const double *sigma2, const double *d_scale,
+                      const uint8_t *band_id, const uint8_t *mid_bits_band,
+                      const float *log_prior_32, const uint8_t *b0_hat,
+                      int32_t n_syms, float *llr_l1) {
+    ensure_math_luts();
+    if (!y_norm || !sigma2 || !d_scale || !band_id || !mid_bits_band || !b0_hat || !llr_l1 || n_syms <= 0) {
+        return;
+    }
+    const double LLR_CLIP = 28.0;
+
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t b = (int32_t)band_id[s];
+        int32_t mid = (int32_t)mid_bits_band[b];
+        double yv = y_norm[s];
+        double s2 = sigma2[s];
+        double ds = d_scale[s];
+        if (mid < 2 || mid > 10 || !isfinite(yv) || !isfinite(s2) || !isfinite(ds) ||
+            s2 < 0.0 || s2 > 0.05 || ds <= 0.0) {
+            llr_l1[s] = 0.0f;
+            continue;
+        }
+        if (s2 < 1e-18) s2 = 1e-18;
+
+        const int32_t m_levels = 1 << (mid + 8);
+        const int32_t a_max = m_levels - 1;
+        const int32_t j_max = (m_levels >> 1) - 1;
+        const int32_t q_half = 1 << (mid + 5);
+        const int32_t b0 = (int32_t)(b0_hat[s] & 1u);
+
+        double y_int = yv / ds;
+        double j0_d = ((y_int + (double)a_max) * 0.5 - (double)b0) * 0.5;
+        if (!isfinite(j0_d) || j0_d < -64.0 || j0_d > (double)j_max + 64.0) {
+            llr_l1[s] = 0.0f;
+            continue;
+        }
+
+        double inv_2s2 = (ds * ds) / (2.0 * s2);
+        const float *lp = log_prior_32 ? (log_prior_32 + (size_t)b * (size_t)ESS_A) : NULL;
+
+        double wf = ceil(1.8 * sqrt(s2) / ds) + 3.0;
+        int32_t win = (wf < 4.0) ? 4 : ((wf > 32.0) ? 32 : (int32_t)wf);
+
+        int32_t j0 = (int32_t)llround(j0_d);
+        if (j0 < 0) j0 = 0;
+        else if (j0 > j_max) j0 = j_max;
+        int32_t j_lo = j0 - win; if (j_lo < 0) j_lo = 0;
+        int32_t j_hi = j0 + win; if (j_hi > j_max) j_hi = j_max;
+
+        double acc0 = -1e300, acc1 = -1e300;
+        int32_t q_lo = j_lo >> 1, q_hi = j_hi >> 1;
+        int32_t m_lo = (q_lo >= q_half) ? (q_lo - q_half) : (q_half - 1 - q_lo);
+        int32_t m_hi = (q_hi >= q_half) ? (q_hi - q_half) : (q_half - 1 - q_hi);
+        int same_side = ((q_lo >= q_half) == (q_hi >= q_half));
+        int32_t bkt_lo = m_lo >> mid;
+        int32_t bkt_hi = m_hi >> mid;
+
+        if (same_side && bkt_lo == bkt_hi) {
+            if (!lp || (double)lp[bkt_lo] >= -1e20) {
+                double diff = y_int - (double)(4 * j_lo + 2 * b0 - a_max);
+                for (int32_t j = j_lo; j <= j_hi; j++, diff -= 4.0) {
+                    double m = -diff * diff * inv_2s2;
+                    if (j & 1) acc1 = jac_add_d(acc1, m);
+                    else       acc0 = jac_add_d(acc0, m);
+                }
+            }
+        } else {
+            double diff = y_int - (double)(4 * j_lo + 2 * b0 - a_max);
+            for (int32_t j = j_lo; j <= j_hi; j++, diff -= 4.0) {
+                int32_t q_u = j >> 1;
+                int32_t m_idx = (q_u >= q_half) ? (q_u - q_half) : (q_half - 1 - q_u);
+                int32_t bkt = m_idx >> mid;
+                double prior = lp ? (double)lp[bkt] : 0.0;
+                if (prior < -1e20) continue;
+                double m = -diff * diff * inv_2s2 + prior;
+                if (j & 1) acc1 = jac_add_d(acc1, m);
+                else       acc0 = jac_add_d(acc0, m);
+            }
+        }
+
+        double llr = (acc0 > -1e200 && acc1 > -1e200) ? (acc0 - acc1) : 0.0;
+        if (llr > LLR_CLIP) llr = LLR_CLIP;
+        else if (llr < -LLR_CLIP) llr = -LLR_CLIP;
+        llr_l1[s] = (float)llr;
+    }
+}
+
+void mlc_slice_upper_f64(const double *y_norm, const double *sigma2, const double *d_scale,
+                         const uint8_t *band_id, const uint8_t *mid_bits_band,
+                         const uint8_t *max_bkt_band,
+                         const uint8_t *b0_hat, const uint8_t *b1_hat,
+                         int32_t n_syms, uint8_t *sign_out, uint8_t *ess_amp_out,
+                         uint16_t *mid_out, double *x_hat_out,
+                         int32_t chase_k, int32_t *soft_idx_out, int32_t *alt_qu_out) {
+    if (!y_norm || !d_scale || !band_id || !mid_bits_band || !b0_hat || !b1_hat || n_syms <= 0) {
+        return;
+    }
+    double best_z[8];
+    int32_t k_lim = (chase_k > 8) ? 8 : ((chase_k < 0) ? 0 : chase_k);
+    for (int32_t i = 0; i < k_lim; i++) {
+        best_z[i] = 1e30;
+        if (soft_idx_out) soft_idx_out[i] = -1;
+        if (alt_qu_out)   alt_qu_out[i] = 0;
+    }
+
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t b = (int32_t)band_id[s];
+        int32_t mid = (int32_t)mid_bits_band[b];
+        double yv = y_norm[s];
+        double ds = d_scale[s];
+        if (mid < 2 || mid > 10) {
+            if (sign_out)    sign_out[s] = 0;
+            if (ess_amp_out) ess_amp_out[s] = 0;
+            if (mid_out)     mid_out[s] = 0;
+            if (x_hat_out)   x_hat_out[s] = 0.0;
+            continue;
+        }
+        const int32_t a_max = (1 << (mid + 8)) - 1;
+        const int32_t q_half = 1 << (mid + 5);
+        int32_t max_bkt = (max_bkt_band != NULL) ? (int32_t)max_bkt_band[b] : 31;
+        if (max_bkt < 0) max_bkt = 0;
+        else if (max_bkt >= ESS_A) max_bkt = ESS_A - 1;
+        const int32_t m_max = ((max_bkt + 1) << mid) - 1;
+        const int32_t q_lo = q_half - 1 - m_max;
+        const int32_t q_hi = q_half + m_max;
+        const int32_t c_off = (((int32_t)(b1_hat[s] & 1u)) << 1) | ((int32_t)(b0_hat[s] & 1u));
+
+        int32_t q_u = q_half;
+        int32_t alt_qu = (q_half > q_lo) ? (q_half - 1) : q_half;
+        double margin_z = 1e30;
+
+        if (!isfinite(yv) || !isfinite(ds) || ds <= 0.0) {
+            q_u = q_half;
+            alt_qu = (q_half > q_lo) ? (q_half - 1) : q_half;
+            margin_z = 0.0;
+        } else {
+            double y_int = yv / ds;
+            double q_f = (y_int - (double)(2 * c_off - a_max)) * 0.125;
+            double margin;
+            if (!isfinite(q_f)) {
+                q_u = q_half;
+                alt_qu = (q_half > q_lo) ? (q_half - 1) : q_half;
+                margin = 0.0;
+            } else if (q_f < (double)q_lo) {
+                q_u = q_lo;
+                alt_qu = (q_lo < q_hi) ? (q_lo + 1) : q_lo;
+                margin = 0.5 + ((double)q_lo - q_f);
+            } else if (q_f > (double)q_hi) {
+                q_u = q_hi;
+                alt_qu = (q_hi > q_lo) ? (q_hi - 1) : q_hi;
+                margin = 0.5 + (q_f - (double)q_hi);
+            } else {
+                q_u = (int32_t)llround(q_f);
+                if (q_u < q_lo) q_u = q_lo;
+                else if (q_u > q_hi) q_u = q_hi;
+                double err = q_f - (double)q_u;
+                margin = 0.5 - fabs(err);
+                if (margin < 0.0) margin = 0.0;
+                if (err >= 0.0) alt_qu = (q_u < q_hi) ? (q_u + 1) : (q_u - 1);
+                else            alt_qu = (q_u > q_lo) ? (q_u - 1) : (q_u + 1);
+            }
+            if (sigma2 != NULL) {
+                double s2 = sigma2[s];
+                if (!isfinite(s2) || s2 < 0.0 || s2 > 0.05) {
+                    margin_z = 0.0;
+                } else {
+                    if (s2 < 1e-18) s2 = 1e-18;
+                    margin_z = (8.0 * margin * ds) / sqrt(s2);
+                }
+            } else {
+                margin_z = margin;
+            }
+        }
+
+        uint8_t sgn;
+        int32_t m;
+        if (q_u >= q_half) { sgn = 0u; m = q_u - q_half; }
+        else               { sgn = 1u; m = (q_half - 1) - q_u; }
+
+        if (sign_out)    sign_out[s] = sgn;
+        if (ess_amp_out) ess_amp_out[s] = (uint8_t)(m >> mid);
+        if (mid_out)     mid_out[s] = (uint16_t)(m & ((1 << mid) - 1));
+        if (x_hat_out) {
+            int32_t a_int = 8 * q_u + 2 * c_off - a_max;
+            x_hat_out[s] = (double)a_int * ds;
+        }
+
+        if (k_lim > 0 && soft_idx_out && alt_qu_out && margin_z < best_z[k_lim - 1]) {
+            int32_t ins = k_lim - 1;
+            while (ins > 0 && margin_z < best_z[ins - 1]) {
+                best_z[ins] = best_z[ins - 1];
+                soft_idx_out[ins] = soft_idx_out[ins - 1];
+                alt_qu_out[ins] = alt_qu_out[ins - 1];
+                ins--;
+            }
+            best_z[ins] = margin_z;
+            soft_idx_out[ins] = s;
+            alt_qu_out[ins] = alt_qu;
+        }
+    }
+}
+
+static void hard_slice_f64_internal(const double *y_norm, const double *d_scale,
+                                    const uint8_t *band_id, const uint8_t *mid_bits_band,
+                                    const uint8_t *max_bkt_band, int32_t n_syms,
+                                    double *x_hat_out) {
+    for (int32_t s = 0; s < n_syms; s++) {
+        int32_t b = (int32_t)band_id[s];
+        int32_t mid = (int32_t)mid_bits_band[b];
+        double yv = y_norm[s];
+        double ds = d_scale[s];
+        if (mid < 2 || mid > 10 || !isfinite(yv) || !isfinite(ds) || ds <= 0.0) {
+            x_hat_out[s] = 0.0;
+            continue;
+        }
+        int32_t max_bkt = (max_bkt_band != NULL) ? (int32_t)max_bkt_band[b] : 31;
+        if (max_bkt < 0) max_bkt = 0;
+        else if (max_bkt >= ESS_A) max_bkt = ESS_A - 1;
+        int32_t a_max = (1 << (mid + 8)) - 1;
+        int32_t q_half = 1 << (mid + 5);
+        int32_t m_max = ((max_bkt + 1) << mid) - 1;
+        int32_t k_min = (q_half - 1 - m_max) << 2;
+        int32_t k_max = ((q_half + m_max) << 2) + 3;
+        double kf = floor((yv / ds + (double)a_max) * 0.5 + 0.5);
+        int32_t k0 = (!isfinite(kf)) ? (q_half << 2)
+                   : ((kf < (double)k_min) ? k_min : ((kf > (double)k_max) ? k_max : (int32_t)kf));
+        x_hat_out[s] = (double)(2 * k0 - a_max) * ds;
+    }
+}
+
+// Fast MSB-first CW bitstream packer (matches np.packbits; mid in [2..10] emitted MSB-first)
+static void pack_cw_bytes_f64(const uint8_t *b0, int32_t l0_k,
+                              const uint8_t *b1, int32_t l1_k,
+                              const uint8_t *ess_bits, int32_t k_ess_tot,
+                              const uint8_t *sign_arr, const uint16_t *mid_arr,
+                              const uint8_t *band_id, const uint8_t *mid_bits_band,
+                              int32_t m_cw, uint8_t *out_bytes, int32_t cw_bytes) {
+    int32_t bp = 0;
+    uint32_t acc = 0u;
+    int32_t nbits = 0;
+
+#define PUSH_BIT_F64(v) do { \
+    acc = (acc << 1) | ((uint32_t)(v) & 1u); \
+    if (++nbits == 8) { \
+        if (bp < cw_bytes) out_bytes[bp++] = (uint8_t)acc; \
+        acc = 0u; nbits = 0; \
+    } \
+} while (0)
+
+    for (int32_t i = 0; i < l0_k; i++) PUSH_BIT_F64(b0[i]);
+    for (int32_t i = 0; i < l1_k; i++) PUSH_BIT_F64(b1[i]);
+    for (int32_t i = 0; i < k_ess_tot; i++) PUSH_BIT_F64(ess_bits[i]);
+    for (int32_t s = 0; s < m_cw; s++) PUSH_BIT_F64(sign_arr[s]);
+    for (int32_t s = 0; s < m_cw; s++) {
+        int32_t mid = (int32_t)mid_bits_band[band_id[s]];
+        if (mid < 2 || mid > 10) mid = 6;
+        uint32_t mv = (uint32_t)mid_arr[s] & ((1u << mid) - 1u);
+        acc = (acc << mid) | mv;
+        nbits += mid;
+        while (nbits >= 8) {
+            nbits -= 8;
+            if (bp < cw_bytes) out_bytes[bp++] = (uint8_t)((acc >> nbits) & 0xFFu);
+        }
+        acc &= (1u << nbits) - 1u;
+    }
+    if (nbits > 0 && bp < cw_bytes) {
+        out_bytes[bp++] = (uint8_t)((acc << (8 - nbits)) & 0xFFu);
+    }
+    if (bp < cw_bytes) {
+        memset(out_bytes + bp, 0, (size_t)(cw_bytes - bp));
+    }
+#undef PUSH_BIT_F64
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    int32_t next_cw;
+    int32_t n_cws;
+    const MLCLdpcCtx *q0;
+    const MLCLdpcCtx *q1;
+    int32_t m_cw;
+    int32_t ess_n;
+    int32_t n_ess_blks;
+    int32_t k_ess_tot;
+    int32_t max_blk_k;
+    int32_t cw_bytes;
+    int32_t max_it_l0;
+    int32_t max_it_l1;
+    float damp_l0;
+    float damp_l1;
+    int32_t check_crc;
+    const double *y_all;
+    const double *s2_all;
+    const double *d_scale;
+    const uint8_t *band_id;
+    const uint8_t *mid_bits_band;
+    const uint8_t *max_bkt_band;
+    const float *log_prior_32;
+    const int32_t *ess_slot_per_blk;
+    const int32_t *eblk_off;
+    uint8_t *out_bytes_all;
+    double *x_hat_all;
+    int32_t *st0_out;
+    int32_t *st1_out;
+    int32_t *ess_errs_out;
+    uint8_t *crc_ok_out;
+    uint8_t *chase1_out;
+} BatchF64Job;
+
+static void *batch_f64_worker(void *arg) {
+    BatchF64Job *job = (BatchF64Job *)arg;
+    const int32_t m_cw = job->m_cw;
+    const int32_t ess_n = job->ess_n;
+    const int32_t n_ess_blks = job->n_ess_blks;
+    const int32_t cw_bytes = job->cw_bytes;
+    const MLCLdpcCtx *q0 = job->q0;
+    const MLCLdpcCtx *q1 = job->q1;
+    const int32_t max_edges = (q0->total_edges > q1->total_edges) ? q0->total_edges : q1->total_edges;
+    const int32_t max_blk_k = (job->max_blk_k > 0) ? job->max_blk_k : 1;
+
+    float    *L_tls    = (float *)malloc((size_t)m_cw * sizeof(float));
+    float    *r_tls    = (float *)malloc((size_t)max_edges * sizeof(float));
+    float    *llr_tmp  = (float *)malloc((size_t)m_cw * sizeof(float));
+    uint8_t  *b0       = (uint8_t *)malloc((size_t)m_cw);
+    uint8_t  *b1       = (uint8_t *)malloc((size_t)m_cw);
+    uint8_t  *sgn      = (uint8_t *)malloc((size_t)m_cw);
+    uint8_t  *eamp     = (uint8_t *)malloc((size_t)m_cw);
+    uint16_t *mid_u    = (uint16_t *)malloc((size_t)m_cw * sizeof(uint16_t));
+    uint8_t  *ebits    = (uint8_t *)malloc((size_t)(job->k_ess_tot > 0 ? job->k_ess_tot : 1));
+    int32_t  *blk_err  = (int32_t *)malloc((size_t)n_ess_blks * sizeof(int32_t));
+    uint8_t  *save_eb0 = (uint8_t *)malloc((size_t)max_blk_k);
+    uint8_t  *save_eb1 = (uint8_t *)malloc((size_t)max_blk_k);
+    uint8_t  *ob_save  = (uint8_t *)malloc((size_t)cw_bytes);
+
+    if (!L_tls || !r_tls || !llr_tmp || !b0 || !b1 || !sgn || !eamp || !mid_u ||
+        !ebits || !blk_err || !save_eb0 || !save_eb1 || !ob_save) {
+        free(L_tls); free(r_tls); free(llr_tmp);
+        free(b0); free(b1); free(sgn); free(eamp); free(mid_u);
+        free(ebits); free(blk_err); free(save_eb0); free(save_eb1); free(ob_save);
+        return NULL;
+    }
+
+    for (;;) {
+        int32_t ci;
+        pthread_mutex_lock(&job->mu);
+        ci = job->next_cw;
+        if (ci < job->n_cws) job->next_cw = ci + 1;
+        pthread_mutex_unlock(&job->mu);
+        if (ci >= job->n_cws) break;
+
+        const double *y  = job->y_all  + (size_t)ci * (size_t)m_cw;
+        const double *s2 = job->s2_all + (size_t)ci * (size_t)m_cw;
+        uint8_t *ob = job->out_bytes_all + (size_t)ci * (size_t)cw_bytes;
+        double  *xh = job->x_hat_all ? (job->x_hat_all + (size_t)ci * (size_t)m_cw) : NULL;
+
+        // Stage 0: FP64 L0 Demap + P4-tuned Layered SP-BP
+        mlc_demap_l0_f64(y, s2, job->d_scale, job->band_id, job->mid_bits_band,
+                         job->log_prior_32, m_cw, llr_tmp);
+        int32_t st0 = ldpc_decode_sp_core(q0, llr_tmp, b0, job->max_it_l0, job->damp_l0, L_tls, r_tls);
+        job->st0_out[ci] = st0;
+
+        if (st0 <= 0) {
+            job->st1_out[ci] = -9999;
+            job->ess_errs_out[ci] = -1;
+            job->crc_ok_out[ci] = 0u;
+            job->chase1_out[ci] = 0u;
+            memset(ob, 0, (size_t)cw_bytes);
+            if (xh) {
+                hard_slice_f64_internal(y, job->d_scale, job->band_id,
+                                        job->mid_bits_band, job->max_bkt_band, m_cw, xh);
+            }
+            continue;
+        }
+
+        // Stage 1: FP64 Conditional L1 Demap + P4-tuned Layered SP-BP
+        mlc_demap_l1_f64(y, s2, job->d_scale, job->band_id, job->mid_bits_band,
+                         job->log_prior_32, b0, m_cw, llr_tmp);
+        int32_t st1 = ldpc_decode_sp_core(q1, llr_tmp, b1, job->max_it_l1, job->damp_l1, L_tls, r_tls);
+        job->st1_out[ci] = st1;
+
+        if (st1 <= 0) {
+            job->ess_errs_out[ci] = -1;
+            job->crc_ok_out[ci] = 0u;
+            job->chase1_out[ci] = 0u;
+            memset(ob, 0, (size_t)cw_bytes);
+            if (xh) {
+                hard_slice_f64_internal(y, job->d_scale, job->band_id,
+                                        job->mid_bits_band, job->max_bkt_band, m_cw, xh);
+            }
+            continue;
+        }
+
+        // Stage 2: FP64 Upper Slicer + Band Max-Bucket Clamp + Noise-Normalized Top-2 Chase-1
+        int32_t soft_idx[2] = {-1, -1};
+        int32_t alt_qu[2]   = {0, 0};
+        mlc_slice_upper_f64(y, s2, job->d_scale, job->band_id, job->mid_bits_band,
+                            job->max_bkt_band, b0, b1, m_cw,
+                            sgn, eamp, mid_u, xh, 2, soft_idx, alt_qu);
+
+        int32_t e_errs = 0;
+        for (int32_t bi = 0; bi < n_ess_blks; bi++) {
+            int32_t rc = ess_decode(job->ess_slot_per_blk[bi],
+                                    eamp + (size_t)bi * (size_t)ess_n,
+                                    ebits + job->eblk_off[bi]);
+            blk_err[bi] = rc;
+            if (rc != 0) e_errs++;
+        }
+
+        pack_cw_bytes_f64(b0, q0->k_code, b1, q1->k_code, ebits, job->k_ess_tot,
+                          sgn, mid_u, job->band_id, job->mid_bits_band, m_cw, ob, cw_bytes);
+
+        uint8_t crc_ok = (e_errs == 0) ? 1u : 0u;
+        uint8_t ch1_used = 0u;
+
+        if (job->check_crc && cw_bytes >= 4) {
+            uint32_t calc = mlc_crc32(ob, cw_bytes - 4);
+            uint32_t rx_c = load_u32_be(ob + cw_bytes - 4);
+            crc_ok = (e_errs == 0 && calc == rx_c) ? 1u : 0u;
+
+            // Fast Incremental Stage-2 Chase-1 {0},{1},{0,1} Salvage (only re-decodes 1-2 ESS blocks!)
+            if (!crc_ok) {
+                int32_t idx0 = soft_idx[0], idx1 = soft_idx[1];
+                int valid0 = (idx0 >= 0 && idx0 < m_cw);
+                int valid1 = (idx1 >= 0 && idx1 < m_cw && idx1 != idx0);
+                int32_t blk0 = valid0 ? (idx0 / ess_n) : -1;
+                int32_t blk1 = valid1 ? (idx1 / ess_n) : -1;
+
+                int can_try = (valid0 || valid1);
+                for (int32_t bi = 0; can_try && bi < n_ess_blks; bi++) {
+                    if (blk_err[bi] != 0 && bi != blk0 && bi != blk1) can_try = 0;
+                }
+
+                if (can_try) {
+                    uint8_t  sv_s0 = valid0 ? sgn[idx0]   : 0u;
+                    uint8_t  sv_e0 = valid0 ? eamp[idx0]  : 0u;
+                    uint16_t sv_m0 = valid0 ? mid_u[idx0] : 0u;
+                    uint8_t  sv_s1 = valid1 ? sgn[idx1]   : 0u;
+                    uint8_t  sv_e1 = valid1 ? eamp[idx1]  : 0u;
+                    uint16_t sv_m1 = valid1 ? mid_u[idx1] : 0u;
+
+                    int32_t len0 = valid0 ? (job->eblk_off[blk0 + 1] - job->eblk_off[blk0]) : 0;
+                    int32_t len1 = (valid1 && blk1 != blk0) ? (job->eblk_off[blk1 + 1] - job->eblk_off[blk1]) : 0;
+                    if (len0 > 0) memcpy(save_eb0, ebits + job->eblk_off[blk0], (size_t)len0);
+                    if (len1 > 0) memcpy(save_eb1, ebits + job->eblk_off[blk1], (size_t)len1);
+                    memcpy(ob_save, ob, (size_t)cw_bytes);
+
+                    for (uint8_t mask = 1u; mask <= 3u; mask++) {
+                        int f0 = (mask & 1u) ? 1 : 0;
+                        int f1 = (mask & 2u) ? 1 : 0;
+                        if ((f0 && !valid0) || (f1 && !valid1)) continue;
+                        if (valid0 && blk_err[blk0] != 0 && !f0 && !(f1 && blk1 == blk0)) continue;
+                        if (valid1 && blk1 != blk0 && blk_err[blk1] != 0 && !f1) continue;
+
+                        if (f0) {
+                            int32_t md = (int32_t)job->mid_bits_band[job->band_id[idx0]];
+                            int32_t qh = 1 << (md + 5);
+                            int32_t qv = alt_qu[0];
+                            int32_t mv = (qv >= qh) ? (qv - qh) : (qh - 1 - qv);
+                            sgn[idx0]   = (qv >= qh) ? 0u : 1u;
+                            eamp[idx0]  = (uint8_t)(mv >> md);
+                            mid_u[idx0] = (uint16_t)(mv & ((1 << md) - 1));
+                        }
+                        if (f1) {
+                            int32_t md = (int32_t)job->mid_bits_band[job->band_id[idx1]];
+                            int32_t qh = 1 << (md + 5);
+                            int32_t qv = alt_qu[1];
+                            int32_t mv = (qv >= qh) ? (qv - qh) : (qh - 1 - qv);
+                            sgn[idx1]   = (qv >= qh) ? 0u : 1u;
+                            eamp[idx1]  = (uint8_t)(mv >> md);
+                            mid_u[idx1] = (uint16_t)(mv & ((1 << md) - 1));
+                        }
+
+                        int touch0 = f0 || (f1 && blk1 == blk0);
+                        int touch1 = f1 && (blk1 != blk0);
+                        int ok_e = 1;
+                        if (touch0) {
+                            if (ess_decode(job->ess_slot_per_blk[blk0],
+                                           eamp + (size_t)blk0 * (size_t)ess_n,
+                                           ebits + job->eblk_off[blk0]) != 0) {
+                                ok_e = 0;
+                            }
+                        }
+                        if (ok_e && touch1) {
+                            if (ess_decode(job->ess_slot_per_blk[blk1],
+                                           eamp + (size_t)blk1 * (size_t)ess_n,
+                                           ebits + job->eblk_off[blk1]) != 0) {
+                                ok_e = 0;
+                            }
+                        }
+
+                        if (ok_e) {
+                            pack_cw_bytes_f64(b0, q0->k_code, b1, q1->k_code, ebits, job->k_ess_tot,
+                                              sgn, mid_u, job->band_id, job->mid_bits_band, m_cw, ob, cw_bytes);
+                            uint32_t c2 = mlc_crc32(ob, cw_bytes - 4);
+                            uint32_t r2 = load_u32_be(ob + cw_bytes - 4);
+                            if (c2 == r2) {
+                                e_errs = 0;
+                                crc_ok = 1u;
+                                ch1_used = mask;
+                                if (xh) {
+                                    if (f0) {
+                                        int32_t md = (int32_t)job->mid_bits_band[job->band_id[idx0]];
+                                        int32_t am = (1 << (md + 8)) - 1;
+                                        int32_t co = (((int32_t)(b1[idx0] & 1u)) << 1) | ((int32_t)(b0[idx0] & 1u));
+                                        xh[idx0] = (double)(8 * alt_qu[0] + 2 * co - am) * job->d_scale[idx0];
+                                    }
+                                    if (f1) {
+                                        int32_t md = (int32_t)job->mid_bits_band[job->band_id[idx1]];
+                                        int32_t am = (1 << (md + 8)) - 1;
+                                        int32_t co = (((int32_t)(b1[idx1] & 1u)) << 1) | ((int32_t)(b0[idx1] & 1u));
+                                        xh[idx1] = (double)(8 * alt_qu[1] + 2 * co - am) * job->d_scale[idx1];
+                                    }
+                                }
+                                break;
+                            }
+                        }
+
+                        // Clean rollback before next candidate (and on final failure)
+                        if (f0) { sgn[idx0] = sv_s0; eamp[idx0] = sv_e0; mid_u[idx0] = sv_m0; }
+                        if (f1) { sgn[idx1] = sv_s1; eamp[idx1] = sv_e1; mid_u[idx1] = sv_m1; }
+                        if (touch0 && len0 > 0) memcpy(ebits + job->eblk_off[blk0], save_eb0, (size_t)len0);
+                        if (touch1 && len1 > 0) memcpy(ebits + job->eblk_off[blk1], save_eb1, (size_t)len1);
+                    }
+                    if (!crc_ok) {
+                        memcpy(ob, ob_save, (size_t)cw_bytes);
+                        if (xh) {
+                            hard_slice_f64_internal(y, job->d_scale, job->band_id,
+                                                    job->mid_bits_band, job->max_bkt_band, m_cw, xh);
+                        }
+                    }
+                } else if (xh) {
+                    hard_slice_f64_internal(y, job->d_scale, job->band_id,
+                                            job->mid_bits_band, job->max_bkt_band, m_cw, xh);
+                }
+            }
+        }
+
+        job->ess_errs_out[ci] = e_errs;
+        job->crc_ok_out[ci]   = crc_ok;
+        job->chase1_out[ci]   = ch1_used;
+    }
+
+    free(L_tls); free(r_tls); free(llr_tmp);
+    free(b0); free(b1); free(sgn); free(eamp); free(mid_u);
+    free(ebits); free(blk_err); free(save_eb0); free(save_eb1); free(ob_save);
+    return NULL;
+}
+
+int32_t mlc_decode_batch_f64_mt(int32_t l0_slot, int32_t l1_slot,
+                                const double *y_all, const double *s2_all,
+                                const double *d_scale, const uint8_t *band_id,
+                                const uint8_t *mid_bits_band, const uint8_t *max_bkt_band,
+                                const float *log_prior_32,
+                                const int32_t *ess_slot_per_blk, int32_t ess_n,
+                                int32_t n_cws, int32_t cw_bytes,
+                                int32_t max_it_l0, int32_t max_it_l1,
+                                float damp_l0, float damp_l1,
+                                int32_t check_crc, int32_t n_threads,
+                                uint8_t *out_bytes_all, double *x_hat_all,
+                                int32_t *st0_out, int32_t *st1_out,
+                                int32_t *ess_errs_out, uint8_t *crc_ok_out, uint8_t *chase1_out) {
+    ensure_math_luts();
+    if (l0_slot < 0 || l0_slot >= MAX_LDPC_SLOTS || !g_ldpc[l0_slot].ready) return -1;
+    if (l1_slot < 0 || l1_slot >= MAX_LDPC_SLOTS || !g_ldpc[l1_slot].ready) return -1;
+    const int32_t m_cw = g_ldpc[l0_slot].n_code;
+    if (g_ldpc[l1_slot].n_code != m_cw || ess_n <= 0 || (m_cw % ess_n) != 0 || n_cws <= 0 || cw_bytes <= 0) {
+        return -1;
+    }
+    if (!y_all || !s2_all || !d_scale || !band_id || !mid_bits_band || !ess_slot_per_blk ||
+        !out_bytes_all || !st0_out || !st1_out || !ess_errs_out || !crc_ok_out || !chase1_out) {
+        return -1;
+    }
+
+    const int32_t n_ess_blks = m_cw / ess_n;
+    int32_t *eblk_off = (int32_t *)malloc((size_t)(n_ess_blks + 1) * sizeof(int32_t));
+    if (!eblk_off) return -1;
+
+    int32_t k_ess_tot = 0;
+    int32_t max_blk_k = 0;
+    eblk_off[0] = 0;
+    for (int32_t bi = 0; bi < n_ess_blks; bi++) {
+        int32_t es = ess_slot_per_blk[bi];
+        if (es < 0 || es >= ESS_MAX_SLOTS || !g_ess[es].ready || g_ess[es].N != ess_n) {
+            free(eblk_off);
+            return -1;
+        }
+        int32_t kb = g_ess[es].k_bits;
+        if (kb > max_blk_k) max_blk_k = kb;
+        k_ess_tot += kb;
+        eblk_off[bi + 1] = k_ess_tot;
+    }
+
+    for (int32_t ci = 0; ci < n_cws; ci++) {
+        st0_out[ci]      = -99998;
+        st1_out[ci]      = -99998;
+        ess_errs_out[ci] = -1;
+        crc_ok_out[ci]   = 0u;
+        chase1_out[ci]   = 0u;
+    }
+
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 32) n_threads = 32;
+    if (n_threads > n_cws) n_threads = n_cws;
+
+    BatchF64Job job;
+    pthread_mutex_init(&job.mu, NULL);
+    job.next_cw = 0;
+    job.n_cws = n_cws;
+    job.q0 = &g_ldpc[l0_slot];
+    job.q1 = &g_ldpc[l1_slot];
+    job.m_cw = m_cw;
+    job.ess_n = ess_n;
+    job.n_ess_blks = n_ess_blks;
+    job.k_ess_tot = k_ess_tot;
+    job.max_blk_k = max_blk_k;
+    job.cw_bytes = cw_bytes;
+    job.max_it_l0 = max_it_l0;
+    job.max_it_l1 = max_it_l1;
+    job.damp_l0 = damp_l0;
+    job.damp_l1 = damp_l1;
+    job.check_crc = check_crc;
+    job.y_all = y_all;
+    job.s2_all = s2_all;
+    job.d_scale = d_scale;
+    job.band_id = band_id;
+    job.mid_bits_band = mid_bits_band;
+    job.max_bkt_band = max_bkt_band;
+    job.log_prior_32 = log_prior_32;
+    job.ess_slot_per_blk = ess_slot_per_blk;
+    job.eblk_off = eblk_off;
+    job.out_bytes_all = out_bytes_all;
+    job.x_hat_all = x_hat_all;
+    job.st0_out = st0_out;
+    job.st1_out = st1_out;
+    job.ess_errs_out = ess_errs_out;
+    job.crc_ok_out = crc_ok_out;
+    job.chase1_out = chase1_out;
+
+    if (n_threads == 1) {
+        batch_f64_worker(&job);
+    } else {
+        pthread_t threads[32];
+        int spawned = 0;
+        for (int t = 0; t < n_threads - 1; t++) {
+            if (pthread_create(&threads[spawned], NULL, batch_f64_worker, &job) == 0) {
+                spawned++;
+            }
+        }
+        batch_f64_worker(&job);
+        for (int t = 0; t < spawned; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+    pthread_mutex_destroy(&job.mu);
+    free(eblk_off);
+    return 0;
+}
