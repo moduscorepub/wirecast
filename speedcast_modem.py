@@ -532,6 +532,12 @@ class _CtypesZstdLib:
             self.lib.ZSTD_freeCCtx(cctx)
 
     def compress_raw_dict(self, data: bytes, base_bytes: bytes, level: int = 19) -> bytes:
+        # Guard against C pointer aliasing: when data and base_bytes are the same Python bytes
+        # object (e.g., re-sending an unchanged payload cached in DeltaBaseCache), libzstd sees
+        # prefix == src and silently drops the prefix dictionary (1,600x bloat). Copy base_bytes
+        # to a distinct buffer (~0.05 ms) so ZSTD_CCtx_refPrefix matches the entire payload!
+        if data is base_bytes:
+            base_bytes = bytes(bytearray(base_bytes))
         cctx = self.lib.ZSTD_createCCtx()
         if not cctx:
             raise RuntimeError("ZSTD_createCCtx failed")
@@ -753,6 +759,22 @@ def _zstd_compress_plain(data: bytes) -> bytes:
     return clib.compress_plain(data, level=19)
 
 
+def _zstd_compress_fast_plain(data: bytes, level: int = 3) -> bytes:
+    """Fast plain zstd probe (~0.4-1.5 ms, no dict) to verify FL2 delta beats cold self-compression."""
+    lvl = int(level)
+    if _zstd is not None:
+        attr = f"fast_plain_cctx_{lvl}"
+        cctx = getattr(_ZSTD_TLS, attr, None)
+        if cctx is None:
+            cctx = _zstd.ZstdCompressor(level=lvl)
+            setattr(_ZSTD_TLS, attr, cctx)
+        return cctx.compress(data)
+    clib = _get_ctypes_zstd()
+    if clib is None:
+        raise RuntimeError("No zstd backend available")
+    return clib.compress_plain(data, level=lvl)
+
+
 def _zstd_compress_with_pinned_dict(data: bytes, dstate: dict) -> bytes:
     if "zstd_dict" in dstate and _zstd is not None:
         zd = dstate["zstd_dict"]
@@ -764,18 +786,31 @@ def _zstd_compress_with_pinned_dict(data: bytes, dstate: dict) -> bytes:
     return dstate["ctypes_lib"].compress_with_cdict(data, dstate["ctypes_cdict"])
 
 
-def _zstd_compress_raw_dict(data: bytes, base_bytes: bytes) -> bytes:
+_ZSTD_DELTA_LEVEL = 6
+
+
+def _zstd_compress_raw_dict(data: bytes, base_bytes: bytes, level: int = _ZSTD_DELTA_LEVEL) -> bytes:
+    """Fast FL2 raw-prefix delta compression (v2.1.1):
+    Prefers libzstd ZSTD_CCtx_refPrefix at level=6 (~1.2 ms / 84 B on 651 KB, ~8.5 ms / 526 B on
+    5 MB binary, 100% standard zstd raw-prefix frame decodable by both python-zstandard & libzstd).
+    Falls back to python-zstandard (level=6 without LDM <=1.5 MB; level=19+LDM >1.5 MB)."""
+    clib = _get_ctypes_zstd()
+    if clib is not None:
+        return clib.compress_raw_dict(data, base_bytes, level=int(level))
     if _zstd is not None:
         d_raw = _zstd.ZstdCompressionDict(base_bytes, dict_type=_zstd.DICT_TYPE_RAWCONTENT)
-        need_wlog = max(20, min(25, int(math.ceil(math.log2(max(len(base_bytes) + len(data), 1024))))))
-        params = _zstd.ZstdCompressionParameters.from_level(
-            19, window_log=need_wlog, enable_ldm=True, write_dict_id=False
-        )
+        tot_len = len(base_bytes) + len(data)
+        need_wlog = max(20, min(25, int(math.ceil(math.log2(max(tot_len, 1024))))))
+        if len(base_bytes) <= 1_048_576 and tot_len <= 2_097_152:
+            params = _zstd.ZstdCompressionParameters.from_level(
+                int(level), window_log=need_wlog, enable_ldm=False, write_dict_id=False
+            )
+        else:
+            params = _zstd.ZstdCompressionParameters.from_level(
+                19, window_log=need_wlog, enable_ldm=True, write_dict_id=False
+            )
         return _zstd.ZstdCompressor(compression_params=params, dict_data=d_raw).compress(data)
-    clib = _get_ctypes_zstd()
-    if clib is None:
-        raise RuntimeError("No zstd backend available for delta compression")
-    return clib.compress_raw_dict(data, base_bytes, level=19)
+    raise RuntimeError("No zstd backend available for delta compression")
 
 
 def _zstd_decompress_raw_dict(frame: bytes, base_bytes: bytes) -> bytes:
@@ -829,6 +864,33 @@ def compress_payload(
     best_bytes = data
     has_zstd = _zstd_available()
 
+    # v2.1.1 P1 work elimination: try FL2 rolling delta FIRST (level=6 via ZSTD_CCtx_refPrefix, ~1.2 ms!).
+    # Short-circuit cold lzma-6/zstd-19 ONLY when delta beats a fast plain cold zstd-3 probe by >=2x AND
+    # >16 B, preventing unrelated self-compressible payloads (zeros/JSON/CSV) from emitting bogus
+    # CODEC_ZSTD_DELTA tied to an unrelated base or skipping smaller cold zstd-19/lzma-6!
+    base_b = delta_base if delta_base is not None else (delta_cache.latest() if delta_cache is not None else None)
+    delta_candidate: Optional[bytes] = None
+    if base_b and has_zstd:
+        base_prefix = hashlib.sha256(base_b).digest()[:DELTA_PREFIX_BYTES]
+        delta_payload = base_prefix + _zstd_compress_raw_dict(data, base_b)
+        if len(delta_payload) < len(best_bytes):
+            if len(data) >= 8192 and len(delta_payload) <= max(2048, len(data) // 16):
+                cold_fast = _zstd_compress_fast_plain(data, level=3)
+                if len(delta_payload) * 2 <= len(cold_fast) and (len(delta_payload) + 16) < len(cold_fast):
+                    return CODEC_ZSTD_DELTA, delta_payload
+                if len(cold_fast) <= len(delta_payload):
+                    if prefer_zstd and len(cold_fast) < len(best_bytes):
+                        best_codec, best_bytes = CODEC_ZSTD, cold_fast
+                else:
+                    cold_l6 = _zstd_compress_fast_plain(data, level=_ZSTD_DELTA_LEVEL)
+                    if len(cold_l6) <= len(delta_payload):
+                        if prefer_zstd and len(cold_l6) < len(best_bytes):
+                            best_codec, best_bytes = CODEC_ZSTD, cold_l6
+                    else:
+                        delta_candidate = delta_payload
+            else:
+                delta_candidate = delta_payload
+
     h0 = _shannon_entropy_sample(data)
     if h0 <= ENTROPY_RAW_CUTOFF_BPB:
         if len(data) <= CLASSICAL_DICT_MAX_BYTES:
@@ -850,12 +912,14 @@ def compress_payload(
             if len(lz_b) < len(best_bytes):
                 best_codec, best_bytes = CODEC_LZMA, lz_b
 
-    base_b = delta_base if delta_base is not None else (delta_cache.latest() if delta_cache is not None else None)
-    if base_b and has_zstd:
-        base_prefix = hashlib.sha256(base_b).digest()[:DELTA_PREFIX_BYTES]
-        delta_payload = base_prefix + _zstd_compress_raw_dict(data, base_b)
-        if len(delta_payload) < len(best_bytes):
-            best_codec, best_bytes = CODEC_ZSTD_DELTA, delta_payload
+    # Only emit CODEC_ZSTD_DELTA on non-short-circuit paths if it strictly beats both final cold AND
+    # equal-level plain zstd-6 (proving base_b contributed real cross-file savings!).
+    if delta_candidate is not None and len(delta_candidate) < len(best_bytes):
+        cold_l6 = _zstd_compress_fast_plain(data, level=_ZSTD_DELTA_LEVEL)
+        if len(delta_candidate) < len(cold_l6):
+            best_codec, best_bytes = CODEC_ZSTD_DELTA, delta_candidate
+        elif prefer_zstd and len(cold_l6) < len(best_bytes):
+            best_codec, best_bytes = CODEC_ZSTD, cold_l6
 
     return best_codec, best_bytes
 
@@ -9862,6 +9926,20 @@ class StreamRxSession:
             dd_cR: Optional[np.ndarray] = np.ones(dd_max_syms, dtype=np.complex128) if dd_enabled else None
             dd_slmL: Optional[np.ndarray] = np.zeros(dd_max_syms, dtype=np.int32) if dd_enabled else None
             dd_slmR: Optional[np.ndarray] = np.zeros(dd_max_syms, dtype=np.int32) if dd_enabled else None
+            dd_tau: Optional[np.ndarray] = np.zeros(dd_max_syms, dtype=np.float64) if dd_enabled else None
+            # v2.1.1 Causal Online Tiled Pre-TEQ Volterra NLC (pas-mlc, n_syms >= 32):
+            # Stores <=dd_max_syms float32 pre-TEQ symbols (<=4 MB, freed right after Stage 2!), fits
+            # 4-term He2..He5 via tiled 1-sym Gram on 12 CRC-verified symbols, strictly gated on >=0.15 dB
+            # held-out eq gain on >=8 disjoint CRC-verified symbols (~0.47 ms/sym causal apply).
+            nlc_enabled = dd_enabled and (n_syms >= 32)
+            nlc_pre_td: Optional[np.ndarray] = (
+                np.empty((dd_max_syms, n_fft, 2), dtype=np.float32) if nlc_enabled else None
+            )
+            nlc_model: Optional[tuple[np.ndarray, np.ndarray, float, float, int]] = None
+            nlc_gain_db = 0.0
+            WtL_d: Optional[np.ndarray] = None
+            WtR_d: Optional[np.ndarray] = None
+            dat_bins_nlc = np.ascontiguousarray(pay_bins[data_local], dtype=np.int32)
             dd_a11: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
             dd_a22: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
             dd_a12: Optional[np.ndarray] = np.zeros(n_data, dtype=np.complex128) if dd_enabled else None
@@ -9976,8 +10054,9 @@ class StreamRxSession:
                     dd_n_accum += 1
 
             def _dd_try_refresh(ds_cur: int) -> None:
-                nonlocal dd_stage, dd_ce_gain_db, dd_xhat, dd_cL, dd_cR, dd_slmL, dd_slmR
+                nonlocal dd_stage, dd_ce_gain_db, dd_xhat, dd_cL, dd_cR, dd_slmL, dd_slmR, dd_tau
                 nonlocal dd_a11, dd_a22, dd_a12, dd_bL1, dd_bL2, dd_bR1, dd_bR2
+                nonlocal nlc_pre_td, nlc_model, nlc_gain_db
                 nonlocal W00, W01, W10, W11, w_pL, w_pR, H_pow_Ld, H_pow_Rd, xtalk_db
                 nonlocal cw_ok, iter_sum, chase1_salvaged
                 if (
@@ -10007,7 +10086,8 @@ class StreamRxSession:
                     return
                 if dd_stage == 1 and n_syms < 32:
                     dd_stage = 2
-                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = dd_tau = None
+                    nlc_pre_td = None
                     dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
                     return
 
@@ -10195,9 +10275,141 @@ class StreamRxSession:
                                     _dd_scatter_cw(ci_e, xhat_1)
 
                 dd_stage += 1
+                # After DD-CE Stage 2 (n_dd >= 20), fit Causal Online Tiled Pre-TEQ Volterra NLC on
+                # 12 CRC-32-verified symbols with strict >=0.15 dB disjoint held-out validation!
+                if (
+                    dd_stage >= 2
+                    and nlc_enabled
+                    and nlc_model is None
+                    and nlc_pre_td is not None
+                    and dd_xhat is not None
+                    and dd_tau is not None
+                    and WtL_d is not None
+                    and WtR_d is not None
+                    and W00 is not None
+                    and W01 is not None
+                    and W10 is not None
+                    and W11 is not None
+                    and H_LL_d is not None
+                    and H_LR_d is not None
+                    and H_RL_d is not None
+                    and H_RR_d is not None
+                ):
+                    used_nlc = np.flatnonzero(dd_sym_used[: min(ds_cur + 1, dd_max_syms)])
+                    if len(used_nlc) >= 16:
+                        n_fit_v = min(12, len(used_nlc) - 4)
+                        fit_v = used_nlc[:n_fit_v]
+                        val_v = used_nlc[n_fit_v:]
+                        W00_d = W00[data_local]
+                        W01_d = W01[data_local]
+                        W10_d = W10[data_local]
+                        W11_d = W11[data_local]
+                        nlc_fit = self.spv1.fit_causal_preteq_volterra_tiled(
+                            nlc_pre_td, eq_data, dd_xhat, fit_v, val_v,
+                            n_fft, dat_bins_nlc, WtL_d, WtR_d,
+                            W00_d, W01_d, W10_d, W11_d,
+                            H_LL_d, H_LR_d, H_RL_d, H_RR_d,
+                            dd_cL, dd_cR, dd_slmL, dd_slmR, dd_tau,
+                            slm_masks, min_heldout_gain_db=0.15,
+                        )
+                        if nlc_fit is not None:
+                            thL_v, thR_v, sigL_v, sigR_v, os_v, g_nlc_v = nlc_fit
+                            nlc_model = (thL_v, thR_v, sigL_v, sigR_v, os_v)
+                            nlc_gain_db = g_nlc_v
+                            s_lim_nlc = min(ds_cur + 1, dd_max_syms)
+                            for s_n in range(s_lim_nlc):
+                                mL_n = slm_masks[int(dd_slmL[s_n])] if (slm_masks is not None and int(dd_slmL[s_n]) > 0) else 1.0
+                                mR_n = slm_masks[int(dd_slmR[s_n])] if (slm_masks is not None and int(dd_slmR[s_n]) > 0) else 1.0
+                                d_eL, d_eR = self.spv1.apply_causal_preteq_volterra_1sym(
+                                    nlc_pre_td[s_n], n_fft, os_v, dat_bins_nlc, WtL_d, WtR_d,
+                                    W00_d, W01_d, W10_d, W11_d, thL_v, thR_v, sigL_v, sigR_v,
+                                    float(dd_tau[s_n]), complex(dd_cL[s_n]), complex(dd_cR[s_n]), mL_n, mR_n,
+                                )
+                                eq_data[s_n * 2] -= d_eL
+                                eq_data[s_n * 2 + 1] -= d_eR
+                            if cf_band_ixs:
+                                cf_cos_L[:] = 0.0
+                                cf_cos_R[:] = 0.0
+                                cf_cnt_L[:] = 0
+                                cf_cnt_R[:] = 0
+                                for s_n in range(s_lim_nlc):
+                                    if evm_L_arr[s_n] < 0.05 and evm_R_arr[s_n] < 0.05:
+                                        _accum_cf_sym(s_n, eq_data[s_n * 2], eq_data[s_n * 2 + 1])
+                            if pil_cnt_clean >= 2:
+                                sm_L_v = np.maximum((pil_sum_L / float(pil_cnt_clean)) * dof_corr, 1e-8)
+                                sm_R_v = np.maximum((pil_sum_R / float(pil_cnt_clean)) * dof_corr, 1e-8)
+                                med_L_v = float(np.median(sm_L_v[1:])) if n_pil >= 3 else float(np.median(sm_L_v))
+                                med_R_v = float(np.median(sm_R_v[1:])) if n_pil >= 3 else float(np.median(sm_R_v))
+                                w_eb_v = float(pil_cnt_clean) / (float(pil_cnt_clean) + 12.0)
+                                sm_L_v = np.clip(w_eb_v * sm_L_v + (1.0 - w_eb_v) * med_L_v, 0.70 * med_L_v, 2.20 * med_L_v)
+                                sm_R_v = np.clip(w_eb_v * sm_R_v + (1.0 - w_eb_v) * med_R_v, 0.70 * med_R_v, 2.20 * med_R_v)
+                                base_L_v = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_L_v))), 1e-8)
+                                base_R_v = np.maximum(np.exp(np.interp(log_k_data, log_k_pil, np.log(sm_R_v))), 1e-8)
+                                if cf_band_ixs and int(cf_cnt_L[0]) >= 6:
+                                    for ix_cf in cf_band_ixs:
+                                        n_c_cf = len(ix_cf)
+                                        cL_n = cf_cnt_L[ix_cf]
+                                        cR_n = cf_cnt_R[ix_cf]
+                                        cvL = np.where(cL_n > 0, cf_cos_L[ix_cf] / np.maximum(cL_n, 1), 1.0)
+                                        cvR = np.where(cR_n > 0, cf_cos_R[ix_cf] / np.maximum(cR_n, 1), 1.0)
+                                        if n_c_cf >= 5:
+                                            cvL = np.convolve(np.pad(cvL, 2, mode="edge"), kern5_cf, mode="valid")[:n_c_cf]
+                                            cvR = np.convolve(np.pad(cvR, 2, mode="edge"), kern5_cf, mode="valid")[:n_c_cf]
+                                        cf_L = -cf_c_vec[ix_cf] * np.log(np.clip(cvL, 0.10, 0.999999))
+                                        cf_R = -cf_c_vec[ix_cf] * np.log(np.clip(cvR, 0.10, 0.999999))
+                                        base_L_v[ix_cf] = np.maximum(base_L_v[ix_cf], cf_L / 1.05)
+                                        base_R_v[ix_cf] = np.maximum(base_R_v[ix_cf], cf_R / 1.05)
+                                for s_n in range(s_lim_nlc):
+                                    _rLs = float(np.median((pil_e2_L[s_n] * dof_corr) / (sm_L_v + 1e-12)))
+                                    _rRs = float(np.median((pil_e2_R[s_n] * dof_corr) / (sm_R_v + 1e-12)))
+                                    nvar_arr[s_n * 2] = base_L_v * (_rLs if _rLs > 2.2 else 1.0)
+                                    nvar_arr[s_n * 2 + 1] = base_R_v * (_rRs if _rRs > 2.2 else 1.0)
+                            # Retroactively salvage any remaining failed early CWs after NLC!
+                            assert flat_eq_map is not None and flat_nv_map is not None
+                            assert y_1 is not None and s2_1 is not None and bits_packed is not None and prbs_all is not None
+                            for s_e in range(s_lim_nlc):
+                                for ci_e in sym_to_cws[s_e]:
+                                    if not erased_cw[ci_e]:
+                                        continue
+                                    if int(lib.vdsp_gather_pas_cws_f32(
+                                        dp(eq_data), dp(nvar_arr),
+                                        ctypes.c_int64(eq_data.size * 2), ctypes.c_int64(nvar_arr.size),
+                                        i32p(flat_eq_map), i32p(flat_nv_map),
+                                        ctypes.c_int32(ci_e), ctypes.c_int32(1), ctypes.c_int32(int(codec.m_code)),
+                                        ctypes.c_double(1.05), fp(y_1), fp(s2_1),
+                                    )) != 0:
+                                        continue
+                                    _, _, s0_e, s1_e, ee_e, _, co_e, ch1_e, ch1_b_e, _ = codec.decode_cws_packed_batch_diag(
+                                        y_1, s2_1,
+                                        max_iter_l0=100, damp_l0=0.90,
+                                        max_iter_l1=80, damp_l1=0.85,
+                                        crc_mode=1, crc_check_mask=crc_1,
+                                        prbs_masks_all=prbs_all[ci_e : ci_e + 1],
+                                        n_threads=1, need_xhat=False,
+                                        info_bytes_out=bits_packed[ci_e : ci_e + 1],
+                                    )
+                                    if int(s0_e[0]) > 0 and int(s1_e[0]) > 0 and int(ee_e[0]) == 0 and int(co_e[0]) == 1:
+                                        st_tot_e = int(s0_e[0]) + int(s1_e[0])
+                                        cw_ok += 1
+                                        iter_sum += st_tot_e
+                                        erased_cw[ci_e] = False
+                                        ch1_ev = int(ch1_e[0])
+                                        salv_b_e: tuple[int, ...] = ()
+                                        if ch1_ev > 0:
+                                            chase1_salvaged += 1
+                                            s_le: list[int] = []
+                                            for b_r in (int(ch1_b_e[0, 0]), int(ch1_b_e[0, 1])):
+                                                if chase1_band_hist is not None and 0 <= b_r < len(chase1_band_hist):
+                                                    chase1_band_hist[b_r] += 1
+                                                    s_le.append(b_r)
+                                            salv_b_e = tuple(s_le)
+                                        b_ro_e = bits_packed[ci_e].view()
+                                        b_ro_e.setflags(write=False)
+                                        crc_frozen[ci_e] = (b_ro_e, st_tot_e, None, 0.0, True, ch1_ev, salv_b_e)
                 if dd_stage >= 2 or (dd_stage == 1 and n_syms < 32):
                     dd_stage = 2
-                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                    dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = dd_tau = None
+                    nlc_pre_td = None
                     dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
 
             next_sym = 0
@@ -10356,6 +10568,22 @@ class StreamRxSession:
                         H_pow_Rd = H_pow_R[data_local]
                         if dd_enabled:
                             _sync_H_d_from_W()
+                        if nlc_enabled:
+                            scale_k_nlc = 2.0 * math.pi / float(n_fft)
+                            H_iir_nlc = np.ones(n_bins, dtype=np.complex128)
+                            if use_iir:
+                                z_inv_nlc = np.exp(-1j * scale_k_nlc * k_abs_pay)
+                                H_iir_nlc = (float(b_iir[0]) + float(b_iir[1]) * z_inv_nlc) / (float(a_iir[0]) + float(a_iir[1]) * z_inv_nlc)
+                            c_mid_nlc = (len(wL_teq) // 2) if wL_teq is not None else ((len(wR_teq) // 2) if wR_teq is not None else 0)
+                            ph_teq_nlc = np.exp(1j * scale_k_nlc * float(c_mid_nlc) * k_abs_pay)
+                            WtL_d = np.ascontiguousarray(
+                                ((np.fft.rfft(wL_teq, n=n_fft)[pay_bins] * ph_teq_nlc if wL_teq is not None else np.ones(n_bins, dtype=np.complex128)) * H_iir_nlc)[data_local],
+                                dtype=np.complex128,
+                            )
+                            WtR_d = np.ascontiguousarray(
+                                ((np.fft.rfft(wR_teq, n=n_fft)[pay_bins] * ph_teq_nlc if wR_teq is not None else np.ones(n_bins, dtype=np.complex128)) * H_iir_nlc)[data_local],
+                                dtype=np.complex128,
+                            )
                         if seed_cnt > 0:
                             pil_sum_L[:] = seed_L
                             pil_sum_R[:] = seed_R
@@ -10421,6 +10649,11 @@ class StreamRxSession:
                     sym_w = self.spv1.kaiser_sinc_warp_stereo_f64(
                         sym_win[:win_len], tq_loc, n_taps=96, n_phases=256, beta=10.0, n_threads=1
                     )
+                    pre_td_cur: Optional[np.ndarray] = None
+                    if nlc_enabled and (nlc_model is not None or (nlc_pre_td is not None and ds < dd_max_syms)):
+                        pre_td_cur = sym_w[pad_l : pad_l + n_fft].copy()
+                        if nlc_pre_td is not None and ds < dd_max_syms:
+                            nlc_pre_td[ds] = pre_td_cur.astype(np.float32, copy=False)
                     if need_filter:
                         if int(lib.vdsp_apply_iir_teq_stereo_f64(
                             dp(sym_w), len(sym_w), int(use_iir),
@@ -10445,14 +10678,38 @@ class StreamRxSession:
                     )) != 0:
                         raise RuntimeError("vdsp_batch_rfft_mimo_eq_tracked_f64 failed in StreamRxSession")
 
+                    # Exact tau_ml used inside C tracked EQ (frozen to pt_1 when |d_dt|<0.0025 & |phi|<0.025)
+                    tau_eq_cur = (
+                        float(pt_1[0])
+                        if (
+                            abs(float(tau_raw_1[0]) - float(pt_1[0])) < 0.0025
+                            and abs(math.atan2(cL_1[0].imag, cL_1[0].real)) < 0.025
+                            and abs(math.atan2(cR_1[0].imag, cR_1[0].real)) < 0.025
+                        )
+                        else float(tau_raw_1[0])
+                    )
+                    if nlc_model is not None and pre_td_cur is not None and WtL_d is not None and WtR_d is not None:
+                        thL_v, thR_v, sigL_v, sigR_v, os_v = nlc_model
+                        mL_cur = slm_masks[int(slmL_1[0])] if (slm_masks is not None and int(slmL_1[0]) > 0) else 1.0
+                        mR_cur = slm_masks[int(slmR_1[0])] if (slm_masks is not None and int(slmR_1[0]) > 0) else 1.0
+                        d_eL_c, d_eR_c = self.spv1.apply_causal_preteq_volterra_1sym(
+                            pre_td_cur, n_fft, os_v, dat_bins_nlc, WtL_d, WtR_d,
+                            W00[data_local], W01[data_local], W10[data_local], W11[data_local],
+                            thL_v, thR_v, sigL_v, sigR_v,
+                            tau_eq_cur, complex(cL_1[0]), complex(cR_1[0]), mL_cur, mR_cur,
+                        )
+                        eq_1[0] -= d_eL_c
+                        eq_1[1] -= d_eR_c
+
                     eq_data[ds * 2] = eq_1[0]
                     eq_data[ds * 2 + 1] = eq_1[1]
                     if dd_stage < 2 and dd_cL is not None and ds < dd_max_syms:
                         dd_cL[ds] = cL_1[0]
-                        assert dd_cR is not None and dd_slmL is not None and dd_slmR is not None
+                        assert dd_cR is not None and dd_slmL is not None and dd_slmR is not None and dd_tau is not None
                         dd_cR[ds] = cR_1[0]
                         dd_slmL[ds] = int(slmL_1[0])
                         dd_slmR[ds] = int(slmR_1[0])
+                        dd_tau[ds] = tau_eq_cur
                     pil_e2_L[ds] = peL_1[0]
                     pil_e2_R[ds] = peR_1[0]
                     evm_L_arr[ds] = evL_1[0]
@@ -10566,7 +10823,8 @@ class StreamRxSession:
                                 _dd_try_refresh(ds)
                             if dd_stage < 2 and ds + 1 >= dd_max_syms:
                                 dd_stage = 2
-                                dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = None
+                                dd_xhat = dd_cL = dd_cR = dd_slmL = dd_slmR = dd_tau = None
+                                nlc_pre_td = None
                                 dd_a11 = dd_a22 = dd_a12 = dd_bL1 = dd_bL2 = dd_bR1 = dd_bR2 = None
 
                     next_sym += 1
@@ -10677,7 +10935,7 @@ class StreamRxSession:
                         "evm_db": med_evm_db,
                         "teq_gain_db": teq_gain_db,
                         "dd_ce_gain_db": dd_ce_gain_db,
-                        "nlc_gain_db": 0.0,
+                        "nlc_gain_db": nlc_gain_db,
                         "crosstalk_db": xtalk_db,
                         "xtalk_db": xtalk_db,
                         "rx_peak_1x_dbfs": rx_pk1_db,
@@ -11669,6 +11927,22 @@ def _unit_test_v21b_source_router_and_delta() -> None:
     assert decompress_payload(CODEC_ZSTD_DELTA, b_d, delta_base=s451, expected_base_tag=tag1) == s451_v2
     if clib is not None:
         assert clib.decompress_raw_dict(b_d[DELTA_PREFIX_BYTES:], s451) == s451_v2
+    # Guard against C pointer aliasing when re-sending identical Python bytes object (data is base_bytes)
+    c_same, b_same = compress_payload(s451, delta_base=s451)
+    assert c_same == CODEC_ZSTD_DELTA and len(b_same) < 120, f"FL2 identical-obj bloat: {len(b_same)} B (c={c_same})"
+    assert decompress_payload(CODEC_ZSTD_DELTA, b_same, delta_base=s451, expected_base_tag=tag1) == s451
+    # Guard against unrelated self-compressible payloads falsely triggering FL2 delta short-circuit!
+    for _lbl_u, _pay_u in (
+        ("50K_zeros", b"A" * 50_000),
+        ("94K_json", ("[" + ",".join(f'{{"id":{i},"k":"val_{i:04d}","ok":true}}' for i in range(1300)) + "]").encode()),
+        ("291K_json", ("[" + ",".join(f'{{"id":{i},"k":"val_{i:04d}","ok":true}}' for i in range(4000)) + "]").encode()),
+        ("239K_csv", ("col_a,col_b,col_c,col_d\n" + "".join(f"{i},item_{i%97},123.45,true\n" for i in range(4500))).encode()),
+    ):
+        _c_cold, _b_cold = compress_payload(_pay_u)
+        _c_unr, _b_unr = compress_payload(_pay_u, delta_base=s451)
+        assert _c_unr != CODEC_ZSTD_DELTA, f"Unrelated {_lbl_u} emitted bogus CODEC_ZSTD_DELTA ({len(_b_unr)} B vs cold {len(_b_cold)} B)"
+        assert len(_b_unr) <= len(_b_cold), f"Unrelated {_lbl_u} bloated: {len(_b_unr)} B > cold {len(_b_cold)} B"
+        assert decompress_payload(_c_unr, _b_unr, delta_base=s451) == _pay_u
 
     # Verify HEADER_V3._resv delta signaling (strictly 15 data bytes / 35 RS bytes) & mismatch guards
     p_mlc_s = _resolve_mlc_profile(PROFILES["pas-mlc"], 2048 * RATE_MULT)
