@@ -845,6 +845,18 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
             c_f32p, c_u8p, c_u8p, c_i32p, c_i32p, ctypes.c_int32, c_u8p, ctypes.c_int32, c_f32p,
         ]
         lib.mlc_encode_cws_batch.restype = ctypes.c_int32
+        lib.mlc_rs4_encode_block.argtypes = [c_u8p, ctypes.c_int32, c_u8p]
+        lib.mlc_rs4_encode_block.restype = ctypes.c_int32
+        lib.mlc_rs4_decode_block.argtypes = [c_u8p, ctypes.c_int32, c_i32p, ctypes.c_int32]
+        lib.mlc_rs4_decode_block.restype = ctypes.c_int32
+        lib.mlc_s2_rs_overhead_bits.argtypes = [ctypes.c_int32, c_u8p, c_u8p, c_i32p, c_i32p]
+        lib.mlc_s2_rs_overhead_bits.restype = ctypes.c_int32
+        lib.mlc_encode_cws_batch_ex.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_f32p, c_u8p, c_u8p, c_i32p, c_i32p, ctypes.c_int32, ctypes.c_int32,
+            c_u8p, ctypes.c_int32, c_f32p,
+        ]
+        lib.mlc_encode_cws_batch_ex.restype = ctypes.c_int32
         lib.mlc_decode_cws_full_batch.argtypes = [
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
             c_u8p, c_f32p, c_f32p, c_f32p, c_u8p, c_u8p, c_u8p, c_f32p, c_i32p, c_i32p,
@@ -862,6 +874,15 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
             c_i32p, c_i32p,
         ]
         lib.mlc_decode_cws_full_batch_diag.restype = ctypes.c_int32
+        lib.mlc_decode_cws_full_batch_diag_ex.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_u8p, c_f32p, c_f32p, c_f32p, c_u8p, c_u8p, c_u8p, c_f32p, c_i32p, c_i32p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+            ctypes.c_int32, c_u8p, c_u8p, ctypes.c_int32,
+            c_u8p, c_f32p, c_i32p, c_i32p, c_i32p, c_i32p, c_i32p,
+            c_i32p, c_i32p, c_i32p, c_i32p,
+        ]
+        lib.mlc_decode_cws_full_batch_diag_ex.restype = ctypes.c_int32
         c_i8p = ctypes.POINTER(ctypes.c_int8)
         lib.mlc_decode_cws_packed_batch_diag.argtypes = [
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
@@ -872,6 +893,15 @@ def load_mlc_v2_lib() -> ctypes.CDLL:
             c_f32p, c_u8p, c_u8p, c_i8p, c_i32p,
         ]
         lib.mlc_decode_cws_packed_batch_diag.restype = ctypes.c_int32
+        lib.mlc_decode_cws_packed_batch_diag_v2.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_u8p, c_f32p, c_f32p, c_f32p, c_u8p, c_u8p, c_u8p, c_f32p, c_i32p, c_i32p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+            ctypes.c_int32, c_u8p, c_u8p, ctypes.c_int32,
+            c_u8p, c_f32p, c_i32p, c_i32p, c_i32p,
+            c_f32p, c_u8p, c_u8p, c_i8p, c_i32p, c_i32p, c_i32p,
+        ]
+        lib.mlc_decode_cws_packed_batch_diag_v2.restype = ctypes.c_int32
         lib.kaiser_sinc_warp_f64.argtypes = [
             c_f64p, ctypes.c_int64, c_f64p, ctypes.c_int64,
             ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32, c_f64p,
@@ -974,14 +1004,18 @@ class MlcMsdCodec:
         band_specs: tuple[tuple, ...],
         m_code: int = 16384,
         sigma_int_target: float = 0.646,
+        s2_rs_mode: int = 0,
     ):
         if m_code not in _MLC_GEOMS:
             raise ValueError(f"Unsupported m_code={m_code}; choose from {tuple(_MLC_GEOMS)}")
+        if s2_rs_mode not in (0, 1):
+            raise ValueError(f"Unsupported s2_rs_mode={s2_rs_mode}; choose from (0, 1)")
         self.lib = load_mlc_v2_lib()
         assert _MLC_ESS_K_BY_L is not None and _MLC_ESS_GRID_L is not None and _MLC_ESS_GRID_EBKT is not None
         geom = _MLC_GEOMS[m_code]
 
-        self.pas_mode = "mlc"
+        self.s2_rs_mode = int(s2_rs_mode)
+        self.pas_mode = "mlc2" if self.s2_rs_mode == 1 else "mlc"
         self.m_code = int(m_code)
         self.n_ess = _MLC_N_ESS
         self.n_blks = int(geom["n_blks"])
@@ -1078,10 +1112,31 @@ class MlcMsdCodec:
         self.band_id = np.ascontiguousarray(self.band_id, dtype=np.uint8)
         self.d_scale_vec = np.ascontiguousarray(self.d_scale_vec, dtype=np.float32)
 
-        self.k_info_cw = int(
+        base_k_info = int(
             self.k0 + self.k1
             + sum(b["n_blks"] * b["k_ess"] + b["n_syms"] * (b["mid"] + 1) for b in self.bands)
         )
+        self.s2_rs_overhead_bits = 0
+        self.s2_rs_n_blks = 0
+        self.s2_rs_p_bytes = 0
+        if self.s2_rs_mode == 1:
+            c_u8p = ctypes.POINTER(ctypes.c_uint8)
+            c_i32p = ctypes.POINTER(ctypes.c_int32)
+            nb_c = ctypes.c_int32(0)
+            pb_c = ctypes.c_int32(0)
+            ov = int(self.lib.mlc_s2_rs_overhead_bits(
+                self.m_code,
+                self.band_id.ctypes.data_as(c_u8p),
+                self.mid_bits_band.ctypes.data_as(c_u8p),
+                ctypes.byref(nb_c),
+                ctypes.byref(pb_c),
+            ))
+            if ov <= 0 or ov >= base_k_info:
+                raise RuntimeError(f"mlc_s2_rs_overhead_bits failed (ov={ov})")
+            self.s2_rs_overhead_bits = ov
+            self.s2_rs_n_blks = int(nb_c.value)
+            self.s2_rs_p_bytes = int(pb_c.value)
+        self.k_info_cw = base_k_info - self.s2_rs_overhead_bits
 
     def _ensure_ess_slots(self) -> np.ndarray:
         """FL3 thread-safe ESS slot check/refresh under _MLC_INIT_LOCK; returns a fresh int32 slot snapshot."""
@@ -1119,7 +1174,7 @@ class MlcMsdCodec:
             return x_out
         band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_cws, n_threads)
-        rc = int(self.lib.mlc_encode_cws_batch(
+        rc = int(self.lib.mlc_encode_cws_batch_ex(
             self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
             self.d_scale_vec.ctypes.data_as(c_f32p),
             self.band_id.ctypes.data_as(c_u8p),
@@ -1127,12 +1182,13 @@ class MlcMsdCodec:
             band_slots_snap.ctypes.data_as(c_i32p),
             self.band_ess_nblocks.ctypes.data_as(c_i32p),
             self.k_info_cw,
+            self.s2_rs_mode,
             bits_c.ctypes.data_as(c_u8p),
             nt,
             x_out.ctypes.data_as(c_f32p),
         ))
         if rc != n_cws:
-            raise RuntimeError(f"mlc_encode_cws_batch failed (rc={rc}, expected {n_cws})")
+            raise RuntimeError(f"mlc_encode_cws_batch_ex failed (rc={rc}, expected {n_cws})")
         return x_out
 
     def encode_cw(self, info_bits: np.ndarray) -> np.ndarray:
@@ -1196,33 +1252,63 @@ class MlcMsdCodec:
 
         band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_active, n_threads)
-        rc = int(self.lib.mlc_decode_cws_full_batch(
-            self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
-            skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
-            y_f.ctypes.data_as(c_f32p),
-            s2_f.ctypes.data_as(c_f32p),
-            self.d_scale_vec.ctypes.data_as(c_f32p),
-            self.band_id.ctypes.data_as(c_u8p),
-            self.mid_bits_band.ctypes.data_as(c_u8p),
-            self.max_bkt_band.ctypes.data_as(c_u8p),
-            self.log_prior_mat.ctypes.data_as(c_f32p),
-            band_slots_snap.ctypes.data_as(c_i32p),
-            self.band_ess_nblocks.ctypes.data_as(c_i32p),
-            self.k_info_cw,
-            int(max_iter_l0), ctypes.c_float(damp_l0),
-            int(max_iter_l1), ctypes.c_float(damp_l1),
-            int(crc_mode),
-            crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
-            prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
-            nt,
-            info_bits_out.ctypes.data_as(c_u8p),
-            x_hat_out.ctypes.data_as(c_f32p),
-            st0_out.ctypes.data_as(c_i32p),
-            st1_out.ctypes.data_as(c_i32p),
-            ess_errs_out.ctypes.data_as(c_i32p),
-            chase_mask_out.ctypes.data_as(c_i32p),
-            crc_ok_out.ctypes.data_as(c_i32p),
-        ))
+        if self.s2_rs_mode != 0:
+            rc = int(self.lib.mlc_decode_cws_full_batch_diag_ex(
+                self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.mid_bits_band.ctypes.data_as(c_u8p),
+                self.max_bkt_band.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                band_slots_snap.ctypes.data_as(c_i32p),
+                self.band_ess_nblocks.ctypes.data_as(c_i32p),
+                self.k_info_cw, int(self.s2_rs_mode),
+                int(max_iter_l0), ctypes.c_float(damp_l0),
+                int(max_iter_l1), ctypes.c_float(damp_l1),
+                int(crc_mode),
+                crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
+                prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
+                nt,
+                info_bits_out.ctypes.data_as(c_u8p),
+                x_hat_out.ctypes.data_as(c_f32p),
+                st0_out.ctypes.data_as(c_i32p),
+                st1_out.ctypes.data_as(c_i32p),
+                ess_errs_out.ctypes.data_as(c_i32p),
+                chase_mask_out.ctypes.data_as(c_i32p),
+                crc_ok_out.ctypes.data_as(c_i32p),
+                c_i32p(), c_i32p(), c_i32p(), c_i32p(),
+            ))
+        else:
+            rc = int(self.lib.mlc_decode_cws_full_batch(
+                self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.mid_bits_band.ctypes.data_as(c_u8p),
+                self.max_bkt_band.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                band_slots_snap.ctypes.data_as(c_i32p),
+                self.band_ess_nblocks.ctypes.data_as(c_i32p),
+                self.k_info_cw,
+                int(max_iter_l0), ctypes.c_float(damp_l0),
+                int(max_iter_l1), ctypes.c_float(damp_l1),
+                int(crc_mode),
+                crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
+                prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
+                nt,
+                info_bits_out.ctypes.data_as(c_u8p),
+                x_hat_out.ctypes.data_as(c_f32p),
+                st0_out.ctypes.data_as(c_i32p),
+                st1_out.ctypes.data_as(c_i32p),
+                ess_errs_out.ctypes.data_as(c_i32p),
+                chase_mask_out.ctypes.data_as(c_i32p),
+                crc_ok_out.ctypes.data_as(c_i32p),
+            ))
         if rc < 0:
             raise RuntimeError(f"mlc_decode_cws_full_batch failed (rc={rc})")
         return info_bits_out, x_hat_out, st0_out, st1_out, ess_errs_out, chase_mask_out, crc_ok_out
@@ -1290,35 +1376,67 @@ class MlcMsdCodec:
 
         band_slots_snap = self._ensure_ess_slots()
         nt = self._resolve_threads(n_active, n_threads)
-        rc = int(self.lib.mlc_decode_cws_full_batch_diag(
-            self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
-            skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
-            y_f.ctypes.data_as(c_f32p),
-            s2_f.ctypes.data_as(c_f32p),
-            self.d_scale_vec.ctypes.data_as(c_f32p),
-            self.band_id.ctypes.data_as(c_u8p),
-            self.mid_bits_band.ctypes.data_as(c_u8p),
-            self.max_bkt_band.ctypes.data_as(c_u8p),
-            self.log_prior_mat.ctypes.data_as(c_f32p),
-            band_slots_snap.ctypes.data_as(c_i32p),
-            self.band_ess_nblocks.ctypes.data_as(c_i32p),
-            self.k_info_cw,
-            int(max_iter_l0), ctypes.c_float(damp_l0),
-            int(max_iter_l1), ctypes.c_float(damp_l1),
-            int(crc_mode),
-            crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
-            prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
-            nt,
-            info_bits_out.ctypes.data_as(c_u8p),
-            x_hat_out.ctypes.data_as(c_f32p),
-            st0_out.ctypes.data_as(c_i32p),
-            st1_out.ctypes.data_as(c_i32p),
-            ess_errs_out.ctypes.data_as(c_i32p),
-            chase_mask_out.ctypes.data_as(c_i32p),
-            crc_ok_out.ctypes.data_as(c_i32p),
-            chase_band_hist.ctypes.data_as(c_i32p),
-            chase_sym_pair.ctypes.data_as(c_i32p),
-        ))
+        if self.s2_rs_mode != 0:
+            rc = int(self.lib.mlc_decode_cws_full_batch_diag_ex(
+                self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.mid_bits_band.ctypes.data_as(c_u8p),
+                self.max_bkt_band.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                band_slots_snap.ctypes.data_as(c_i32p),
+                self.band_ess_nblocks.ctypes.data_as(c_i32p),
+                self.k_info_cw, int(self.s2_rs_mode),
+                int(max_iter_l0), ctypes.c_float(damp_l0),
+                int(max_iter_l1), ctypes.c_float(damp_l1),
+                int(crc_mode),
+                crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
+                prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
+                nt,
+                info_bits_out.ctypes.data_as(c_u8p),
+                x_hat_out.ctypes.data_as(c_f32p),
+                st0_out.ctypes.data_as(c_i32p),
+                st1_out.ctypes.data_as(c_i32p),
+                ess_errs_out.ctypes.data_as(c_i32p),
+                chase_mask_out.ctypes.data_as(c_i32p),
+                crc_ok_out.ctypes.data_as(c_i32p),
+                chase_band_hist.ctypes.data_as(c_i32p),
+                chase_sym_pair.ctypes.data_as(c_i32p),
+                c_i32p(), c_i32p(),
+            ))
+        else:
+            rc = int(self.lib.mlc_decode_cws_full_batch_diag(
+                self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
+                skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
+                y_f.ctypes.data_as(c_f32p),
+                s2_f.ctypes.data_as(c_f32p),
+                self.d_scale_vec.ctypes.data_as(c_f32p),
+                self.band_id.ctypes.data_as(c_u8p),
+                self.mid_bits_band.ctypes.data_as(c_u8p),
+                self.max_bkt_band.ctypes.data_as(c_u8p),
+                self.log_prior_mat.ctypes.data_as(c_f32p),
+                band_slots_snap.ctypes.data_as(c_i32p),
+                self.band_ess_nblocks.ctypes.data_as(c_i32p),
+                self.k_info_cw,
+                int(max_iter_l0), ctypes.c_float(damp_l0),
+                int(max_iter_l1), ctypes.c_float(damp_l1),
+                int(crc_mode),
+                crc_u8.ctypes.data_as(c_u8p) if crc_u8 is not None else c_u8p(),
+                prbs_u8.ctypes.data_as(c_u8p) if prbs_u8 is not None else c_u8p(),
+                nt,
+                info_bits_out.ctypes.data_as(c_u8p),
+                x_hat_out.ctypes.data_as(c_f32p),
+                st0_out.ctypes.data_as(c_i32p),
+                st1_out.ctypes.data_as(c_i32p),
+                ess_errs_out.ctypes.data_as(c_i32p),
+                chase_mask_out.ctypes.data_as(c_i32p),
+                crc_ok_out.ctypes.data_as(c_i32p),
+                chase_band_hist.ctypes.data_as(c_i32p),
+                chase_sym_pair.ctypes.data_as(c_i32p),
+            ))
         if rc < 0:
             raise RuntimeError(f"mlc_decode_cws_full_batch_diag failed (rc={rc})")
         return (
@@ -1346,6 +1464,8 @@ class MlcMsdCodec:
         need_xhat: bool = False,
         info_bytes_out: Optional[np.ndarray] = None,
         x_hat_out: Optional[np.ndarray] = None,
+        rs_s2_fixes_out: Optional[np.ndarray] = None,
+        s2_erased_syms_out: Optional[np.ndarray] = None,
     ) -> tuple[
         np.ndarray,
         Optional[np.ndarray],
@@ -1433,9 +1553,20 @@ class MlcMsdCodec:
                 cw_rel_out, cw_crc_ok_out, cw_ch1_out, cw_ch1_band_out, chase_band_hist,
             )
 
+        rs_fixes_ptr = c_i32p()
+        if rs_s2_fixes_out is not None:
+            if rs_s2_fixes_out.shape != (n_cws,) or rs_s2_fixes_out.dtype != np.int32 or not rs_s2_fixes_out.flags.c_contiguous:
+                raise ValueError(f"rs_s2_fixes_out must be contiguous int32 ({n_cws},)")
+            rs_fixes_ptr = rs_s2_fixes_out.ctypes.data_as(c_i32p)
+        er_syms_ptr = c_i32p()
+        if s2_erased_syms_out is not None:
+            if s2_erased_syms_out.shape != (n_cws,) or s2_erased_syms_out.dtype != np.int32 or not s2_erased_syms_out.flags.c_contiguous:
+                raise ValueError(f"s2_erased_syms_out must be contiguous int32 ({n_cws},)")
+            er_syms_ptr = s2_erased_syms_out.ctypes.data_as(c_i32p)
+
         band_slots_snap = self._ensure_ess_slots()
         nt = 1 if n_cws == 1 else self._resolve_threads(n_active, n_threads)
-        rc = int(self.lib.mlc_decode_cws_packed_batch_diag(
+        rc = int(self.lib.mlc_decode_cws_packed_batch_diag_v2(
             self.slot_l0, self.slot_l1, n_cws, self.m_code, self.n_ess, self.n_bands,
             skip_u8.ctypes.data_as(c_u8p) if skip_u8 is not None else c_u8p(),
             y_f.ctypes.data_as(c_f32p),
@@ -1448,6 +1579,7 @@ class MlcMsdCodec:
             band_slots_snap.ctypes.data_as(c_i32p),
             self.band_ess_nblocks.ctypes.data_as(c_i32p),
             self.k_info_cw,
+            self.s2_rs_mode,
             int(max_iter_l0), ctypes.c_float(damp_l0),
             int(max_iter_l1), ctypes.c_float(damp_l1),
             int(crc_mode),
@@ -1464,9 +1596,11 @@ class MlcMsdCodec:
             cw_ch1_out.ctypes.data_as(c_u8p),
             cw_ch1_band_out.ctypes.data_as(c_i8p),
             chase_band_hist.ctypes.data_as(c_i32p),
+            rs_fixes_ptr,
+            er_syms_ptr,
         ))
         if rc < 0:
-            raise RuntimeError(f"mlc_decode_cws_packed_batch_diag failed (rc={rc})")
+            raise RuntimeError(f"mlc_decode_cws_packed_batch_diag_v2 failed (rc={rc})")
         return (
             out_bytes, out_xhat, st0_out, st1_out, ess_errs_out,
             cw_rel_out, cw_crc_ok_out, cw_ch1_out, cw_ch1_band_out, chase_band_hist,
@@ -2440,11 +2574,51 @@ class StereoRing:
         if not self._ptr:
             raise MemoryError(f"ring_create({cap}) failed")
         self.cap_frames = cap
+        self._lock = threading.Lock()
+        self._pins = 0
+        self._close_pending = False
+
+    def pin_producer(self) -> int:
+        """Pin underlying C StereoRing pointer so ring_destroy cannot run while a C RT/worker thread uses it."""
+        with self._lock:
+            if not self._ptr or self._close_pending:
+                raise ValueError("StereoRing is closed")
+            self._pins += 1
+            return int(self._ptr)
+
+    def unpin_producer(self) -> None:
+        """Release a producer/consumer pin; destroys the ring safely if close() was deferred."""
+        ptr_to_free = None
+        with self._lock:
+            if self._pins > 0:
+                self._pins -= 1
+            if self._pins == 0 and self._close_pending and self._ptr:
+                ptr_to_free = self._ptr
+                self._ptr = None
+                self._close_pending = False
+        if ptr_to_free:
+            self.lib.ring_destroy(ptr_to_free)
 
     def close(self) -> None:
-        if getattr(self, "_ptr", None):
-            self.lib.ring_destroy(self._ptr)
+        ptr_to_free = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            if getattr(self, "_ptr", None):
+                self.lib.ring_destroy(self._ptr)
+                self._ptr = None
+            return
+        with lock:
+            if not getattr(self, "_ptr", None):
+                return
+            if self._pins > 0:
+                # Defer C ring_destroy until every active RT/worker pin detaches (eliminates UAF!).
+                self._close_pending = True
+                return
+            ptr_to_free = self._ptr
             self._ptr = None
+            self._close_pending = False
+        if ptr_to_free:
+            self.lib.ring_destroy(ptr_to_free)
 
     def __del__(self) -> None:
         try:
@@ -3555,6 +3729,412 @@ def run_v1_selftest() -> int:
     )
     print("\nALL 6/6 v1.1a+ SHANNON-LIMIT SUBSYSTEMS VERIFIED.")
     return 0
+
+
+# =============================================================================
+# 10. Native macOS CoreAudio HAL TX + RX Engine (v2.2, zero external deps!)
+# =============================================================================
+
+_CA_HAL_LOCK = threading.Lock()
+_LIB_CA_HAL: Optional[ctypes.CDLL] = None
+
+
+class _CaDeviceInfoC(ctypes.Structure):
+    _fields_ = [
+        ("device_id", ctypes.c_uint32),
+        ("in_channels", ctypes.c_uint32),
+        ("out_channels", ctypes.c_uint32),
+        ("buf_in_frames", ctypes.c_uint32),
+        ("buf_out_frames", ctypes.c_uint32),
+        ("sample_rate", ctypes.c_double),
+        ("is_default_in", ctypes.c_int32),
+        ("is_default_out", ctypes.c_int32),
+        ("name", ctypes.c_char * 256),
+    ]
+
+
+class _CaStreamStatsC(ctypes.Structure):
+    _fields_ = [
+        ("callbacks", ctypes.c_uint64),
+        ("frames", ctypes.c_uint64),
+        ("hal_slips", ctypes.c_uint64),
+        ("hal_overloads", ctypes.c_uint64),
+        ("ring_dropped_frames", ctypes.c_uint64),
+        ("ring_overflow_events", ctypes.c_uint64),
+        ("tx_underflows", ctypes.c_uint64),
+        ("last_slip_delta", ctypes.c_int64),
+        ("sample_rate", ctypes.c_double),
+        ("device_id", ctypes.c_uint32),
+        ("buf_frames", ctypes.c_uint32),
+        ("channels", ctypes.c_uint32),
+        ("is_planar", ctypes.c_int32),
+        ("device_name", ctypes.c_char * 256),
+    ]
+
+
+def load_coreaudio_hal_lib(force_rebuild: bool = False) -> ctypes.CDLL:
+    """Auto-compile and load native macOS CoreAudio HAL TX+RX library (libcoreaudio_hal.dylib)."""
+    global _LIB_CA_HAL
+    if sys.platform != "darwin":
+        raise RuntimeError("CoreAudio HAL backend is only supported on macOS.")
+    with _CA_HAL_LOCK:
+        if _LIB_CA_HAL is not None and not force_rebuild:
+            return _LIB_CA_HAL
+        here = Path(__file__).resolve().parent
+        src = here / "coreaudio_hal.c"
+        if not src.exists():
+            raise FileNotFoundError(f"coreaudio_hal.c not found at {src}")
+        lib_path = here / "libcoreaudio_hal.dylib"
+        need_build = force_rebuild or (not lib_path.exists()) or (src.stat().st_mtime > lib_path.stat().st_mtime)
+        if need_build:
+            tmp_path = here / f".libcoreaudio_hal.{os.getpid()}.tmp.dylib"
+            cmd = [
+                "clang", "-std=c99", "-O3", "-mcpu=native", "-Wall", "-Wextra", "-Werror",
+                "-fno-math-errno", "-fno-trapping-math",
+                "-shared", "-fPIC", "-pthread",
+                str(src), "-o", str(tmp_path),
+                "-framework", "CoreAudio", "-framework", "AudioToolbox", "-framework", "CoreFoundation",
+                "-lm",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise RuntimeError(f"Failed to compile coreaudio_hal.c:\n{res.stderr}")
+            os.replace(tmp_path, lib_path)
+
+        lib = ctypes.CDLL(str(lib_path))
+        c_vp = ctypes.c_void_p
+        c_sz = ctypes.c_size_t
+        c_i32 = ctypes.c_int32
+        c_u32 = ctypes.c_uint32
+        c_f64 = ctypes.c_double
+        c_f32p = ctypes.POINTER(ctypes.c_float)
+        c_f64p = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_cp = ctypes.c_char_p
+
+        lib.ca_list_devices.argtypes = [ctypes.POINTER(_CaDeviceInfoC), c_i32]
+        lib.ca_list_devices.restype = c_i32
+        lib.ca_selftest_buffer_layouts.argtypes = []
+        lib.ca_selftest_buffer_layouts.restype = c_i32
+
+        lib.ca_rx_open_ex.argtypes = [c_cp, c_f64, c_u32, c_sz, c_vp, c_vp, c_i32p]
+        lib.ca_rx_open_ex.restype = c_vp
+        lib.ca_rx_available.argtypes = [c_vp]
+        lib.ca_rx_available.restype = c_sz
+        lib.ca_rx_read_f32.argtypes = [c_vp, c_f32p, c_sz]
+        lib.ca_rx_read_f32.restype = c_sz
+        lib.ca_rx_read_f64.argtypes = [c_vp, c_f64p, c_sz]
+        lib.ca_rx_read_f64.restype = c_sz
+        lib.ca_rx_reset_counters.argtypes = [c_vp]
+        lib.ca_rx_reset_counters.restype = None
+        lib.ca_rx_get_stats.argtypes = [c_vp, ctypes.POINTER(_CaStreamStatsC)]
+        lib.ca_rx_get_stats.restype = c_i32
+        lib.ca_rx_close.argtypes = [c_vp]
+        lib.ca_rx_close.restype = None
+
+        lib.ca_tx_open.argtypes = [c_cp, c_f64, c_u32, c_sz, c_i32, c_i32p]
+        lib.ca_tx_open.restype = c_vp
+        lib.ca_tx_abort.argtypes = [c_vp]
+        lib.ca_tx_abort.restype = None
+        lib.ca_tx_clear_abort.argtypes = [c_vp]
+        lib.ca_tx_clear_abort.restype = None
+        lib.ca_tx_play_f32_step.argtypes = [
+            c_vp, c_f32p, c_sz,
+            ctypes.POINTER(c_sz), ctypes.POINTER(ctypes.c_uint64),
+            c_u32,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.ca_tx_play_f32_step.restype = c_i32
+        lib.ca_tx_play_f32_blocking.argtypes = [c_vp, c_f32p, c_sz, c_u32]
+        lib.ca_tx_play_f32_blocking.restype = c_i32
+        lib.ca_tx_reset_counters.argtypes = [c_vp]
+        lib.ca_tx_reset_counters.restype = None
+        lib.ca_tx_get_stats.argtypes = [c_vp, ctypes.POINTER(_CaStreamStatsC)]
+        lib.ca_tx_get_stats.restype = c_i32
+        lib.ca_tx_close.argtypes = [c_vp]
+        lib.ca_tx_close.restype = None
+
+        _LIB_CA_HAL = lib
+        return lib
+
+
+def list_coreaudio_devices() -> list[dict]:
+    """List native macOS CoreAudio HAL devices (zero PortAudio dependency)."""
+    lib = load_coreaudio_hal_lib()
+    arr = (_CaDeviceInfoC * 128)()
+    n = int(lib.ca_list_devices(arr, 128))
+    out: list[dict] = []
+    for i in range(max(0, n)):
+        d = arr[i]
+        out.append({
+            "device_id": int(d.device_id),
+            "name": d.name.decode("utf-8", errors="replace"),
+            "in_channels": int(d.in_channels),
+            "out_channels": int(d.out_channels),
+            "buf_in_frames": int(d.buf_in_frames),
+            "buf_out_frames": int(d.buf_out_frames),
+            "sample_rate": int(round(float(d.sample_rate))),
+            "is_default_in": bool(d.is_default_in),
+            "is_default_out": bool(d.is_default_out),
+        })
+    return out
+
+
+def _ca_err_msg(rc: int, role: str, query: str, req_sr: float) -> str:
+    table = {
+        -1: f"No CoreAudio {role} device matching {query!r}",
+        -2: f"Refused blocked speaker/wireless {role} device matching {query!r}",
+        -3: f"CoreAudio {role} device matching {query!r} could not lock sample rate to {req_sr:.0f} Hz",
+        -4: f"CoreAudio {role} device matching {query!r} is not 32-bit float LinearPCM",
+        -5: "Out of memory opening CoreAudio stream",
+        -6: "Failed to allocate CoreAudio lock-free ring buffer",
+        -7: "AudioDeviceCreateIOProcID failed",
+        -8: "AudioDeviceStart failed",
+        -9: f"CoreAudio {role} device matching {query!r} produced 0 callbacks within 400 ms",
+    }
+    return table.get(int(rc), f"CoreAudio {role} open failed (rc={rc})")
+
+
+def _stats_c_to_dict(st: _CaStreamStatsC) -> dict:
+    return {
+        "callbacks": int(st.callbacks),
+        "frames": int(st.frames),
+        "hal_slips": int(st.hal_slips),
+        "hal_overloads": int(st.hal_overloads),
+        "ring_dropped_frames": int(st.ring_dropped_frames),
+        "ring_overflow_events": int(st.ring_overflow_events),
+        "tx_underflows": int(st.tx_underflows),
+        "last_slip_delta": int(st.last_slip_delta),
+        "sample_rate": int(round(float(st.sample_rate))),
+        "device_id": int(st.device_id),
+        "buf_frames": int(st.buf_frames),
+        "channels": int(st.channels),
+        "is_planar": bool(st.is_planar),
+        "device_name": st.device_name.decode("utf-8", errors="replace"),
+    }
+
+
+class CoreAudioRxStream:
+    """Zero-GIL native CoreAudio HAL RX stream (internal C11 ring OR direct zero-copy to StereoRing)."""
+
+    def __init__(
+        self,
+        device_query: str = "auto",
+        sample_rate: float = 48000.0,
+        buf_frames: int = 512,
+        ring_cap_frames: int = 262144,
+        ext_stereo_ring: Optional[StereoRing] = None,
+    ):
+        self.lib = load_coreaudio_hal_lib()
+        self._close_lock = threading.Lock()
+        self._ptr = None
+        self._ext_ring_ref: Optional[StereoRing] = None
+        ext_ptr = ctypes.c_void_p(0)
+        ext_fn = ctypes.c_void_p(0)
+        if ext_stereo_ring is not None:
+            # Pin StereoRing BEFORE opening HAL so close() cannot free ring_ptr while RT IOProc runs!
+            # Raises ValueError immediately if ext_stereo_ring is already closed (never falls back silently).
+            raw_ptr = ext_stereo_ring.pin_producer()
+            self._ext_ring_ref = ext_stereo_ring
+            ext_ptr = ctypes.c_void_p(raw_ptr)
+            vdsp_lib = load_vdsp_stream_rx_lib()
+            ext_fn = ctypes.cast(vdsp_lib.ring_push_interleaved_f32, ctypes.c_void_p)
+        err = ctypes.c_int32(0)
+        q_b = (device_query or "auto").encode("utf-8")
+        ptr = self.lib.ca_rx_open_ex(
+            q_b, ctypes.c_double(sample_rate), ctypes.c_uint32(max(0, int(buf_frames))),
+            ctypes.c_size_t(int(ring_cap_frames)), ext_ptr, ext_fn, ctypes.byref(err),
+        )
+        if not ptr:
+            if self._ext_ring_ref is not None:
+                self._ext_ring_ref.unpin_producer()
+                self._ext_ring_ref = None
+            raise RuntimeError(_ca_err_msg(int(err.value), "input", device_query, sample_rate))
+        self._ptr = ptr
+        self.info = self.stats()
+
+    @property
+    def available(self) -> int:
+        if not getattr(self, "_ptr", None):
+            return 0
+        return int(self.lib.ca_rx_available(self._ptr))
+
+    def read_f64(self, max_frames: int) -> np.ndarray:
+        if not getattr(self, "_ptr", None) or max_frames <= 0:
+            return np.empty((0, 2), dtype=np.float64)
+        out = np.empty((int(max_frames), 2), dtype=np.float64)
+        got = int(self.lib.ca_rx_read_f64(
+            self._ptr, out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.c_size_t(int(max_frames))
+        ))
+        return out[:got]
+
+    def read_f32(self, max_frames: int) -> np.ndarray:
+        if not getattr(self, "_ptr", None) or max_frames <= 0:
+            return np.empty((0, 2), dtype=np.float32)
+        out = np.empty((int(max_frames), 2), dtype=np.float32)
+        got = int(self.lib.ca_rx_read_f32(
+            self._ptr, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_size_t(int(max_frames))
+        ))
+        return out[:got]
+
+    def reset_counters(self) -> None:
+        if getattr(self, "_ptr", None):
+            self.lib.ca_rx_reset_counters(self._ptr)
+
+    def stats(self) -> dict:
+        if not getattr(self, "_ptr", None):
+            return {}
+        st = _CaStreamStatsC()
+        self.lib.ca_rx_get_stats(self._ptr, ctypes.byref(st))
+        return _stats_c_to_dict(st)
+
+    def close(self) -> None:
+        lock = getattr(self, "_close_lock", None)
+        if lock is not None:
+            with lock:
+                ptr = getattr(self, "_ptr", None)
+                ext = getattr(self, "_ext_ring_ref", None)
+                self._ptr = None
+                self._ext_ring_ref = None
+        else:
+            ptr = getattr(self, "_ptr", None)
+            ext = getattr(self, "_ext_ring_ref", None)
+            self._ptr = None
+            self._ext_ring_ref = None
+        if ptr:
+            self.lib.ca_rx_close(ptr)
+        if ext is not None:
+            ext.unpin_producer()
+
+    def __enter__(self) -> "CoreAudioRxStream":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class CoreAudioTxStream:
+    """Persistent zero-silence native CoreAudio HAL TX stream (eliminates -240-sample stream-open drops!)."""
+
+    def __init__(
+        self,
+        device_query: str = "auto",
+        sample_rate: float = 48000.0,
+        buf_frames: int = 512,
+        ring_cap_frames: int = 262144,
+        allow_blocked_speakers: bool = False,
+    ):
+        self.lib = load_coreaudio_hal_lib()
+        self._close_lock = threading.Lock()
+        self._ptr = None
+        err = ctypes.c_int32(0)
+        q_b = (device_query or "auto").encode("utf-8")
+        ptr = self.lib.ca_tx_open(
+            q_b, ctypes.c_double(sample_rate), ctypes.c_uint32(max(0, int(buf_frames))),
+            ctypes.c_size_t(int(ring_cap_frames)), ctypes.c_int32(1 if allow_blocked_speakers else 0),
+            ctypes.byref(err),
+        )
+        if not ptr:
+            raise RuntimeError(_ca_err_msg(int(err.value), "output", device_query, sample_rate))
+        self._ptr = ptr
+        self.info = self.stats()
+
+    def abort(self) -> None:
+        ptr = getattr(self, "_ptr", None)
+        if ptr:
+            self.lib.ca_tx_abort(ptr)
+
+    def play_f32(self, pcm: np.ndarray, post_pad_ms: int = 40) -> None:
+        ptr = getattr(self, "_ptr", None)
+        if not ptr:
+            raise RuntimeError("CoreAudioTxStream is closed")
+        arr = np.asarray(pcm, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = np.column_stack([arr, arr])
+        elif arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"CoreAudioTxStream expects (N,) or (N, 2), got {arr.shape}")
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        n_frames = int(arr.shape[0])
+        if n_frames == 0:
+            return
+        self.lib.ca_tx_clear_abort(ptr)
+        sent = ctypes.c_size_t(0)
+        target_played = ctypes.c_uint64(0)
+        last_cb = ctypes.c_uint64(0)
+        stall_ns = ctypes.c_uint64(0)
+        data_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        try:
+            # 25 ms stepped wait lets Python SIGINT/SIGTERM interrupt even a 42 s 5 MB burst cleanly!
+            while True:
+                rc = int(self.lib.ca_tx_play_f32_step(
+                    ptr, data_ptr, ctypes.c_size_t(n_frames),
+                    ctypes.byref(sent), ctypes.byref(target_played),
+                    ctypes.c_uint32(25),
+                    ctypes.byref(last_cb), ctypes.byref(stall_ns),
+                ))
+                if rc == 1:
+                    break
+                if rc == -4:
+                    raise KeyboardInterrupt("CoreAudio TX playback aborted")
+                if rc == -5:
+                    raise RuntimeError("CoreAudio TX HAL stalled / output device disconnected (>1.5s)")
+                if rc < 0:
+                    raise RuntimeError(f"ca_tx_play_f32_step failed (rc={rc})")
+            hw_tail_ms = int(math.ceil((float(self.info.get("buf_frames", 512)) * 2.0 / max(float(self.info.get("sample_rate", 48000)), 1000.0)) * 1000.0))
+            wait_s = max(0.0, float(hw_tail_ms + max(0, int(post_pad_ms))) * 1e-3)
+            end_t = time.monotonic() + wait_s
+            while time.monotonic() < end_t:
+                rem = end_t - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(min(0.025, rem))
+        except BaseException:
+            self.lib.ca_tx_abort(ptr)
+            raise
+
+    def reset_counters(self) -> None:
+        if getattr(self, "_ptr", None):
+            self.lib.ca_tx_reset_counters(self._ptr)
+
+    def stats(self) -> dict:
+        if not getattr(self, "_ptr", None):
+            return {}
+        st = _CaStreamStatsC()
+        self.lib.ca_tx_get_stats(self._ptr, ctypes.byref(st))
+        return _stats_c_to_dict(st)
+
+    def close(self) -> None:
+        lock = getattr(self, "_close_lock", None)
+        if lock is not None:
+            with lock:
+                ptr = getattr(self, "_ptr", None)
+                self._ptr = None
+        else:
+            ptr = getattr(self, "_ptr", None)
+            self._ptr = None
+        if ptr:
+            self.lib.ca_tx_close(ptr)
+
+    def __enter__(self) -> "CoreAudioTxStream":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def main() -> int:

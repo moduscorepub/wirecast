@@ -22,13 +22,29 @@ import argparse
 import hashlib
 import json
 import re
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 import numpy as np
+
+try:
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+except (OSError, ValueError):
+    pass
+
+
+def _handle_sigterm(_signum, _frame) -> None:
+    raise KeyboardInterrupt("SIGTERM received")
+
+
+signal.signal(signal.SIGTERM, _handle_sigterm)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -36,8 +52,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import speedcast_modem as sm  # noqa: E402
 
-WARM_STAMP_PATH = Path.home() / ".cache" / "wireclip_last_tx.ts"
-WARM_WINDOW_S = 20.0
 TARGET_VOLUME_PCT = 75
 MIN_SAFE_VOLUME_PCT = 65
 MAX_SAFE_VOLUME_PCT = 85
@@ -52,8 +66,56 @@ def _is_blocked_output_name(name: str) -> bool:
     return False
 
 
-def resolve_output_device(device_query: str | None) -> dict:
-    """Resolve an explicit wired CoreAudio output device via sounddevice."""
+def resolve_output_device(device_query: str | None, backend: str = "auto") -> dict:
+    """Resolve an explicit wired CoreAudio output device via native CoreAudio HAL or sounddevice."""
+    use_ca = False
+    if backend in ("auto", "coreaudio") and sys.platform == "darwin":
+        try:
+            spv1 = sm._get_shannon_phy()
+            ca_devs = spv1.list_coreaudio_devices()
+            use_ca = True
+        except Exception:
+            if backend == "coreaudio":
+                raise
+            ca_devs = []
+    if use_ca:
+        out_devs = [d for d in ca_devs if int(d.get("out_channels", 0)) > 0]
+
+        def _pack_ca(d: dict) -> dict:
+            return {
+                "index": int(d["device_id"]),
+                "name": str(d["name"]),
+                "channels": int(d["out_channels"]),
+                "sample_rate": int(d["sample_rate"]),
+                "is_default": bool(d["is_default_out"]),
+                "backend": "coreaudio",
+            }
+
+        if device_query and device_query.lower() != "auto":
+            if device_query.isdigit():
+                qid = int(device_query)
+                for d in out_devs:
+                    if int(d["device_id"]) == qid:
+                        return _pack_ca(d)
+            q = device_query.lower()
+            for d in out_devs:
+                if q in str(d["name"]).lower():
+                    return _pack_ca(d)
+            raise RuntimeError(
+                f"Wired CoreAudio output device matching {device_query!r} not found. "
+                f"Available outputs: {[str(d['name']) for d in out_devs]}"
+            )
+        preferred_tokens = ("external headphones", "usb-c to 3.5mm", "cubilux", "line out", "usb audio", "headphones")
+        for tok in preferred_tokens:
+            for d in out_devs:
+                name = str(d["name"])
+                if tok in name.lower() and not _is_blocked_output_name(name):
+                    return _pack_ca(d)
+        for d in out_devs:
+            if d.get("is_default_out"):
+                return _pack_ca(d)
+        raise RuntimeError("No CoreAudio output device available.")
+
     import sounddevice as sd
 
     devs = sd.query_devices()
@@ -67,6 +129,7 @@ def resolve_output_device(device_query: str | None) -> dict:
             "channels": int(d.get("max_output_channels", 0) or 0),
             "sample_rate": int(round(float(d.get("default_samplerate", 0) or 0))),
             "is_default": default_out is not None and int(default_out) == idx,
+            "backend": "sounddevice",
         }
 
     if device_query and device_query.lower() != "auto":
@@ -139,22 +202,6 @@ def _ensure_calibrated_volume(out_dev: dict, auto_volume: bool, quiet: bool = Fa
     return state
 
 
-def _is_warm_link() -> bool:
-    try:
-        ts = float(WARM_STAMP_PATH.read_text().strip())
-        return 0.0 <= (time.time() - ts) < WARM_WINDOW_S
-    except Exception:
-        return False
-
-
-def _mark_warm_link() -> None:
-    try:
-        WARM_STAMP_PATH.parent.mkdir(parents=True, exist_ok=True)
-        WARM_STAMP_PATH.write_text(f"{time.time():.3f}\n")
-    except Exception:
-        pass
-
-
 def _validate_utf8_clip(raw_bytes: bytes, max_clip_kb: int) -> bytes:
     if not raw_bytes:
         raise ValueError("Clipboard/text payload is empty.")
@@ -183,13 +230,32 @@ def _resolve_profile(profile_arg: str, raw_bytes: bytes) -> str:
     return "linein-max" if len(comp) <= 1200 else "dmt-1m"
 
 
-def _play_direct_float32(wav: np.ndarray, dev_index: int, volume: float) -> None:
-    import sounddevice as sd
-
+def _play_direct_float32(
+    wav: np.ndarray,
+    out_dev: dict,
+    volume: float,
+    allow_blocked: bool = False,
+    tx_stream=None,
+) -> None:
     pcm = np.ascontiguousarray(wav, dtype=np.float32)
     if abs(volume - 1.0) > 1e-4:
         pcm = pcm * np.float32(volume)
-    sd.play(pcm, samplerate=sm.FS, device=dev_index, blocking=True)
+    if tx_stream is not None:
+        tx_stream.play_f32(pcm, post_pad_ms=40)
+        return
+    if out_dev.get("backend") == "coreaudio":
+        spv1 = sm._get_shannon_phy()
+        with spv1.CoreAudioTxStream(
+            device_query=str(out_dev["index"]),
+            sample_rate=float(sm.FS),
+            buf_frames=512 * sm.RATE_MULT,
+            allow_blocked_speakers=allow_blocked,
+        ) as tx:
+            tx.play_f32(pcm, post_pad_ms=40)
+        return
+    import sounddevice as sd
+
+    sd.play(pcm, samplerate=sm.FS, device=out_dev["index"], blocking=True)
 
 
 def _transmit_clip(
@@ -197,12 +263,14 @@ def _transmit_clip(
     args: argparse.Namespace,
     out_dev: dict | None,
     warm_override: bool | None = None,
+    tx_stream=None,
 ) -> dict:
     data = _validate_utf8_clip(raw_bytes, args.max_clip_kb)
     resolved_prof = _resolve_profile(args.profile, data)
     stereo = not args.mono and resolved_prof not in ("robust", "desk", "close", "stealth")
     n_cp = args.cp if args.cp is not None else sm.PROFILE_DEFAULT_CP.get(resolved_prof, sm.DEFAULT_N_CP)
-    warm = (not args.cold_wake) and (warm_override if warm_override is not None else (args.warm or _is_warm_link()))
+    # Guardrail #3: keep full 500 ms wake tone by default (warm only if explicitly requested via --warm)
+    warm = (not args.cold_wake) and (warm_override if warm_override is not None else bool(args.warm))
 
     wav, meta = sm.encode_bytes_to_audio(
         data,
@@ -216,6 +284,7 @@ def _transmit_clip(
     meta["mode"] = "clip-only"
     if out_dev:
         meta["output_device"] = out_dev["name"]
+        meta["backend"] = out_dev.get("backend", "sounddevice")
 
     if args.dry_run:
         if args.json:
@@ -231,7 +300,8 @@ def _transmit_clip(
     assert out_dev is not None
     _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
 
-    dev_lbl = f"[{out_dev['index']}] {out_dev['name']} ({out_dev['sample_rate']}Hz {out_dev['channels']}ch)"
+    bk_lbl = out_dev.get("backend", "sounddevice")
+    dev_lbl = f"[{out_dev['index']}] {out_dev['name']} ({out_dev['sample_rate']}Hz {out_dev['channels']}ch {bk_lbl})"
     if not args.json:
         print(
             f"[wirecast] TX(float32) <clipboard> ({meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B {meta['codec']}) "
@@ -241,8 +311,7 @@ def _transmit_clip(
             flush=True,
         )
 
-    _play_direct_float32(wav, out_dev["index"], args.volume)
-    _mark_warm_link()
+    _play_direct_float32(wav, out_dev, args.volume, allow_blocked=args.force_speakers, tx_stream=tx_stream)
     if args.json:
         print(json.dumps(meta, indent=2))
     return meta
@@ -255,10 +324,18 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
     _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
     init_data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
     last_sha = hashlib.sha256(init_data).hexdigest() if init_data else None
-    last_tx_mono = 0.0
+    tx_stream = None
+    if out_dev.get("backend") == "coreaudio":
+        spv1 = sm._get_shannon_phy()
+        tx_stream = spv1.CoreAudioTxStream(
+            device_query=str(out_dev["index"]),
+            sample_rate=float(sm.FS),
+            buf_frames=512 * sm.RATE_MULT,
+            allow_blocked_speakers=args.force_speakers,
+        )
     print(
         f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> direct float32 [{out_dev['index']}] {out_dev['name']} "
-        f"(profile={args.profile}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
+        f"(backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
         file=sys.stderr,
         flush=True,
     )
@@ -277,12 +354,14 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             except ValueError as exc:
                 print(f"[wirecast] Skipped clipboard: {exc}", file=sys.stderr, flush=True)
                 continue
-            warm = last_tx_mono > 0 and (time.monotonic() - last_tx_mono) < WARM_WINDOW_S
-            _transmit_clip(data, args, out_dev, warm_override=warm)
-            last_tx_mono = time.monotonic()
+            # Keep 500 ms wake tone by default even on persistent HAL stream (Guardrail #3)
+            _transmit_clip(data, args, out_dev, warm_override=bool(args.warm and not args.cold_wake), tx_stream=tx_stream)
     except KeyboardInterrupt:
         print("\n[wirecast] Clipboard watch stopped.", file=sys.stderr)
         return 0
+    finally:
+        if tx_stream is not None:
+            tx_stream.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -303,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Modem profile (default 'auto': linein-max <=1.2KB compressed, dmt-1m larger)",
     )
     ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired)")
+    ap.add_argument("--backend", choices=["auto", "coreaudio", "sounddevice"], default="auto", help="Audio TX backend (default: auto -> native CoreAudio HAL)")
     ap.add_argument("--cp", type=int, choices=list(sm.CP_TABLE), default=None, help="Override cyclic prefix samples")
     ap.add_argument("--mono", action="store_true", help="Force 1-channel mono instead of Stereo 2x2 MIMO")
     ap.add_argument("--volume", type=float, default=1.0, help="Direct Float32 unity gain 0.0-1.0 (default 1.0)")
@@ -331,10 +411,18 @@ def main(argv: list[str] | None = None) -> int:
         print("[wirecast] Error: specify only one of --clip, --watch, --text, or --stdin / '-'.", file=sys.stderr)
         return 2
 
+    if args.check and args.dry_run:
+        print("[wirecast] Error: --check cannot be combined with --dry-run.", file=sys.stderr)
+        return 2
+
+    if args.watch and args.dry_run:
+        print("[wirecast] Error: --watch cannot be combined with --dry-run.", file=sys.stderr)
+        return 2
+
     out_dev = None
     if not args.dry_run:
         try:
-            out_dev = resolve_output_device(args.device)
+            out_dev = resolve_output_device(args.device, backend=args.backend)
         except Exception as e:
             print(f"[wirecast] Error: {e}", file=sys.stderr)
             return 2
