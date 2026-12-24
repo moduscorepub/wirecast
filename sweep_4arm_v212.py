@@ -444,13 +444,102 @@ def set_macos_volume(pct: int) -> None:
     )
 
 
-def play_float32_blocking(wav: np.ndarray, dev_index: int, fs: int) -> float:
-    import sounddevice as sd
+class PersistentStereoPlayer:
+    """Single persistent callback-driven CoreAudio OutputStream across the entire sweep.
 
-    pcm = np.ascontiguousarray(wav, dtype=np.float32)
-    t0 = time.perf_counter()
-    sd.play(pcm, samplerate=fs, device=dev_index, blocking=True)
-    return time.perf_counter() - t0
+    Eliminates the ~33% 240-sample (5.0 ms) PortAudio/CoreAudio stream-open drop observed on
+    Apple USB-C 3.5mm DACs when closing/reopening one-shot `sd.play()` streams between bursts.
+    Streams exact digital zeros continuously from the CoreAudio callback whenever idle (including
+    during 0.8 s payload encoding between bursts) so CoreAudio never underflows or resets.
+    """
+
+    def __init__(self, dev_index: int, fs: int, blocksize: int = 2048):
+        import queue as _q
+        import sounddevice as sd
+
+        self.dev_index = int(dev_index)
+        self.fs = int(fs)
+        self.blocksize = int(blocksize)
+        self._q: "_q.Queue[tuple[np.ndarray, threading.Event]]" = _q.Queue()
+        self._cur: Optional[np.ndarray] = None
+        self._cur_pos: int = 0
+        self._cur_done: Optional[threading.Event] = None
+        self._status_count: int = 0
+        self._last_status: str = ""
+
+        def _cb(outdata: np.ndarray, frames: int, time_info, status) -> None:
+            if status:
+                self._status_count += 1
+                self._last_status = str(status).strip()
+            written = 0
+            while written < frames:
+                if self._cur is None:
+                    try:
+                        arr, ev = self._q.get_nowait()
+                        self._cur = arr
+                        self._cur_pos = 0
+                        self._cur_done = ev
+                    except _q.Empty:
+                        outdata[written:].fill(0.0)
+                        return
+                rem_arr = len(self._cur) - self._cur_pos
+                take = min(frames - written, rem_arr)
+                outdata[written : written + take] = self._cur[self._cur_pos : self._cur_pos + take]
+                written += take
+                self._cur_pos += take
+                if self._cur_pos >= len(self._cur):
+                    done_ev = self._cur_done
+                    self._cur = None
+                    self._cur_pos = 0
+                    self._cur_done = None
+                    if done_ev is not None:
+                        done_ev.set()
+
+        self._stream = sd.OutputStream(
+            device=self.dev_index,
+            samplerate=self.fs,
+            channels=2,
+            dtype="float32",
+            blocksize=self.blocksize,
+            latency="high",
+            callback=_cb,
+        )
+        self._stream.start()
+        self.actual_latency_ms = round(float(self._stream.latency) * 1000.0, 2)
+        # Settle CoreAudio & USB isochronous ring with 0.5 s of continuous callback silence once at startup
+        time.sleep(0.5)
+
+    def play_array(self, wav: np.ndarray) -> tuple[float, int]:
+        pcm = np.ascontiguousarray(wav, dtype=np.float32)
+        if pcm.ndim == 1:
+            pcm = np.ascontiguousarray(np.column_stack([pcm, pcm]), dtype=np.float32)
+        uf_before = self._status_count
+        ev = threading.Event()
+        t0 = time.perf_counter()
+        self._q.put((pcm, ev))
+        ev.wait()
+        # Wait 1 block (~43 ms) so final samples clear hardware output buffer before returning
+        time.sleep(self.blocksize / float(self.fs))
+        return time.perf_counter() - t0, max(0, self._status_count - uf_before)
+
+    def play_silence(self, seconds: float) -> int:
+        if seconds <= 0:
+            return 0
+        uf_before = self._status_count
+        time.sleep(float(seconds))
+        return max(0, self._status_count - uf_before)
+
+    def close(self) -> None:
+        try:
+            self._stream.stop()
+        finally:
+            self._stream.close()
+
+    def __enter__(self) -> "PersistentStereoPlayer":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 # =============================================================================
@@ -536,7 +625,12 @@ def run_tx(args: argparse.Namespace) -> int:
     )
     print(f"[tx] Logging TX metadata -> {out_log}", file=sys.stderr, flush=True)
 
-    with out_log.open("a", encoding="utf-8") as lf:
+    with out_log.open("a", encoding="utf-8") as lf, PersistentStereoPlayer(out_dev["index"], sm.FS) as player:
+        print(
+            f"[tx] Persistent CoreAudio OutputStream open (blocksize={player.blocksize}, latency={player.actual_latency_ms:.1f} ms)",
+            file=sys.stderr,
+            flush=True,
+        )
         lf.write(json.dumps({
             "type": "tx_header",
             "run_id": run_id,
@@ -548,6 +642,8 @@ def run_tx(args: argparse.Namespace) -> int:
             "arm_gap_s": args.arm_gap,
             "post_burst_gap_s": args.post_burst_gap,
             "tx_device": out_dev,
+            "tx_stream_blocksize": player.blocksize,
+            "tx_stream_latency_ms": player.actual_latency_ms,
             "tx_volume_pct": vol_pct,
             "provenance": prov,
         }) + "\n")
@@ -555,11 +651,13 @@ def run_tx(args: argparse.Namespace) -> int:
 
         if args.countdown > 0:
             print(f"[tx] Starting in {args.countdown:.0f} s (make sure Mac B `--role rx` is already listening)...", file=sys.stderr, flush=True)
-            time.sleep(args.countdown)
+            player.play_silence(args.countdown)
 
         for burst_idx, block_idx, arm in sched[start_idx:end_idx]:
             # Pre-encode BOTH payload and control burst BEFORE playing control burst so the
             # gap between __sweep_arm__.json and the 5 MB burst is strictly `args.arm_gap`!
+            # Use warm_wake=False (500 ms wake tone) on BOTH control and payload bursts (0% change
+            # to airtime_s / net_wire_kbps, belt-and-suspenders protection against DAC anti-pop).
             rt.apply_arm(arm)
             raw_pay, pay_sha = make_burst_payload(args.seed, burst_idx, arm.arm_id, args.payload_bytes)
             fname = make_burst_filename(burst_idx, arm.arm_id)
@@ -570,7 +668,7 @@ def run_tx(args: argparse.Namespace) -> int:
                 n_cp=128,
                 stereo=True,
                 filename=fname,
-                warm_wake=True,
+                warm_wake=False,
             )
             enc_ms = round((time.perf_counter() - t_enc0) * 1000.0, 1)
 
@@ -597,9 +695,6 @@ def run_tx(args: argparse.Namespace) -> int:
                 "tx_vol_pct": vol_pct,
                 "tx_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             }
-            # Always use 500 ms cold wake + QPSK robust on control burst: Apple USB-C DACs can
-            # enter anti-pop mute after ~3 s silence, and this guarantees both L/R DACs are wide
-            # awake for both the control burst and the 5 MB pas-mlc burst 1.0 s later.
             wav_ctrl, _ = encode_control_burst(sm, CTRL_ARM_FILENAME, ctrl_obj, warm_wake=False)
 
             ts = time.strftime("%H:%M:%S")
@@ -611,11 +706,17 @@ def run_tx(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-            # 1) Transmit arm control announcement
-            ctrl_play_s = play_float32_blocking(wav_ctrl, out_dev["index"], sm.FS)
-            time.sleep(args.arm_gap)
-            # 2) Transmit 5.00 MB pas-mlc stereo payload burst
-            pay_play_s = play_float32_blocking(wav_pay, out_dev["index"], sm.FS)
+            # 1) Transmit arm control announcement continuously on persistent OutputStream
+            ctrl_play_s, ctrl_uf = player.play_array(wav_ctrl)
+            gap_uf = player.play_silence(args.arm_gap)
+            # 2) Transmit 5.00 MB pas-mlc stereo payload burst on the SAME open stream
+            pay_play_s, pay_uf = player.play_array(wav_pay)
+            if ctrl_uf or gap_uf or pay_uf:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [tx] WARN burst {burst_idx}: output underflows ctrl={ctrl_uf} gap={gap_uf} pay={pay_uf}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             lf.write(json.dumps({
                 "type": "tx_burst",
@@ -623,19 +724,20 @@ def run_tx(args: argparse.Namespace) -> int:
                 "encode_ms": enc_ms,
                 "ctrl_play_s": round(ctrl_play_s, 3),
                 "pay_play_s": round(pay_play_s, 3),
+                "tx_underflows": int(ctrl_uf + gap_uf + pay_uf),
                 "codec": meta_pay["codec"],
                 "tx_pk4_l_dbfs": meta_pay.get("tx_pk4_l_dbfs"),
                 "tx_pk4_r_dbfs": meta_pay.get("tx_pk4_r_dbfs"),
             }) + "\n")
             lf.flush()
 
-            # Free large float64 waveform before sleeping
+            # Free large float64 waveform while streaming exact zeros (keeps CoreAudio stream unbroken!)
             del wav_pay, raw_pay
             if burst_idx + 1 < end_idx:
-                time.sleep(args.post_burst_gap)
+                player.play_silence(args.post_burst_gap)
 
         # Send end-of-sweep marker after final burst settles
-        time.sleep(max(2.0, args.post_burst_gap))
+        player.play_silence(max(2.0, args.post_burst_gap))
         done_obj = {
             "run_id": run_id,
             "completed_bursts": end_idx - start_idx,
@@ -643,11 +745,11 @@ def run_tx(args: argparse.Namespace) -> int:
             "tx_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         }
         wav_done, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=False)
-        play_float32_blocking(wav_done, out_dev["index"], sm.FS)
-        # Send done marker a second time 1.0 s later for belt-and-suspenders cleanliness
-        time.sleep(1.0)
-        wav_done_2, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=True)
-        play_float32_blocking(wav_done_2, out_dev["index"], sm.FS)
+        player.play_array(wav_done)
+        player.play_silence(1.0)
+        wav_done_2, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=False)
+        player.play_array(wav_done_2)
+        player.play_silence(0.5)
         print(f"[tx] Sweep {run_id} complete ({end_idx - start_idx} bursts sent). Done marker transmitted.", flush=True)
     return 0
 
@@ -916,12 +1018,32 @@ def run_rx(args: argparse.Namespace) -> int:
         )
 
     print(
-        f"[rx] Listening on device={args.device!r} @ {sm.FS} Hz | diag=True (rx_pk4_dbfs ON) | log -> {out_log}",
+        f"[rx] Listening on device={args.device!r} @ {sm.FS} Hz | diag=True (rx_pk4_dbfs ON) | "
+        f"input_latency='high' (~100 ms CoreAudio buffer) | log -> {out_log}",
         file=sys.stderr,
         flush=True,
     )
     if pcm_dir is not None:
         print(f"[rx] Saving rescued/failed burst PCM captures -> {pcm_dir}", file=sys.stderr, flush=True)
+
+    # Inject latency='high' into sd.InputStream in RAM (zero edits to speedcast_modem.py!) so
+    # Mac B's direct USB Cubilux gets ~100 ms CoreAudio isochronous buffering instead of ~10 ms.
+    import sounddevice as _sd_rx
+
+    _orig_input_stream = _sd_rx.InputStream
+
+    def _high_latency_input_stream(*s_args, **s_kwargs):
+        s_kwargs.setdefault("latency", "high")
+        st = _orig_input_stream(*s_args, **s_kwargs)
+        print(
+            f"[rx] CoreAudio InputStream opened with latency={float(st.latency) * 1000.0:.1f} ms "
+            f"(blocksize={s_kwargs.get('blocksize')})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return st
+
+    _sd_rx.InputStream = _high_latency_input_stream  # type: ignore[assignment]
 
     with out_log.open("a", encoding="utf-8") as lf:
         _write_record(lf, {
@@ -1162,6 +1284,8 @@ def run_rx(args: argparse.Namespace) -> int:
             if stream_sess is not None:
                 stream_sess.close()
             print(f"\n[rx] Stopped by Ctrl+C after {bursts_logged} logged bursts.", file=sys.stderr, flush=True)
+        finally:
+            _sd_rx.InputStream = _orig_input_stream  # type: ignore[assignment]
 
     if bursts_logged > 0:
         print()
