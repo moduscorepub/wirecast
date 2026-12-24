@@ -457,16 +457,20 @@ def play_float32_blocking(wav: np.ndarray, dev_index: int, fs: int) -> float:
 # 4. In-Band Control Burst Encoding
 # =============================================================================
 
-def encode_control_burst(sm, filename: str, obj: dict[str, Any], warm_wake: bool) -> tuple[np.ndarray, dict]:
+def encode_control_burst(sm, filename: str, obj: dict[str, Any], warm_wake: bool = False) -> tuple[np.ndarray, dict]:
+    """Encode bulletproof QPSK `robust` (10 dB SNR floor, RS(255,191), 500 ms cold wake by default)
+    and mirror identically across L/R stereo channels so both DAC channels wake cleanly (+3 dB coherent RX)."""
     raw = json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return sm.encode_bytes_to_audio(
+    wav_m, meta = sm.encode_bytes_to_audio(
         raw,
-        profile_name="linein-max",
-        n_cp=64,
-        stereo=True,
+        profile_name="robust",
+        n_cp=256,
+        stereo=False,
         filename=filename,
         warm_wake=warm_wake,
     )
+    wav_st = np.column_stack([wav_m, wav_m]) if wav_m.ndim == 1 else wav_m
+    return wav_st, meta
 
 
 # =============================================================================
@@ -593,9 +597,10 @@ def run_tx(args: argparse.Namespace) -> int:
                 "tx_vol_pct": vol_pct,
                 "tx_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             }
-            # First burst (or long post-burst gap) uses 500 ms cold wake on control burst to open anti-pop gates.
-            ctrl_warm = (burst_idx > start_idx) and (args.post_burst_gap < 12.0)
-            wav_ctrl, _ = encode_control_burst(sm, CTRL_ARM_FILENAME, ctrl_obj, warm_wake=ctrl_warm)
+            # Always use 500 ms cold wake + QPSK robust on control burst: Apple USB-C DACs can
+            # enter anti-pop mute after ~3 s silence, and this guarantees both L/R DACs are wide
+            # awake for both the control burst and the 5 MB pas-mlc burst 1.0 s later.
+            wav_ctrl, _ = encode_control_burst(sm, CTRL_ARM_FILENAME, ctrl_obj, warm_wake=False)
 
             ts = time.strftime("%H:%M:%S")
             print(
@@ -637,11 +642,12 @@ def run_tx(args: argparse.Namespace) -> int:
             "total_bursts": total_bursts,
             "tx_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         }
-        wav_done, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=True)
+        wav_done, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=False)
         play_float32_blocking(wav_done, out_dev["index"], sm.FS)
         # Send done marker a second time 1.0 s later for belt-and-suspenders cleanliness
         time.sleep(1.0)
-        play_float32_blocking(wav_done, out_dev["index"], sm.FS)
+        wav_done_2, _ = encode_control_burst(sm, CTRL_DONE_FILENAME, done_obj, warm_wake=True)
+        play_float32_blocking(wav_done_2, out_dev["index"], sm.FS)
         print(f"[tx] Sweep {run_id} complete ({end_idx - start_idx} bursts sent). Done marker transmitted.", flush=True)
     return 0
 
@@ -1090,7 +1096,7 @@ def run_rx(args: argparse.Namespace) -> int:
                             f"fFailCW={rec['final_failed_cws']}/{rec['n_par']} "
                             f"tail={rec['post_airtime_ms']}ms EVM={rec['evm_db']}dB "
                             f"NLC={rec['nlc_gain_db']}dB pk4={rec['rx_pk4_dbfs']} "
-                            f"xr={rec['xruns']} dr={rec['ring_drops']}"
+                            f"ppm={rec['est_clock_drift_ppm']} xr={rec['xruns']} dr={rec['ring_drops']}"
                             + (f" ERR={rec['error']}" if rec["error"] else ""),
                             flush=True,
                         )
@@ -1227,9 +1233,11 @@ def analyze_log(log_path: Path) -> int:
     tot_xruns = sum(int(b.get("xruns") or 0) for b in bursts)
     tot_drops = sum(int(b.get("ring_drops") or 0) for b in bursts)
     tot_clipped = sum(1 for b in bursts if b.get("rx_clipped"))
+    ppms = [float(b["est_clock_drift_ppm"]) for b in bursts if b.get("est_clock_drift_ppm") is not None]
+    ppm_s = f"{_pct(ppms, 0.50):+.1f} (range {min(ppms):+.1f}..{max(ppms):+.1f})" if ppms else "-"
     print(
         f"TX host={tx_hosts} git={tx_gits} modem_sha={tx_shas} vol={tx_vols}% | "
-        f"bursts={len(bursts)} | total xruns={tot_xruns} ring_drops={tot_drops} clipped={tot_clipped}"
+        f"bursts={len(bursts)} | ppm={ppm_s} | total xruns={tot_xruns} ring_drops={tot_drops} clipped={tot_clipped}"
     )
     print()
 
