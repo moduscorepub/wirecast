@@ -10,3 +10,5 @@ libmlc_msd_ess.dylib
 libmlc_msd_ess.so
 libvdsp_stream_rx.*
 librans32.*
+
+tools/coreaudio_slip_probe
