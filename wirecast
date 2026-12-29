@@ -49,8 +49,16 @@ signal.signal(signal.SIGTERM, _handle_sigterm)
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+TOOLS_DIR = SCRIPT_DIR / "tools"
+if TOOLS_DIR.is_dir() and str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
 import speedcast_modem as sm  # noqa: E402
+
+
+def _get_ultra_mod():
+    import ultra_ofdm as uo  # noqa: E402
+    return uo
 
 TARGET_VOLUME_PCT = 75
 MIN_SAFE_VOLUME_PCT = 65
@@ -327,6 +335,97 @@ def _play_direct_float32(
     sd.play(pcm, samplerate=sm.FS, device=out_dev["index"], blocking=True)
 
 
+def _resolve_ultra_output_device(device_query: str | None) -> dict:
+    """Resolve a built-in Mac speaker or explicit local speaker output for silent 19.0-21.5 kHz ultrasonic TX."""
+    import sounddevice as sd
+
+    devs = sd.query_devices()
+    out_devs = [(i, d) for i, d in enumerate(devs) if int(d.get("max_output_channels", 0)) > 0]
+    default_out = sd.default.device[1]
+
+    def _pack(idx: int, d: dict) -> dict:
+        sr_raw = int(round(float(d.get("default_samplerate", 48000) or 48000)))
+        fs = 96000 if sr_raw >= 88200 else 48000
+        return {
+            "index": idx,
+            "name": str(d.get("name", "Unknown")),
+            "channels": int(d.get("max_output_channels", 0) or 0),
+            "sample_rate": sr_raw,
+            "ultra_fs": fs,
+            "is_default": default_out is not None and int(default_out) == idx,
+            "backend": "sounddevice",
+            "is_bt": False,
+            "is_ultra": True,
+        }
+
+    if device_query and device_query.lower() != "auto":
+        if device_query.isdigit():
+            idx = int(device_query)
+            if 0 <= idx < len(devs) and int(devs[idx].get("max_output_channels", 0)) > 0:
+                return _pack(idx, devs[idx])
+        q = device_query.lower()
+        for idx, d in out_devs:
+            if q in str(d.get("name", "")).lower():
+                return _pack(idx, d)
+        raise RuntimeError(
+            f"Ultrasonic speaker output matching {device_query!r} not found. "
+            f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
+        )
+
+    for tok in ("macbook pro speakers", "macbook air speakers", "mac mini speakers", "imac speakers", "speakers"):
+        for idx, d in out_devs:
+            name = str(d.get("name", ""))
+            low = name.lower()
+            if tok in low and not any(b in low for b in ("airpods", "bluetooth", "b-10s", "beats", "bose", "airplay")):
+                return _pack(idx, d)
+    raise RuntimeError(
+        f"No built-in Mac speaker found for --ultra. Pass --device explicitly. "
+        f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
+    )
+
+
+def _transmit_ultra_clip(
+    raw_bytes: bytes,
+    args: argparse.Namespace,
+    out_dev: dict | None,
+) -> dict:
+    uo = _get_ultra_mod()
+    data = _validate_utf8_clip(raw_bytes, args.max_clip_kb)
+    text = data.decode("utf-8")
+    fs = int(out_dev["ultra_fs"]) if out_dev is not None else 48000
+    wav, meta = uo.encode_ultra(text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=args.ultra_rms)
+    meta["mode_transport"] = "ultra-ota"
+    meta["channel"] = args.ultra_ch
+    meta["sample_rate"] = fs
+    if out_dev:
+        meta["output_device"] = out_dev["name"]
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(meta, indent=2))
+        else:
+            print(
+                f"[wirecast] DRY-RUN <clipboard> | {meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B ({meta['codec']}) | "
+                f"ULTRA {meta['mode']} [{meta['band_khz']}kHz {args.ultra_ch}] | air={meta['air_s']:.3f}s | "
+                f"wire={meta['wire_kbps']:.2f} kbps | eff={meta['eff_kbps']:.1f} kbps | sha256={meta['sha256']}"
+            )
+        return meta
+
+    assert out_dev is not None
+    if not args.json:
+        print(
+            f"[wirecast] TX(ultra-silent) <clipboard> ({meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B {meta['codec']}) "
+            f"via [{out_dev['index']}] {out_dev['name']} ({fs}Hz {args.ultra_ch}) | {meta['mode']} [{meta['band_khz']}kHz] | "
+            f"air={meta['air_s']:.3f}s ({meta['wire_kbps']:.2f} kbps wire / {meta['eff_kbps']:.1f} kbps eff) | "
+            f"sha256={meta['sha256']}",
+            flush=True,
+        )
+    uo.play_ultra(wav, out_dev["index"], fs, ch_mode=args.ultra_ch)
+    if args.json:
+        print(json.dumps(meta, indent=2))
+    return meta
+
+
 def _transmit_clip(
     raw_bytes: bytes,
     args: argparse.Namespace,
@@ -404,12 +503,14 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
     if not shutil.which("pbpaste"):
         print("[wirecast] Error: pbpaste not found.", file=sys.stderr)
         return 1
-    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json, allow_bt_generic=bool(args.bt))
+    is_ultra = bool(args.ultra)
+    if not is_ultra:
+        _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json, allow_bt_generic=bool(args.bt))
     init_data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
     last_sha = hashlib.sha256(init_data).hexdigest() if init_data else None
-    is_bt = bool(args.bt or args.profile == "bt" or out_dev.get("is_bt"))
+    is_bt = (not is_ultra) and bool(args.bt or args.profile == "bt" or out_dev.get("is_bt"))
     tx_stream = None
-    if out_dev.get("backend") == "coreaudio" and not is_bt:
+    if out_dev.get("backend") == "coreaudio" and not is_bt and not is_ultra:
         spv1 = sm._get_shannon_phy()
         tx_stream = spv1.CoreAudioTxStream(
             device_query=str(out_dev["index"]),
@@ -417,10 +518,14 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             buf_frames=512 * sm.RATE_MULT,
             allow_blocked_speakers=args.force_speakers,
         )
-    bt_note = ", bt-a2dp=0.38-8.25kHz" if is_bt else ""
+    mode_note = (
+        f"ultra-silent={args.ultra_mode} ({args.ultra_ch})"
+        if is_ultra
+        else f"backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}" + (", bt-a2dp=0.38-8.25kHz" if is_bt else "")
+    )
     print(
-        f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> direct float32 [{out_dev['index']}] {out_dev['name']} "
-        f"(backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}{bt_note}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
+        f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> [{out_dev['index']}] {out_dev['name']} "
+        f"({mode_note}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
         file=sys.stderr,
         flush=True,
     )
@@ -439,8 +544,11 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             except ValueError as exc:
                 print(f"[wirecast] Skipped clipboard: {exc}", file=sys.stderr, flush=True)
                 continue
-            # Keep 500 ms wake tone by default even on persistent HAL stream (Guardrail #3)
-            _transmit_clip(data, args, out_dev, warm_override=bool(args.warm and not args.cold_wake), tx_stream=tx_stream)
+            if is_ultra:
+                _transmit_ultra_clip(data, args, out_dev)
+            else:
+                # Keep 500 ms wake tone by default even on persistent HAL stream (Guardrail #3)
+                _transmit_clip(data, args, out_dev, warm_override=bool(args.warm and not args.cold_wake), tx_stream=tx_stream)
     except KeyboardInterrupt:
         print("\n[wirecast] Clipboard watch stopped.", file=sys.stderr)
         return 0
@@ -470,6 +578,29 @@ def main(argv: list[str] | None = None) -> int:
         "--bt",
         action="store_true",
         help="Force Bluetooth A2DP Line-IN mode (256-QAM Stereo 0.38-8.25 kHz CP=64, 300ms lead + 500ms tail flush)",
+    )
+    ap.add_argument(
+        "--ultra",
+        action="store_true",
+        help="Silent 19.03-21.47 kHz Soft-BICM ultrasonic OTA mode (Mac speaker -> Mac B built-in mic; zero cables/BT)",
+    )
+    ap.add_argument(
+        "--ultra-mode",
+        choices=["qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-3/4"],
+        default="16qam-3/4",
+        help="Ultrasonic Soft-BICM modulation/rate (default '16qam-3/4': ~19 kbps eff with +6 dB margin)",
+    )
+    ap.add_argument(
+        "--ultra-ch",
+        choices=["left", "right", "both"],
+        default="left",
+        help="Speaker tweeter channel for --ultra (default 'left' avoids 20 kHz two-tweeter comb nulls)",
+    )
+    ap.add_argument(
+        "--ultra-rms",
+        type=float,
+        default=-24.0,
+        help="TX RMS dBFS for --ultra (default -24.0 dBFS: silent, zero tweeter IMD)",
     )
     ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired -> B-10S BT)")
     ap.add_argument("--backend", choices=["auto", "coreaudio", "sounddevice"], default="auto", help="Audio TX backend (default: auto -> native CoreAudio HAL)")
@@ -509,17 +640,37 @@ def main(argv: list[str] | None = None) -> int:
         print("[wirecast] Error: --watch cannot be combined with --dry-run.", file=sys.stderr)
         return 2
 
+    if args.ultra and (args.bt or args.profile == "bt"):
+        print("[wirecast] Error: --ultra cannot be combined with --bt.", file=sys.stderr)
+        return 2
+
     bt_requested = bool(args.bt or args.profile == "bt")
     out_dev = None
     if not args.dry_run:
         try:
-            out_dev = resolve_output_device(args.device, backend=args.backend, bt_mode=bt_requested)
+            if args.ultra:
+                out_dev = _resolve_ultra_output_device(args.device)
+            else:
+                out_dev = resolve_output_device(args.device, backend=args.backend, bt_mode=bt_requested)
         except Exception as e:
             print(f"[wirecast] Error: {e}", file=sys.stderr)
             return 2
 
     if args.check:
         assert out_dev is not None
+        if args.ultra:
+            low = out_dev["name"].lower()
+            bad_bt = any(tok in low for tok in ("airpods", "bluetooth", "b-10s", "beats", "bose", "airplay"))
+            status = (
+                "BLOCKED (Bluetooth/AirPlay cuts off >18.75 kHz; use built-in Mac speaker)"
+                if bad_bt
+                else f"SAFE (Silent Ultrasonic OTA 19.03-21.47 kHz -> {args.ultra_mode}, {args.ultra_ch} tweeter @ {out_dev['ultra_fs']} Hz)"
+            )
+            print(
+                f"[wirecast] Target Output: [{out_dev['index']}] {out_dev['name']} "
+                f"({out_dev['sample_rate']} Hz, {out_dev['channels']}ch, sounddevice) -> {status}"
+            )
+            return 2 if bad_bt else 0
         is_bt = bool(bt_requested or out_dev.get("is_bt"))
         blocked = _is_blocked_output_name(out_dev["name"], allow_bt_generic=bt_requested)
         vol_state = _ensure_calibrated_volume(out_dev, auto_volume=False, quiet=False, allow_bt_generic=bt_requested)
@@ -536,18 +687,27 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if blocked else 0
 
     if not args.dry_run and out_dev is not None:
-        is_bt = bool(bt_requested or out_dev.get("is_bt"))
-        if _is_blocked_output_name(out_dev["name"], allow_bt_generic=bt_requested) and not args.force_speakers:
-            print(
-                f"[wirecast] BLOCKED: Output {out_dev['name']!r} is built-in speaker or consumer Bluetooth headset. "
-                "Plug in the 3.5mm cable (External Headphones / Cubilux), pair B-10S, pass --bt --device, or --force-speakers.",
-                file=sys.stderr,
-            )
-            return 2
-        if not args.mono and out_dev["channels"] < 2:
-            print(f"[wirecast] Warning: {out_dev['name']!r} reports {out_dev['channels']}ch; stereo 2x2 MIMO needs 2ch.", file=sys.stderr)
-        if not is_bt and out_dev["sample_rate"] and out_dev["sample_rate"] != sm.FS:
-            print(f"[wirecast] Warning: {out_dev['name']!r} is at {out_dev['sample_rate']} Hz (recommended 48000 Hz).", file=sys.stderr)
+        if args.ultra:
+            low = out_dev["name"].lower()
+            if any(tok in low for tok in ("airpods", "bluetooth", "b-10s", "beats", "bose", "airplay")) and not args.force_speakers:
+                print(
+                    f"[wirecast] BLOCKED: --ultra requires a local speaker (Bluetooth/AirPlay {out_dev['name']!r} brick-walls >18.75 kHz).",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            is_bt = bool(bt_requested or out_dev.get("is_bt"))
+            if _is_blocked_output_name(out_dev["name"], allow_bt_generic=bt_requested) and not args.force_speakers:
+                print(
+                    f"[wirecast] BLOCKED: Output {out_dev['name']!r} is built-in speaker or consumer Bluetooth headset. "
+                    "Plug in the 3.5mm cable (External Headphones / Cubilux), pair B-10S, pass --bt --device, --ultra, or --force-speakers.",
+                    file=sys.stderr,
+                )
+                return 2
+            if not args.mono and out_dev["channels"] < 2:
+                print(f"[wirecast] Warning: {out_dev['name']!r} reports {out_dev['channels']}ch; stereo 2x2 MIMO needs 2ch.", file=sys.stderr)
+            if not is_bt and out_dev["sample_rate"] and out_dev["sample_rate"] != sm.FS:
+                print(f"[wirecast] Warning: {out_dev['name']!r} is at {out_dev['sample_rate']} Hz (recommended 48000 Hz).", file=sys.stderr)
 
     if args.watch:
         assert out_dev is not None
@@ -564,7 +724,10 @@ def main(argv: list[str] | None = None) -> int:
         data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
 
     try:
-        _transmit_clip(data, args, out_dev)
+        if args.ultra:
+            _transmit_ultra_clip(data, args, out_dev)
+        else:
+            _transmit_clip(data, args, out_dev)
     except ValueError as exc:
         print(f"[wirecast] Error: {exc}", file=sys.stderr)
         return 2

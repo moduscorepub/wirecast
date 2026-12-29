@@ -36,6 +36,13 @@ uv run --with numpy --with scipy --with sounddevice \
 # Beam inline UTF-8 text or stdin without touching Mac A's clipboard:
 ./wirecast --text "hello Mac B"
 printf '%s' "$TEXT" | ./wirecast -
+
+# Wireless Bluetooth A2DP Line-IN (auto-detected on B-10S, or explicit --bt; ~350-450 kbps eff):
+./wirecast --bt --text "hello over Bluetooth"
+
+# Silent 19.03-21.47 kHz Ultrasonic Over-the-Air (zero cables, zero Bluetooth, ~19-28 kbps eff):
+# Mac B listens on built-in mic: uv run --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py listen
+./wirecast --ultra --text "hello silently through thin air"
 ```
 
 ## Envelope Protocol (Clip-Only)

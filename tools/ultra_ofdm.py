@@ -35,9 +35,9 @@ from pathlib import Path
 import numpy as np
 from scipy import signal
 
-REPO_DIR = Path(__file__).resolve().parent.parent
-if str(REPO_DIR) not in sys.path:
-    sys.path.insert(0, str(REPO_DIR))
+for _cand_dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent):
+    if (_cand_dir / "speedcast_modem.py").exists() and str(_cand_dir) not in sys.path:
+        sys.path.insert(0, str(_cand_dir))
 import speedcast_modem as sm  # noqa: E402
 
 PHY_VERSION = "v4-bicm"
