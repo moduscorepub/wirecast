@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Silent 19.0-21.5 kHz Ultrasonic Over-the-Air Soft-BICM OFDM Modem v4 (48 kHz & 96 kHz).
+"""Frozen Silent 18.21-21.49 kHz Ultrasonic Over-the-Air Soft-BICM OFDM Modem (U5 SISO v1.0).
 
 Zero cables, zero Bluetooth, zero network sockets, zero disk writes (RAM-only UTF-8 pbcopy).
-Physical layer:
-  - Strictly silent 19.03-21.47 kHz ultrasonic band (bins 812..916 @ df=23.4375 Hz)
-  - 1.2 ms WOLA raised-cosine symbol overlap-add + 8th-order 18.4 kHz TX HPF (<-83 dB <17.5 kHz)
-  - Single-tweeter TX (left channel default) @ -24 dBFS RMS -> zero 20 kHz two-speaker comb nulls & zero IMD
-  - 16.0 ms cyclic prefix (14.3 ms / ~4.9 m clean room-reverb guard) + 26 pilots (93.75 Hz spacing)
-  - Soft-Viterbi K=7 R=1/2 diversity-combined control symbol (locks down to ~0 dB SNR)
-  - Concatenated Soft-BICM: per-bin SNR-weighted max-log-MAP LLRs -> full-packet bit interleaver ->
-    punctured K=7 Soft Viterbi (R=1/2, 2/3, 3/4) -> outer RS(255,239) (t=8) -> zstd+dict compression
-  - Sample-rate invariant across 48 kHz and 96 kHz (even cross-rate 48k TX <-> 96k RX!)
+Physical layer (frozen CP1 SISO baseline — canonical 48 kHz, sample-rate invariant at 96 kHz):
+  - Silent 18.21-21.49 kHz ultrasonic band (280 bins, 1554..1833 @ df=11.71875 Hz, N_fft=4096 @ 48k)
+  - 9.50 ms clean CP (15.50 ms with --reverb) + 1.17 ms cyclic-suffix WOLA (td 100% unwindowed)
+  - Linear-phase 169-tap Kaiser FIR TX HPF (fc=17.85 kHz, <-87 dB <17.5 kHz)
+  - Causal 6th-order 14 kHz Butterworth RX HPF (0.00 ms pre-ringing) + CIR first-arrival FFT alignment
+  - Single-tweeter TX (left channel default, -24.0 dBFS RMS) -> zero two-tweeter comb nulls & silent
+  - 3 randomized QPSK training symbols (unbiased Bussgang H_est & SINR) + causal DPSS delay-domain CE
+  - 35 pilots (PILOT_STEP=8) + pre-FFT Kaiser-sinc SRO resampling + coupled 2-state Kalman & slow DD-CE
+  - 48-bit K=7 R=1/2 control symbol (magic 0x56, reserved spatial/slm/fec=0) + 245 data bins
+  - Concatenated Soft-BICM (max-log-MAP LLRs -> multi-lane K=7 Soft Viterbi -> shortened RS(k+16, k))
+  - Codecs: zstd (+code dict) and iOS-native zlib (RFC 1950) + raw (RX auto-decodes all)
+  - Profiles: robust (qpsk-1/2), safe (default: 16qam-3/4), fast (64qam-2/3), plus --mode 256qam-2/3 opt-in
+  - Backward-compatible RX auto-decodes legacy v4-bicm (19.03-21.47 kHz) bursts in the same stream
 
 Usage:
   Mac B (RX): uv run --offline --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py listen
-  Mac A (TX): uv run --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py send --mode 16qam-3/4 --text "hello"
-  Mac A sweep: uv run --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py sweep
-  Selftest:    uv run --with numpy --with scipy python3 tools/ultra_ofdm.py selftest
+  Mac A (TX): uv run --offline --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py send --profile safe --text "hello"
+  iOS codec:  uv run --offline --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py send --profile robust --codec zlib --repeat 2 --text "hello"
+  Gate sweep: uv run --offline --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py gate-sweep
+  Selftest:   uv run --offline --with numpy --with scipy python3 tools/ultra_ofdm.py selftest
 """
 from __future__ import annotations
 
@@ -45,7 +50,10 @@ for _cand_dir in (Path(__file__).resolve().parent, Path(__file__).resolve().pare
 import speedcast_modem as sm  # noqa: E402
 
 PHY_VERSION = "v5-ofdm"
+U5_SPEC_VERSION = "u5-siso-v1.0"
 PHY_VERSION_V4 = "v4-bicm"
+REPEAT_GAP_S = 0.35
+DEDUPE_WINDOW_S = 10.0
 DF = 23.4375
 # v4 legacy 19.03-21.47 kHz grid (kept intact for backward-compatible decode & A/B sweeps)
 BIN_LO = 812          # 19,031.25 Hz (strictly ultrasonic, silent to humans)
@@ -108,6 +116,73 @@ ULTRA_MODES: dict[str, UltraMode] = {
 }
 MODE_BY_ID: dict[int, UltraMode] = {m.id: m for m in ULTRA_MODES.values()}
 DEFAULT_ULTRA_MODE = "16qam-3/4"
+
+ULTRA_PROFILES: dict[str, dict] = {
+    "robust": {
+        "mode": "qpsk-1/2",
+        "rms_dbfs": -24.0,
+        "desc": "Degraded/noisy/off-axis/iPhone links (QPSK 1/2, -24 dBFS)",
+    },
+    "safe": {
+        "mode": "16qam-3/4",
+        "rms_dbfs": -24.0,
+        "desc": "Default daily profile (16-QAM 3/4, -24 dBFS, high margin + fast bursts)",
+    },
+    "fast": {
+        "mode": "64qam-2/3",
+        "rms_dbfs": -24.0,
+        "desc": "Clean desk link (64-QAM 2/3, -24 dBFS; use --mode 256qam-2/3 for max opt-in)",
+    },
+}
+DEFAULT_ULTRA_PROFILE = "safe"
+ULTRA_CODECS = ("auto", "zstd", "zlib", "raw")
+CODEC_RAW = 0
+CODEC_ZSTD = 1
+CODEC_LZMA = 2
+CODEC_ZLIB = 3
+
+
+def resolve_ultra_profile(
+    profile: str | None = None,
+    mode_name: str | None = None,
+    rms_dbfs: float | None = None,
+) -> tuple[str, float, str]:
+    """Resolve (mode_name, rms_dbfs, profile_name). Explicit mode_name overrides profile's default mode."""
+    prof = DEFAULT_ULTRA_PROFILE if (profile is None or profile == "auto") else profile
+    if prof not in ULTRA_PROFILES:
+        raise ValueError(f"Unknown ultrasonic profile {prof!r}; choose from {list(ULTRA_PROFILES)}")
+    spec = ULTRA_PROFILES[prof]
+    resolved_mode = mode_name if mode_name is not None else str(spec["mode"])
+    if resolved_mode not in ULTRA_MODES:
+        raise ValueError(f"Unknown mode {resolved_mode!r}; choose from {list(ULTRA_MODES)}")
+    resolved_rms = float(rms_dbfs) if rms_dbfs is not None else float(spec["rms_dbfs"])
+    return resolved_mode, resolved_rms, prof
+
+
+def _compress_ultra_payload(raw: bytes, codec: str = "auto") -> tuple[int, bytes]:
+    """Compress UTF-8 payload using requested wire codec ('auto'|'zstd'|'zlib'|'raw').
+    RX unconditionally supports raw(0), zstd(1, plain or code-dict 0x56A96442), lzma(2), and zlib(3)."""
+    if codec not in ULTRA_CODECS:
+        raise ValueError(f"Unknown codec {codec!r}; choose from {ULTRA_CODECS}")
+    if codec == "raw":
+        return CODEC_RAW, raw
+    if codec == "zlib":
+        z = zlib.compress(raw, level=9)
+        return (CODEC_ZLIB, z) if len(z) < len(raw) else (CODEC_RAW, raw)
+    if codec == "zstd":
+        return sm.compress_payload(raw, prefer_zstd=True)
+    # auto: race zstd+dict vs zlib vs raw (picks smallest; gracefully falls back to zlib if zstd unavailable)
+    best_id, best_body = CODEC_RAW, raw
+    try:
+        cid, cbody = sm.compress_payload(raw, prefer_zstd=True)
+        if cid in (CODEC_RAW, CODEC_ZSTD, CODEC_ZLIB) and len(cbody) < len(best_body):
+            best_id, best_body = cid, cbody
+    except Exception:
+        pass
+    z = zlib.compress(raw, level=9)
+    if len(z) < len(best_body):
+        best_id, best_body = CODEC_ZLIB, z
+    return best_id, best_body
 
 
 def _phy_dims(fs: int) -> tuple[int, int, int, int]:
@@ -177,103 +252,6 @@ def _crc8(data: bytes) -> int:
 TRAIN_VEC = _prbs_qpsk(len(BINS), 0x554C5452)
 # 3 randomized distinct QPSK training sequences (unbiased Bussgang H_est & true nonlinear SINR!)
 TRAIN_MAT_V5 = np.vstack([_prbs_qpsk(len(BINS_V5), 0x56355400 + t) for t in range(N_TRAIN_V5)])
-# CP2 2x1 Alamouti STBC: 2 randomized orthogonal training pairs (4 symbols simultaneously on L & R)
-N_TRAIN_AL = 4
-TRAIN_AL_A = np.vstack([_prbs_qpsk(len(BINS_V5), 0x414C4100 + m) for m in range(2)])
-TRAIN_AL_B = np.vstack([_prbs_qpsk(len(BINS_V5), 0x414C4200 + m) for m in range(2)])
-
-
-def _build_hadamard(n: int) -> np.ndarray:
-    h = np.array([[1.0]], dtype=np.float64)
-    while h.shape[0] < n:
-        h = np.block([[h, h], [h, -h]])
-    return h
-
-
-# CP2 8-mask per-symbol Walsh-coded SLM:
-#   - 8 orthogonal length-35 Walsh sign patterns on pilots (row 0 = all +1, |W_u.W_v| <= 3/35 = -21 dB!)
-#   - 8 deterministic QPSK phase masks on 245 data bins (mask 0 = all +1)
-_HAD64 = _build_hadamard(64)
-SLM_WALSH_PIL = _HAD64[[0, 4, 8, 12, 16, 20, 24, 28], :N_PILOTS_V5].copy()
-SLM_DATA_MASKS = np.ones((8, N_DATA_V5), dtype=np.complex128)
-for _u in range(1, 8):
-    SLM_DATA_MASKS[_u] = np.random.default_rng(0x534C4D30 + _u).choice(
-        [1.0, -1.0, 1j, -1j], size=N_DATA_V5
-    )
-
-
-def _apply_bandlimited_icf(f_sym: np.ndarray, n_fft: int, clip_db: float = 9.5, n_iter: int = 3) -> np.ndarray:
-    """Ultra-gentle bandlimited Iterative Clipping & Filtering (pilots 100% untouched, out-of-band zeroed).
-    At clip_db=9.5 dB after 8-mask SLM: cuts PAPR by ~2.8 dB while keeping TX EVM ~ -41 dB (zero 256/1024-QAM impact)."""
-    f_cur = f_sym.copy()
-    pil_orig = f_sym[PILOT_LOC_V5].copy()
-    ratio = 10.0 ** (clip_db / 20.0)
-    for _ in range(n_iter):
-        spec = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
-        spec[BINS_V5] = f_cur
-        td = np.fft.irfft(spec, n=n_fft)
-        rms = math.sqrt(float(np.mean(td ** 2))) + 1e-18
-        clim = rms * ratio
-        if float(np.max(np.abs(td))) <= clim * 1.005:
-            break
-        td_c = np.clip(td, -clim, clim)
-        f_new = np.fft.rfft(td_c)[BINS_V5]
-        f_new[PILOT_LOC_V5] = pil_orig
-        f_cur = f_new
-    return f_cur
-
-
-def _select_slm_siso(f_base: np.ndarray, n_fft: int, icf_clip_db: float = 9.5) -> tuple[np.ndarray, int]:
-    """Pick u* in 0..7 minimizing per-symbol peak (Walsh-coded on 35 pilots + QPSK mask on 245 data bins)."""
-    best_u = 0
-    best_pk = 1e18
-    best_f = f_base
-    for u in range(8):
-        fu = f_base.copy()
-        if u > 0:
-            fu[PILOT_LOC_V5] = f_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
-            fu[DATA_LOC_V5] = f_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
-        spec = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
-        spec[BINS_V5] = fu
-        td = np.fft.irfft(spec, n=n_fft)
-        pk = float(np.max(np.abs(td)))
-        if pk < best_pk:
-            best_pk = pk
-            best_u = u
-            best_f = fu
-    if icf_clip_db > 0.0:
-        best_f = _apply_bandlimited_icf(best_f, n_fft, clip_db=icf_clip_db, n_iter=3)
-    return best_f, best_u
-
-
-def _select_slm_alamouti_pair(
-    f1_base: np.ndarray, f2_base: np.ndarray, n_fft: int, icf_clip_db: float = 9.5
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Pick u* in 0..7 minimizing worst peak across both Alamouti pair symbols (S1, S2, -S2*, +S1*)."""
-    best_u = 0
-    best_pk = 1e18
-    best_f1, best_f2 = f1_base, f2_base
-    for u in range(8):
-        f1 = f1_base.copy()
-        f2 = f2_base.copy()
-        if u > 0:
-            f1[PILOT_LOC_V5] = f1_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
-            f2[PILOT_LOC_V5] = f2_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
-            f1[DATA_LOC_V5] = f1_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
-            f2[DATA_LOC_V5] = f2_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
-        sp1 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
-        sp2 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
-        sp1[BINS_V5] = f1
-        sp2[BINS_V5] = f2
-        pk = max(float(np.max(np.abs(np.fft.irfft(sp1, n=n_fft)))), float(np.max(np.abs(np.fft.irfft(sp2, n=n_fft)))))
-        if pk < best_pk:
-            best_pk = pk
-            best_u = u
-            best_f1, best_f2 = f1, f2
-    if icf_clip_db > 0.0:
-        best_f1 = _apply_bandlimited_icf(best_f1, n_fft, clip_db=icf_clip_db, n_iter=3)
-        best_f2 = _apply_bandlimited_icf(best_f2, n_fft, clip_db=icf_clip_db, n_iter=3)
-    return best_f1, best_f2, best_u
 
 
 def _pilot_vec(sym_idx: int) -> np.ndarray:
@@ -595,7 +573,7 @@ def _rs_shortened_decode(rs_interleaved: bytes, info_len: int, nsym: int = RS_NS
     return bytes(out), total_errs, max_errs
 
 
-def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode, even_syms: bool = False) -> dict:
+def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode) -> dict:
     """Deterministic multi-lane punctured K=7 BICM over 245 v5 data bins (zero RS pad overhead!)."""
     info_bits = total_rs_bytes * 8
     b_lanes = 4 if total_rs_bytes <= 512 else 8
@@ -607,10 +585,8 @@ def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode, even_syms: bool = Fals
     total_coded = b_lanes * coded_per_lane
     bits_per_sym = N_DATA_V5 * mode.bps
     n_data_syms = math.ceil(total_coded / bits_per_sym)
-    if even_syms and (n_data_syms % 2 == 1):
-        n_data_syms += 1
     slot_bits = n_data_syms * bits_per_sym
-    rng = np.random.default_rng(0x56354249 ^ (mode.id << 16) ^ total_rs_bytes ^ (0xA1000000 if even_syms else 0))
+    rng = np.random.default_rng(0x56354249 ^ (mode.id << 16) ^ total_rs_bytes)
     perm = rng.permutation(slot_bits)
     return {
         "info_bits": info_bits,
@@ -627,8 +603,8 @@ def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode, even_syms: bool = Fals
     }
 
 
-def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode, even_syms: bool = False) -> tuple[np.ndarray, dict]:
-    lay = _bicm_layout_v5(len(rs_bytes), mode, even_syms=even_syms)
+def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode) -> tuple[np.ndarray, dict]:
+    lay = _bicm_layout_v5(len(rs_bytes), mode)
     bits = np.unpackbits(np.frombuffer(rs_bytes, dtype=np.uint8))
     b_lanes, l_lane = lay["b_lanes"], lay["l_lane"]
     need = b_lanes * l_lane
@@ -645,8 +621,8 @@ def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode, even_syms: bool = False) -
     return (interleaved ^ scr).astype(np.uint8), lay
 
 
-def _bicm_decode_v5(rx_llr_slots: np.ndarray, total_rs_bytes: int, mode: UltraMode, even_syms: bool = False) -> bytes:
-    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=even_syms)
+def _bicm_decode_v5(rx_llr_slots: np.ndarray, total_rs_bytes: int, mode: UltraMode) -> bytes:
+    lay = _bicm_layout_v5(total_rs_bytes, mode)
     slot_bits = lay["slot_bits"]
     scr = _prbs_bits(slot_bits, 0x56355343 ^ (mode.id << 12) ^ (total_rs_bytes & 0xFFF))
     desc_llr = np.where(scr == 1, -rx_llr_slots[:slot_bits], rx_llr_slots[:slot_bits])
@@ -762,19 +738,16 @@ def encode_ultra_v5(
     fs: int = 48000,
     rms_dbfs: float = -24.0,
     reverb: bool = False,
-    alamouti: bool = False,
-    slm: bool = True,
+    codec: str = "auto",
+    debug_trace: dict | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Encode UTF-8 text into a silent 18.21-21.49 kHz v5-ofdm burst.
-    Supports CP1 SISO (mono float32) and CP2 2x1 Alamouti STBC (stereo (N, 2) float32) + 8-mask Walsh SLM."""
+    """Encode UTF-8 text into a frozen U5 SISO (18.21-21.49 kHz, mono float32) ultrasonic OFDM burst."""
     if mode_name not in ULTRA_MODES:
         raise ValueError(f"Unknown mode {mode_name!r}; choose from {list(ULTRA_MODES)}")
     if fs not in (48000, 96000):
         raise ValueError(f"Unsupported fs={fs}; choose 48000 or 96000")
     mode = ULTRA_MODES[mode_name]
     cp_mode = 1 if reverb else 0
-    spatial_mode = 1 if alamouti else 0
-    slm_mode = 1 if slm else 0
     n_fft, n_cp, n_fade, _ = _phy_dims_v5(fs, cp_mode=cp_mode)
 
     raw = text.encode("utf-8")
@@ -783,7 +756,7 @@ def encode_ultra_v5(
     if len(raw) > MAX_CLIP_BYTES:
         raise ValueError(f"Payload ({len(raw):,} B) exceeds {MAX_CLIP_BYTES:,} B limit.")
 
-    codec_id, body = sm.compress_payload(raw, prefer_zstd=True)
+    codec_id, body = _compress_ultra_payload(raw, codec=codec)
     crc = zlib.crc32(raw) & 0xFFFFFFFF
     hdr = (
         b"U5"
@@ -797,10 +770,8 @@ def encode_ultra_v5(
         raise ValueError(f"Compressed stream ({len(stream):,} B) exceeds v5 65,535 B frame limit.")
 
     rs_interleaved, n_blks = _rs_shortened_encode(stream, nsym=RS_NSYM)
-    data_bits, lay = _bicm_encode_v5(rs_interleaved, mode, even_syms=alamouti)
-    ctl_bits = _encode_ctl_v5_bits(
-        mode.id, len(stream), cp_mode=cp_mode, spatial_mode=spatial_mode, slm_idx=slm_mode
-    )
+    data_bits, lay = _bicm_encode_v5(rs_interleaved, mode)
+    ctl_bits = _encode_ctl_v5_bits(mode.id, len(stream), cp_mode=cp_mode, spatial_mode=0, slm_idx=0, fec_mode=0)
     n_data_syms = lay["n_data_syms"]
     bits_per_sym = lay["bits_per_sym"]
 
@@ -814,139 +785,77 @@ def encode_ultra_v5(
     lead = np.zeros(int(round(fs * 0.04)), dtype=np.float64)
     tail = np.zeros(int(round(fs * 0.07)), dtype=np.float64)
 
-    if not alamouti:
-        ofdm_chunks = []
-        for t_i in range(N_TRAIN_V5):
-            # Keep training symbols 100% exact (no ICF) so RX H_est & Bussgang trainSNR stay unbiased!
-            ofdm_chunks.append(_ofdm_tx_sym_v5(TRAIN_MAT_V5[t_i], n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+    ofdm_chunks = []
+    for t_i in range(N_TRAIN_V5):
+        ofdm_chunks.append(_ofdm_tx_sym_v5(TRAIN_MAT_V5[t_i], n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
 
-        f_ctl = np.zeros(len(BINS_V5), dtype=np.complex128)
-        f_ctl[PILOT_LOC_V5] = _pilot_vec_v5(0)
-        f_ctl[DATA_LOC_V5] = _qam_mod(ctl_bits, 2)
-        if slm:
-            f_ctl = _apply_bandlimited_icf(f_ctl, n_fft, clip_db=9.5, n_iter=3)
-        ofdm_chunks.append(_ofdm_tx_sym_v5(f_ctl, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+    f_ctl = np.zeros(len(BINS_V5), dtype=np.complex128)
+    f_ctl[PILOT_LOC_V5] = _pilot_vec_v5(0)
+    f_ctl[DATA_LOC_V5] = _qam_mod(ctl_bits, 2)
+    ofdm_chunks.append(_ofdm_tx_sym_v5(f_ctl, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
 
-        for s in range(n_data_syms):
-            sb = data_bits[s * bits_per_sym : (s + 1) * bits_per_sym]
-            f_sym = np.zeros(len(BINS_V5), dtype=np.complex128)
-            f_sym[PILOT_LOC_V5] = _pilot_vec_v5(s + 1)
-            f_sym[DATA_LOC_V5] = _qam_mod(sb, mode.bps)
-            if slm:
-                f_sym, _ = _select_slm_siso(f_sym, n_fft, icf_clip_db=9.5)
-            ofdm_chunks.append(_ofdm_tx_sym_v5(f_sym, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+    for s in range(n_data_syms):
+        sb = data_bits[s * bits_per_sym : (s + 1) * bits_per_sym]
+        f_sym = np.zeros(len(BINS_V5), dtype=np.complex128)
+        f_sym[PILOT_LOC_V5] = _pilot_vec_v5(s + 1)
+        f_sym[DATA_LOC_V5] = _qam_mod(sb, mode.bps)
+        ofdm_chunks.append(_ofdm_tx_sym_v5(f_sym, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
 
-        ofdm_body = _wola_concat(ofdm_chunks, n_fade=n_fade)
-        ofdm_rms = math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-12
-        ofdm_body *= target_rms / ofdm_rms
-        pk_lim = min(0.75, target_rms * 4.5)
-        pk = float(np.max(np.abs(ofdm_body)))
-        if pk > pk_lim:
-            ofdm_body *= pk_lim / pk
-        data_body = _wola_concat(ofdm_chunks[N_TRAIN_V5:], n_fade=n_fade)
-        body_papr_db = 20.0 * math.log10(
-            float(np.max(np.abs(data_body))) / (math.sqrt(float(np.mean(data_body ** 2))) + 1e-18)
-        )
+    ofdm_body = _wola_concat(ofdm_chunks, n_fade=n_fade)
+    ofdm_rms = math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-12
+    ofdm_body *= target_rms / ofdm_rms
+    pk_lim = min(0.75, target_rms * 4.5)
+    pk = float(np.max(np.abs(ofdm_body)))
+    if pk > pk_lim:
+        ofdm_body *= pk_lim / pk
+    body_papr_db = 20.0 * math.log10(
+        float(np.max(np.abs(ofdm_body))) / (math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-18)
+    )
 
-        wav64 = np.concatenate([lead, wake, gap_w, chirp, gap_c, ofdm_body, tail])
-        wav = _tx_hpf_v5(wav64, fs).astype(np.float32)
-        body_len = len(ofdm_body)
-    else:
-        # CP2 2x1 Alamouti STBC: simultaneous L & R orthogonal training (4 syms), 2 Alamouti ctl syms,
-        # and n_data_syms/2 Alamouti STBC data pairs with per-pair 8-mask Walsh SLM!
-        chunks_l: list[np.ndarray] = []
-        chunks_r: list[np.ndarray] = []
-        for m in range(2):
-            # Keep training pairs 100% exact (no ICF) for unbiased (H_L, H_R) & Bussgang SINR!
-            a_m = TRAIN_AL_A[m]
-            b_m = TRAIN_AL_B[m]
-            chunks_l.append(_ofdm_tx_sym_v5(a_m, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_r.append(_ofdm_tx_sym_v5(b_m, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_l.append(_ofdm_tx_sym_v5(-np.conj(b_m), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_r.append(_ofdm_tx_sym_v5(np.conj(a_m), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-        # 2 Alamouti STBC control symbols (same 48-bit control payload -> full 2x1 spatial diversity!)
-        ctl_qam = _qam_mod(ctl_bits, 2)
-        f_c1 = np.zeros(len(BINS_V5), dtype=np.complex128)
-        f_c2 = np.zeros(len(BINS_V5), dtype=np.complex128)
-        f_c1[PILOT_LOC_V5] = _pilot_vec_v5(0)
-        f_c2[PILOT_LOC_V5] = _pilot_vec_v5(1)
-        f_c1[DATA_LOC_V5] = ctl_qam
-        f_c2[DATA_LOC_V5] = ctl_qam
-        if slm:
-            f_c1 = _apply_bandlimited_icf(f_c1, n_fft, clip_db=9.5, n_iter=3)
-            f_c2 = _apply_bandlimited_icf(f_c2, n_fft, clip_db=9.5, n_iter=3)
-        chunks_l.append(_ofdm_tx_sym_v5(f_c1, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-        chunks_r.append(_ofdm_tx_sym_v5(f_c2, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-        chunks_l.append(_ofdm_tx_sym_v5(-np.conj(f_c2), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-        chunks_r.append(_ofdm_tx_sym_v5(np.conj(f_c1), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-        # Alamouti STBC data pairs (S1, S2) -> slot 2m: (L=S1, R=S2), slot 2m+1: (L=-S2*, R=S1*)
-        for m in range(n_data_syms // 2):
-            s1_idx = 2 * m
-            s2_idx = 2 * m + 1
-            f1 = np.zeros(len(BINS_V5), dtype=np.complex128)
-            f2 = np.zeros(len(BINS_V5), dtype=np.complex128)
-            f1[PILOT_LOC_V5] = _pilot_vec_v5(2 + s1_idx)
-            f2[PILOT_LOC_V5] = _pilot_vec_v5(2 + s2_idx)
-            f1[DATA_LOC_V5] = _qam_mod(data_bits[s1_idx * bits_per_sym : (s1_idx + 1) * bits_per_sym], mode.bps)
-            f2[DATA_LOC_V5] = _qam_mod(data_bits[s2_idx * bits_per_sym : (s2_idx + 1) * bits_per_sym], mode.bps)
-            if slm:
-                f1, f2, _ = _select_slm_alamouti_pair(f1, f2, n_fft, icf_clip_db=9.5)
-            chunks_l.append(_ofdm_tx_sym_v5(f1, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_r.append(_ofdm_tx_sym_v5(f2, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_l.append(_ofdm_tx_sym_v5(-np.conj(f2), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-            chunks_r.append(_ofdm_tx_sym_v5(np.conj(f1), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-        body_l = _wola_concat(chunks_l, n_fade=n_fade)
-        body_r = _wola_concat(chunks_r, n_fade=n_fade)
-        rms_lr = math.sqrt(0.5 * (float(np.mean(body_l ** 2)) + float(np.mean(body_r ** 2)))) + 1e-12
-        scale = target_rms / rms_lr
-        body_l *= scale
-        body_r *= scale
-        pk_lim = min(0.75, target_rms * 4.5)
-        pk = max(float(np.max(np.abs(body_l))), float(np.max(np.abs(body_r))))
-        if pk > pk_lim:
-            body_l *= pk_lim / pk
-            body_r *= pk_lim / pk
-        dl = _wola_concat(chunks_l[N_TRAIN_AL:], n_fade=n_fade)
-        dr = _wola_concat(chunks_r[N_TRAIN_AL:], n_fade=n_fade)
-        body_papr_db = 20.0 * math.log10(
-            max(float(np.max(np.abs(dl))), float(np.max(np.abs(dr))))
-            / (math.sqrt(0.5 * (float(np.mean(dl ** 2)) + float(np.mean(dr ** 2)))) + 1e-18)
-        )
-        # Wake + chirp on Left tweeter only (avoids two-tweeter destructive comb cancellation on chirp!)
-        pre_l = np.concatenate([lead, wake, gap_w, chirp, gap_c])
-        pre_r = np.zeros_like(pre_l)
-        wav_l = _tx_hpf_v5(np.concatenate([pre_l, body_l, tail]), fs).astype(np.float32)
-        wav_r = _tx_hpf_v5(np.concatenate([pre_r, body_r, tail]), fs).astype(np.float32)
-        wav = np.column_stack([wav_l, wav_r])
-        body_len = len(body_l)
+    wav64 = np.concatenate([lead, wake, gap_w, chirp, gap_c, ofdm_body, tail])
+    wav = _tx_hpf_v5(wav64, fs).astype(np.float32)
+    body_len = len(ofdm_body)
 
     air_s = (len(chirp) + len(gap_c) + body_len) / fs
     pay_s = max(1e-6, (n_data_syms * (n_fft + n_cp)) / fs)
     meta = {
-        "phy": "v5-almt" if alamouti else PHY_VERSION,
-        "spatial": "2x1-alamouti" if alamouti else "siso",
-        "slm": bool(slm),
-        "papr_db": round(body_papr_db, 2),
+        "spec_version": U5_SPEC_VERSION,
+        "phy": PHY_VERSION,
+        "spatial": "siso",
         "mode": mode.name,
+        "mode_id": mode.id,
         "qam": f"{1 << mode.bps}-QAM",
         "rate": mode.rate_label,
+        "cp_mode": cp_mode,
         "cp_ms": round(1000.0 * (n_cp - n_fade) / fs, 2),
+        "codec_id": codec_id,
         "codec": sm.CODEC_NAMES.get(codec_id, str(codec_id)),
         "band_khz": f"{BIN_LO_V5 * DF_V5 / 1000:.2f}-{BIN_HI_V5 * DF_V5 / 1000:.2f}",
+        "rms_dbfs": round(float(rms_dbfs), 2),
+        "papr_db": round(body_papr_db, 2),
         "raw_bytes": len(raw),
         "body_bytes": len(body),
         "rs_blocks": n_blks,
         "rs_bytes": len(rs_interleaved),
         "data_syms": n_data_syms,
+        "n_samples": len(wav),
         "air_s": round(air_s, 3),
         "net_wire_kbps": round((len(body) * 8.0) / (air_s * 1000.0), 2),
         "wire_kbps": round((len(body) * 8.0) / (pay_s * 1000.0), 2),
         "eff_kbps": round((len(raw) * 8.0) / (air_s * 1000.0), 2),
         "sha256": hashlib.sha256(raw).hexdigest()[:12],
     }
+    if debug_trace is not None:
+        debug_trace.update({
+            "hdr_hex": hdr.hex(),
+            "body_hex": body.hex(),
+            "stream_hex": stream.hex(),
+            "rs_interleaved_hex": rs_interleaved.hex(),
+            "ctl_bits_hex": np.packbits(ctl_bits).tobytes().hex(),
+            "data_bits_len": int(len(data_bits)),
+            "data_bits_sha256": hashlib.sha256(np.packbits(data_bits).tobytes()).hexdigest(),
+            "raw_sha256": hashlib.sha256(raw).hexdigest(),
+        })
     return wav, meta
 
 
@@ -955,6 +864,7 @@ def encode_ultra_v4(
     mode_name: str = DEFAULT_ULTRA_MODE,
     fs: int = 48000,
     rms_dbfs: float = -24.0,
+    codec: str = "auto",
 ) -> tuple[np.ndarray, dict]:
     """Encode UTF-8 text into a legacy v4-bicm 19.03-21.47 kHz Soft-BICM ultrasonic OFDM burst."""
     if mode_name not in ULTRA_MODES:
@@ -970,7 +880,7 @@ def encode_ultra_v4(
     if len(raw) > MAX_CLIP_BYTES:
         raise ValueError(f"Payload ({len(raw):,} B) exceeds {MAX_CLIP_BYTES:,} B limit.")
 
-    codec_id, body = sm.compress_payload(raw, prefer_zstd=True)
+    codec_id, body = _compress_ultra_payload(raw, codec=codec)
     crc = zlib.crc32(raw) & 0xFFFFFFFF
     # Frame header (14B): magic 'U4' + mode_id(1) + codec_id(1) + raw_len(3) + body_len(3) + crc32(4)
     hdr = (
@@ -1061,20 +971,83 @@ def encode_ultra_v4(
 
 def encode_ultra(
     text: str,
-    mode_name: str = DEFAULT_ULTRA_MODE,
+    mode_name: str | None = None,
     fs: int = 48000,
-    rms_dbfs: float = -24.0,
+    rms_dbfs: float | None = None,
     phy: str = "v5",
     reverb: bool = False,
-    alamouti: bool = False,
-    slm: bool = True,
+    profile: str | None = None,
+    codec: str = "auto",
+    debug_trace: dict | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Encode UTF-8 text into a silent ultrasonic burst (defaults to v5-ofdm + SLM; supports Alamouti STBC & legacy v4)."""
+    """Encode UTF-8 text into a silent ultrasonic SISO burst (defaults to frozen U5 v5-ofdm 'safe' profile)."""
+    resolved_mode, resolved_rms, resolved_prof = resolve_ultra_profile(profile, mode_name, rms_dbfs)
     if phy == "v4":
-        return encode_ultra_v4(text, mode_name=mode_name, fs=fs, rms_dbfs=rms_dbfs)
-    return encode_ultra_v5(
-        text, mode_name=mode_name, fs=fs, rms_dbfs=rms_dbfs, reverb=reverb, alamouti=alamouti, slm=slm
+        wav, meta = encode_ultra_v4(text, mode_name=resolved_mode, fs=fs, rms_dbfs=resolved_rms, codec=codec)
+    else:
+        wav, meta = encode_ultra_v5(
+            text,
+            mode_name=resolved_mode,
+            fs=fs,
+            rms_dbfs=resolved_rms,
+            reverb=reverb,
+            codec=codec,
+            debug_trace=debug_trace,
+        )
+    meta["profile"] = resolved_prof
+    return wav, meta
+
+
+def encode_ultra_plan(
+    text: str,
+    *,
+    profile: str | None = None,
+    mode_name: str | None = None,
+    rms_dbfs: float | None = None,
+    fs: int = 48000,
+    phy: str = "v5",
+    reverb: bool = False,
+    codec: str = "auto",
+    repeat: int = 1,
+    fallback: bool = False,
+) -> list[tuple[np.ndarray, dict]]:
+    """Build a transmission burst plan supporting --repeat N and --fallback (qpsk-1/2 backup burst)."""
+    n_rep = max(1, int(repeat))
+    wav_pri, meta_pri = encode_ultra(
+        text,
+        mode_name=mode_name,
+        fs=fs,
+        rms_dbfs=rms_dbfs,
+        phy=phy,
+        reverb=reverb,
+        profile=profile,
+        codec=codec,
     )
+    bursts: list[tuple[np.ndarray, dict]] = []
+    for i in range(n_rep):
+        m = dict(meta_pri)
+        m["burst_role"] = "primary" if i == 0 else f"repeat-{i + 1}"
+        bursts.append((wav_pri, m))
+    if fallback:
+        fb_mode = ULTRA_PROFILES["robust"]["mode"]
+        if meta_pri["mode"] == fb_mode:
+            m_fb = dict(meta_pri)
+            m_fb["burst_role"] = "fallback-robust"
+            bursts.append((wav_pri, m_fb))
+        else:
+            wav_fb, meta_fb = encode_ultra(
+                text,
+                mode_name=fb_mode,
+                fs=fs,
+                rms_dbfs=rms_dbfs,
+                phy=phy,
+                reverb=reverb,
+                profile="robust",
+                codec=codec,
+            )
+            meta_fb["burst_role"] = "fallback-robust"
+            bursts.append((wav_fb, meta_fb))
+    return bursts
 
 
 def _find_ultra_chirp(rx_bp: np.ndarray, chirp_ref: np.ndarray, chirp_analytic: np.ndarray, chirp_norm: float) -> tuple[int, float, float]:
@@ -1630,9 +1603,7 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
     kalman_omega_log: list[float] = []
     dd_used_count = 0
 
-    def eq_symbol_v5(
-        sym_pos: int, sym_idx: int, bps_for_dd: int = 0, slm_enabled: bool = False
-    ) -> tuple[np.ndarray, np.ndarray, float]:
+    def eq_symbol_v5(sym_pos: int, sym_idx: int, bps_for_dd: int = 0) -> tuple[np.ndarray, np.ndarray, float]:
         nonlocal h_cur, amp_cur, x_kf, p_kf, dd_used_count
         s0 = work_start + sym_pos * sym_len + n_cp
         spec = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
@@ -1647,23 +1618,15 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         spec_pred = spec * np.exp(-1j * phi_pred * freq_ratio)
         eq_pred = (spec_pred / max(amp_cur, 0.25)) / (h_cur + 1e-18)
 
-        # Stage 1: 35-pilot (PILOT_STEP=8) Walsh 8-mask SLM detection + SNR-weighted CPE/SRO + gain innovation
+        # Stage 1: 35-pilot (PILOT_STEP=8) SNR-weighted CPE/SRO + gain innovation
         p_obs = eq_pred[PILOT_LOC_V5]
-        p_ref_base = _pilot_vec_v5(sym_idx)
+        p_ref = _pilot_vec_v5(sym_idx)
         w_all = np.abs(h_cur[PILOT_LOC_V5]) ** 2
         w_med = float(np.median(w_all)) + 1e-18
         good = w_all >= (0.08 * w_med)
         if int(np.sum(good)) < 4:
             good = np.ones(len(w_all), dtype=bool)
         w_p = w_all[good]
-        u_slm = 0
-        if slm_enabled and sym_idx >= 1:
-            base_corr = w_p * p_obs[good] * np.conj(p_ref_base[good])
-            scores = np.abs(np.sum(base_corr[None, :] * SLM_WALSH_PIL[:, good], axis=1))
-            u_slm = int(np.argmax(scores))
-        p_ref = p_ref_base * SLM_WALSH_PIL[u_slm]
-        data_mask = SLM_DATA_MASKS[u_slm]
-        data_unmask = np.conj(data_mask)
 
         r_p = p_obs[good] * np.conj(p_ref[good])
         z_p = complex(np.sum(w_p * r_p))
@@ -1686,12 +1649,11 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         if dd_active:
             hb = bps_for_dd // 2
             tbl, _, _ = _gray_pam_info(hb)
-            d_eq_p = eq_p[DATA_LOC_V5] * data_unmask
+            d_eq_p = eq_p[DATA_LOC_V5]
             i_b = np.argmin((d_eq_p.real[:, None] - tbl[None, :]) ** 2, axis=1)
             q_b = np.argmin((d_eq_p.imag[:, None] - tbl[None, :]) ** 2, axis=1)
-            x_hat_clean = tbl[i_b] + 1j * tbl[q_b]
-            x_hat_tx = x_hat_clean * data_mask
-            err2_d = np.abs(d_eq_p - x_hat_clean) ** 2
+            x_hat_tx = tbl[i_b] + 1j * tbl[q_b]
+            err2_d = np.abs(d_eq_p - x_hat_tx) ** 2
             var_g = max(p_evm, 1e-4)
             conf_data = np.exp(-err2_d / (2.0 * var_g))
             w_d = (np.abs(h_cur[DATA_LOC_V5]) ** 2) * (0.55 * conf_data)
@@ -1756,27 +1718,29 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         n_eq_train = base_noise_bin[DATA_LOC_V5] / (h2_data + 1e-18)
         n_eq_reverb = max(p_evm_f, 1e-4) * (0.35 + 0.65 * (h2_med / (h2_data + 0.02 * h2_med)))
         snr_eff = 1.0 / (n_eq_train + n_eq_reverb + 1e-6)
-        return eq_final[DATA_LOC_V5] * data_unmask, snr_eff, p_evm_f
+        return eq_final[DATA_LOC_V5], snr_eff, p_evm_f
 
-    ctl_eq, ctl_snr, ctl_pevm = eq_symbol_v5(N_TRAIN_V5, 0, bps_for_dd=0, slm_enabled=False)
+    ctl_eq, ctl_snr, ctl_pevm = eq_symbol_v5(N_TRAIN_V5, 0, bps_for_dd=0)
     ctl_llr, _ = _qam_soft_llr(ctl_eq, 2, ctl_snr)
     ctl = _decode_ctl_v5_llrs(ctl_llr)
-    if ctl["cp_mode"] != cp_mode or ctl["spatial_mode"] != 0:
-        raise ValueError(f"v5 SISO header mismatch: cp={ctl['cp_mode']} sp={ctl['spatial_mode']}")
+    if ctl["cp_mode"] != cp_mode:
+        raise ValueError(f"v5 CP mode mismatch: expected {cp_mode}, got {ctl['cp_mode']}")
+    if ctl["spatial_mode"] != 0 or ctl["slm_idx"] != 0 or ctl["fec_mode"] != 0:
+        raise ValueError(
+            f"Unsupported U5 reserved flags (spatial={ctl['spatial_mode']} slm={ctl['slm_idx']} fec={ctl['fec_mode']}); "
+            f"frozen {U5_SPEC_VERSION} requires SISO (0,0,0)"
+        )
     mode: UltraMode = ctl["mode"]
     info_len: int = ctl["info_len"]
-    slm_enabled = ctl["slm_idx"] == 1
     n_blks = len(_rs_shortened_block_plan(info_len, RS_NSYM))
     total_rs_bytes = info_len + n_blks * RS_NSYM
-    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=False)
+    lay = _bicm_layout_v5(total_rs_bytes, mode)
     n_data_syms = lay["n_data_syms"]
     total_end_in_rx = ofdm_start + int(
         math.ceil(((N_TRAIN_V5 + 1 + n_data_syms) * sym_len + n_fade) * (1.0 + abs(est_sco) + 2e-4))
     )
     return {
         "phy": PHY_VERSION,
-        "spatial_mode": 0,
-        "slm_enabled": slm_enabled,
         "mode": mode,
         "cp_mode": cp_mode,
         "cp_ms": round(clean_cp_ms, 2),
@@ -1804,341 +1768,13 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
     }
 
 
-def _decode_control_and_channel_v5_alamouti(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_mode: int = 0) -> dict:
-    """CP2 2x1 Alamouti STBC lock:
-      1. Pre-FFT Kaiser-sinc SRO resampling from 2 orthogonal Alamouti training pairs BEFORE STBC combining!
-      2. Joint first-arrival CIR alignment across |cir_L|^2 + |cir_R|^2
-      3. Unbiased Bussgang (H_L, H_R) + causal DPSS projection (<=10 ms) + combined Alamouti SINR
-      4. Per-symbol coupled 2-state Kalman BEFORE Alamouti combining + 8-mask Walsh SLM + slow DD-CE (alpha=0.08)
-    """
-    n_fft, n_cp, n_fade, _ = _phy_dims_v5(fs, cp_mode=cp_mode)
-    sym_len = n_fft + n_cp
-    clean_cp_ms = 1000.0 * (n_cp - n_fade) / float(fs)
-    ce_win_ms = min(10.0, clean_cp_ms + 0.5) if cp_mode == 0 else (clean_cp_ms + 0.5)
-    n_chirp = int(round(fs * CHIRP_DUR))
-    ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP_V5))
-    if ofdm_start + (N_TRAIN_AL + 2) * sym_len + n_fade > len(rx_hpf):
-        raise ValueError("need_more_samples_for_v5_alamouti_control")
-
-    # 1. Pre-FFT SRO across the 2 orthogonal Alamouti training pairs (2-sym spacing -> +/-131 ppm unambiguous!)
-    #    Iterate once after per-slot phase derotation to cancel (1 - e^{j*theta}) intra-pair crosstalk -> <0.05 ppm!
-    y_tr0 = np.zeros((N_TRAIN_AL, len(BINS_V5)), dtype=np.complex128)
-    for t_i in range(N_TRAIN_AL):
-        s0 = ofdm_start + t_i * sym_len + n_cp
-        y_tr0[t_i] = np.fft.rfft(rx_hpf[s0 : s0 + n_fft])[BINS_V5]
-    cfo_init = 0.0
-    k_eff = float(np.mean(BINS_V5))
-    for _ in range(2):
-        y_rot = y_tr0 * np.exp(-1j * cfo_init * (np.arange(N_TRAIN_AL)[:, None] * (BINS_V5[None, :] / k_eff)))
-        hl0 = 0.5 * (np.conj(TRAIN_AL_A[0]) * y_rot[0] - TRAIN_AL_B[0] * y_rot[1])
-        hr0 = 0.5 * (np.conj(TRAIN_AL_B[0]) * y_rot[0] + TRAIN_AL_A[0] * y_rot[1])
-        hl1 = 0.5 * (np.conj(TRAIN_AL_A[1]) * y_rot[2] - TRAIN_AL_B[1] * y_rot[3])
-        hr1 = 0.5 * (np.conj(TRAIN_AL_B[1]) * y_rot[2] + TRAIN_AL_A[1] * y_rot[3])
-        w_tr = np.abs(hl0) * np.abs(hl1) + np.abs(hr0) * np.abs(hr1)
-        k_eff = float(np.sum(w_tr * BINS_V5) / (float(np.sum(w_tr)) + 1e-18))
-        cfo_init += 0.5 * float(np.angle(np.vdot(hl0, hl1) + np.vdot(hr0, hr1)))
-    est_sco = cfo_init / (2.0 * math.pi * k_eff * (sym_len / float(n_fft)))
-    est_ppm = est_sco * 1e6
-    if 0.15 < abs(est_ppm) < 130.0:
-        seg_len = len(rx_hpf) - ofdm_start
-        t_corr = np.arange(seg_len, dtype=np.float64) / (1.0 + est_sco)
-        t_corr = t_corr[t_corr < seg_len - 1.0]
-        rx_work = _sinc_resample(rx_hpf[ofdm_start:], t_corr)
-        work_start = 0
-    else:
-        rx_work = rx_hpf
-        work_start = ofdm_start
-        est_sco = 0.0
-        est_ppm = 0.0
-
-    # Pre-build the 4x280 training TX matrices (L and R)
-    xl_tr = np.vstack([TRAIN_AL_A[0], -np.conj(TRAIN_AL_B[0]), TRAIN_AL_A[1], -np.conj(TRAIN_AL_B[1])])
-    xr_tr = np.vstack([TRAIN_AL_B[0], np.conj(TRAIN_AL_A[0]), TRAIN_AL_B[1], np.conj(TRAIN_AL_A[1])])
-
-    def _extract_al_train(ws: int) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-        yt = np.zeros((N_TRAIN_AL, len(BINS_V5)), dtype=np.complex128)
-        for ti in range(N_TRAIN_AL):
-            s0 = ws + ti * sym_len + n_cp
-            if s0 < 0 or s0 + n_fft > len(rx_work):
-                raise ValueError("v5_al_train_oob")
-            yt[ti] = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
-        # Estimate tiny residual cfo_r across pair 0 -> pair 1
-        pa_l = 0.5 * (np.conj(TRAIN_AL_A[0]) * yt[0] - TRAIN_AL_B[0] * yt[1])
-        pa_r = 0.5 * (np.conj(TRAIN_AL_B[0]) * yt[0] + TRAIN_AL_A[0] * yt[1])
-        pb_l = 0.5 * (np.conj(TRAIN_AL_A[1]) * yt[2] - TRAIN_AL_B[1] * yt[3])
-        pb_r = 0.5 * (np.conj(TRAIN_AL_B[1]) * yt[2] + TRAIN_AL_A[1] * yt[3])
-        cfo_r = 0.5 * float(np.angle(np.vdot(pa_l, pb_l) + np.vdot(pa_r, pb_r)))
-        # Align all 4 symbols to end of training (ti = 3) before exact orthogonal separation
-        for ti in range(N_TRAIN_AL):
-            yt[ti] *= np.exp(-1j * cfo_r * (ti - (N_TRAIN_AL - 1)))
-        hl_a = 0.5 * (np.conj(TRAIN_AL_A[0]) * yt[0] - TRAIN_AL_B[0] * yt[1])
-        hr_a = 0.5 * (np.conj(TRAIN_AL_B[0]) * yt[0] + TRAIN_AL_A[0] * yt[1])
-        hl_b = 0.5 * (np.conj(TRAIN_AL_A[1]) * yt[2] - TRAIN_AL_B[1] * yt[3])
-        hr_b = 0.5 * (np.conj(TRAIN_AL_B[1]) * yt[2] + TRAIN_AL_A[1] * yt[3])
-        return yt, cfo_r, 0.5 * (hl_a + hl_b), 0.5 * (hr_a + hr_b)
-
-    # 2. Joint First-Arrival CIR Alignment across BOTH tweeters (|cir_L|^2 + |cir_R|^2)
-    _, _, hl_c, hr_c = _extract_al_train(work_start)
-    n_b = len(BINS_V5)
-    pwr_c = np.abs(np.fft.ifft(hl_c)) ** 2 + np.abs(np.fft.ifft(hr_c)) ** 2
-    pk_tap = int(np.argmax(pwr_c))
-    pk_signed = pk_tap if pk_tap < (n_b // 2) else (pk_tap - n_b)
-    max_back = max(1, int(round(3.5 / (1000.0 / (n_b * DF_V5)))))
-    first_signed = pk_signed
-    pk_val = float(pwr_c[pk_tap])
-    for off_b in range(1, max_back + 1):
-        cand_s = pk_signed - off_b
-        if float(pwr_c[cand_s % n_b]) >= 0.25 * pk_val:
-            first_signed = cand_s
-    lead_samp = int(round(fs * 0.00050))
-    dt_samp = int(round(first_signed * (n_fft / float(n_b)))) - lead_samp
-    max_shift = (n_cp - n_fade) // 2
-    dt_samp = max(-max_shift, min(max_shift, dt_samp))
-    if work_start + dt_samp >= 0 and (work_start + dt_samp + (N_TRAIN_AL + 2) * sym_len) <= len(rx_work):
-        work_start += dt_samp
-
-    # 3. Final aligned unbiased Bussgang (H_L, H_R) + causal DPSS denoising + combined Alamouti SINR
-    y_tr, cfo_res0, hl_raw, hr_raw = _extract_al_train(work_start)
-    resid_tr = y_tr - (hl_raw[None, :] * xl_tr + hr_raw[None, :] * xr_tr)
-    # 4 complex observations - 2 complex unknowns (H_L, H_R) = exact 2 complex DOFs!
-    tr_noise_raw = (np.sum(np.abs(resid_tr) ** 2, axis=0) / 2.0) + 1e-18
-    tr_noise_med = signal.medfilt(tr_noise_raw, kernel_size=9)
-    tr_noise = 0.45 * tr_noise_raw + 0.55 * tr_noise_med
-    hl_est, _ = _delay_domain_denoise(hl_raw, cp_ms=ce_win_ms, df=DF_V5)
-    hr_est, _ = _delay_domain_denoise(hr_raw, cp_ms=ce_win_ms, df=DF_V5)
-    g_est = np.abs(hl_est) ** 2 + np.abs(hr_est) ** 2 + 1e-18
-    bin_snr_lin = g_est / (tr_noise + 1e-18)
-    bin_snr_db = 10.0 * np.log10(bin_snr_lin)
-    base_noise_bin = np.maximum(tr_noise, float(np.median(tr_noise)) * 0.1 + 1e-18)
-
-    # 4. Per-Symbol Coupled 2-State Kalman BEFORE Alamouti Combining + 8-Mask Walsh SLM + Slow DPSS DD-CE
-    freq_ratio = BINS_V5.astype(np.float64) / k_eff
-    x_kf = np.array([0.0, cfo_res0], dtype=np.float64)
-    p_kf = np.array([[1.5e-3, 0.0], [0.0, 1.5e-3]], dtype=np.float64)
-    q_kf = np.array([[1.0e-4, 0.0], [0.0, 1.0e-5]], dtype=np.float64)
-    hl_cur = hl_est.copy()
-    hr_cur = hr_est.copy()
-    amp_cur = 1.0
-    kalman_omega_log: list[float] = []
-    dd_used_count = 0
-
-    def _kf_predict() -> tuple[float, float, float, float, float]:
-        phi_p = float(x_kf[0] + x_kf[1])
-        om_p = float(x_kf[1])
-        p00 = p_kf[0, 0] + 2.0 * p_kf[0, 1] + p_kf[1, 1] + q_kf[0, 0]
-        p01 = p_kf[0, 1] + p_kf[1, 1]
-        p11 = p_kf[1, 1] + q_kf[1, 1]
-        return phi_p, om_p, p00, p01, p11
-
-    def _kf_commit(phi_p: float, om_p: float, p00: float, p01: float, p11: float, dphi: float, r_m: float, log_it: bool) -> float:
-        nonlocal x_kf, p_kf
-        s_inn = p00 + r_m
-        k0 = p00 / s_inn
-        k1 = p01 / s_inn
-        phi_u = phi_p + k0 * dphi
-        om_u = om_p + k1 * dphi
-        x_kf = np.array([phi_u, om_u], dtype=np.float64)
-        p_kf = np.array(
-            [
-                [(1.0 - k0) * p00, (1.0 - k0) * p01],
-                [p01 - k1 * p00, max(1e-9, p11 - k1 * p01)],
-            ],
-            dtype=np.float64,
-        )
-        if log_it:
-            kalman_omega_log.append(om_u)
-        return phi_u
-
-    def eq_pair_alamouti(
-        pair_sym_pos: int, p_idx1: int, p_idx2: int, bps_for_dd: int = 0, slm_enabled: bool = False
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        nonlocal hl_cur, hr_cur, amp_cur, dd_used_count
-        s0 = work_start + pair_sym_pos * sym_len + n_cp
-        s1 = work_start + (pair_sym_pos + 1) * sym_len + n_cp
-        spec0 = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
-        spec1 = np.fft.rfft(rx_work[s1 : s1 + n_fft])[BINS_V5]
-
-        p1_base = _pilot_vec_v5(p_idx1)
-        p2_base = _pilot_vec_v5(p_idx2)
-        hl_p = hl_cur[PILOT_LOC_V5]
-        hr_p = hr_cur[PILOT_LOC_V5]
-        y0_hat_base = hl_p * p1_base + hr_p * p2_base
-        y1_hat_base = -hl_p * np.conj(p2_base) + hr_p * np.conj(p1_base)
-
-        # Pre-derotate both slots with current Kalman velocity to detect Walsh SLM mask across all 70 pilots!
-        phi_p0, om_p0, p00_0, p01_0, p11_0 = _kf_predict()
-        phi_p1_est = phi_p0 + om_p0
-        y0_pre = (spec0 * np.exp(-1j * phi_p0 * freq_ratio)) / max(amp_cur, 0.25)
-        y1_pre = (spec1 * np.exp(-1j * phi_p1_est * freq_ratio)) / max(amp_cur, 0.25)
-
-        u_slm = 0
-        if slm_enabled and bps_for_dd > 0:
-            c0 = y0_pre[PILOT_LOC_V5] * np.conj(y0_hat_base)
-            c1 = y1_pre[PILOT_LOC_V5] * np.conj(y1_hat_base)
-            scores = np.abs(np.sum(c0[None, :] * SLM_WALSH_PIL, axis=1)) + np.abs(np.sum(c1[None, :] * SLM_WALSH_PIL, axis=1))
-            u_slm = int(np.argmax(scores))
-
-        w_walsh = SLM_WALSH_PIL[u_slm]
-        p1_ref = p1_base * w_walsh
-        p2_ref = p2_base * w_walsh
-        y0_hat_p = y0_hat_base * w_walsh
-        y1_hat_p = y1_hat_base * w_walsh
-        data_mask = SLM_DATA_MASKS[u_slm]
-        data_unmask = np.conj(data_mask)
-
-        # Slot 0: measure pilot phase & gain directly on Y_0 BEFORE Alamouti combining!
-        den0 = float(np.sum(np.abs(y0_hat_p) ** 2)) + 1e-18
-        z0 = complex(np.sum(y0_pre[PILOT_LOC_V5] * np.conj(y0_hat_p)))
-        dphi0 = math.atan2(z0.imag, z0.real)
-        amp_rel0 = min(max(abs(z0) / den0, 0.70), 1.45)
-        y0_p_aligned = y0_pre[PILOT_LOC_V5] * np.exp(-1j * dphi0 * freq_ratio[PILOT_LOC_V5]) / amp_rel0
-        p_evm0 = float(np.sum(np.abs(y0_p_aligned - y0_hat_p) ** 2) / den0)
-        r_m0 = max(p_evm0 / (2.0 * N_PILOTS_V5), 1e-5)
-        phi0_u = _kf_commit(phi_p0, om_p0, p00_0, p01_0, p11_0, dphi0, r_m0, log_it=(bps_for_dd > 0))
-        amp_cur = min(max(0.85 * amp_cur + 0.15 * (amp_cur * amp_rel0), 0.35), 2.8)
-        y0_clean = (spec0 * np.exp(-1j * phi0_u * freq_ratio)) / amp_cur
-
-        # Slot 1: predict from updated Slot 0 Kalman state -> measure directly on Y_1 BEFORE combining!
-        phi_p1, om_p1, p00_1, p01_1, p11_1 = _kf_predict()
-        y1_pre2 = (spec1 * np.exp(-1j * phi_p1 * freq_ratio)) / max(amp_cur, 0.25)
-        den1 = float(np.sum(np.abs(y1_hat_p) ** 2)) + 1e-18
-        z1 = complex(np.sum(y1_pre2[PILOT_LOC_V5] * np.conj(y1_hat_p)))
-        dphi1 = math.atan2(z1.imag, z1.real)
-        amp_rel1 = min(max(abs(z1) / den1, 0.70), 1.45)
-        y1_p_aligned = y1_pre2[PILOT_LOC_V5] * np.exp(-1j * dphi1 * freq_ratio[PILOT_LOC_V5]) / amp_rel1
-        p_evm1 = float(np.sum(np.abs(y1_p_aligned - y1_hat_p) ** 2) / den1)
-        r_m1 = max(p_evm1 / (2.0 * N_PILOTS_V5), 1e-5)
-        phi1_u = _kf_commit(phi_p1, om_p1, p00_1, p01_1, p11_1, dphi1, r_m1, log_it=(bps_for_dd > 0))
-        amp_cur = min(max(0.85 * amp_cur + 0.15 * (amp_cur * amp_rel1), 0.35), 2.8)
-        y1_clean = (spec1 * np.exp(-1j * phi1_u * freq_ratio)) / amp_cur
-
-        # Exact 2x1 Alamouti STBC combiner on clean individually-derotated (Y_0, Y_1)
-        g_cur = np.abs(hl_cur) ** 2 + np.abs(hr_cur) ** 2 + 1e-18
-        x1_eq = (np.conj(hl_cur) * y0_clean + hr_cur * np.conj(y1_clean)) / g_cur
-        x2_eq = (np.conj(hr_cur) * y0_clean - hl_cur * np.conj(y1_clean)) / g_cur
-        # Pilot EVM after Alamouti combining
-        w_al = g_cur[PILOT_LOC_V5]
-        p_evm = float(
-            0.5 * np.sum(w_al * (np.abs(x1_eq[PILOT_LOC_V5] - p1_ref) ** 2 + np.abs(x2_eq[PILOT_LOC_V5] - p2_ref) ** 2))
-            / (float(np.sum(w_al)) + 1e-18)
-        )
-
-        s1_out = x1_eq[DATA_LOC_V5] * data_unmask
-        s2_out = x2_eq[DATA_LOC_V5] * data_unmask
-
-        # Confidence-gated 280-bin DD refinement + slow (alpha=0.08) DPSS-projected (H_L, H_R) channel update!
-        dd_gate = {2: 0.16, 4: 0.065, 6: 0.024, 8: 0.011}.get(bps_for_dd, 0.0)
-        if bps_for_dd > 0 and p_evm < dd_gate:
-            hb = bps_for_dd // 2
-            tbl, _, _ = _gray_pam_info(hb)
-            x1_c = tbl[np.argmin((s1_out.real[:, None] - tbl[None, :]) ** 2, axis=1)] + 1j * tbl[np.argmin((s1_out.imag[:, None] - tbl[None, :]) ** 2, axis=1)]
-            x2_c = tbl[np.argmin((s2_out.real[:, None] - tbl[None, :]) ** 2, axis=1)] + 1j * tbl[np.argmin((s2_out.imag[:, None] - tbl[None, :]) ** 2, axis=1)]
-            var_g = max(p_evm, 1e-4)
-            conf = np.exp(-0.5 * (np.abs(s1_out - x1_c) ** 2 + np.abs(s2_out - x2_c) ** 2) / (2.0 * var_g))
-            x1_full = np.empty(len(BINS_V5), dtype=np.complex128)
-            x2_full = np.empty(len(BINS_V5), dtype=np.complex128)
-            x1_full[PILOT_LOC_V5] = p1_ref
-            x2_full[PILOT_LOC_V5] = p2_ref
-            x1_full[DATA_LOC_V5] = x1_c * data_mask
-            x2_full[DATA_LOC_V5] = x2_c * data_mask
-            # Refine per-slot phase using all 280 bins
-            y0_h280 = hl_cur * x1_full + hr_cur * x2_full
-            y1_h280 = -hl_cur * np.conj(x2_full) + hr_cur * np.conj(x1_full)
-            w280 = np.ones(len(BINS_V5), dtype=np.float64)
-            w280[DATA_LOC_V5] = 0.55 * conf
-            dd0 = math.atan2(
-                complex(np.sum(w280 * y0_clean * np.conj(y0_h280))).imag,
-                complex(np.sum(w280 * y0_clean * np.conj(y0_h280))).real,
-            )
-            dd1 = math.atan2(
-                complex(np.sum(w280 * y1_clean * np.conj(y1_h280))).imag,
-                complex(np.sum(w280 * y1_clean * np.conj(y1_h280))).real,
-            )
-            if abs(dd0) < 0.25 and abs(dd1) < 0.25:
-                y0_clean = y0_clean * np.exp(-1j * dd0 * freq_ratio)
-                y1_clean = y1_clean * np.exp(-1j * dd1 * freq_ratio)
-                x1_eq = (np.conj(hl_cur) * y0_clean + hr_cur * np.conj(y1_clean)) / g_cur
-                x2_eq = (np.conj(hr_cur) * y0_clean - hl_cur * np.conj(y1_clean)) / g_cur
-                s1_out = x1_eq[DATA_LOC_V5] * data_unmask
-                s2_out = x2_eq[DATA_LOC_V5] * data_unmask
-                p_evm = float(
-                    0.5 * np.sum(w_al * (np.abs(x1_eq[PILOT_LOC_V5] - p1_ref) ** 2 + np.abs(x2_eq[PILOT_LOC_V5] - p2_ref) ** 2))
-                    / (float(np.sum(w_al)) + 1e-18)
-                )
-            # Slow (alpha=0.08) orthogonal 2x2 Alamouti (H_L, H_R) DD-CE update projected onto causal DPSS!
-            den_x = np.abs(x1_full) ** 2 + np.abs(x2_full) ** 2 + 1e-12
-            hl_obs = (np.conj(x1_full) * y0_clean - x2_full * y1_clean) / den_x
-            hr_obs = (np.conj(x2_full) * y0_clean + x1_full * y1_clean) / den_x
-            dhl = _delay_domain_smooth_delta(w280 * (hl_obs - hl_cur), cp_ms=ce_win_ms, df=DF_V5)
-            dhr = _delay_domain_smooth_delta(w280 * (hr_obs - hr_cur), cp_ms=ce_win_ms, df=DF_V5)
-            hl_cur = hl_cur + 0.08 * dhl
-            hr_cur = hr_cur + 0.08 * dhr
-            dd_used_count += 2
-
-        g_data = np.abs(hl_cur[DATA_LOC_V5]) ** 2 + np.abs(hr_cur[DATA_LOC_V5]) ** 2
-        g_med = float(np.median(g_data)) + 1e-18
-        n_eq_train = base_noise_bin[DATA_LOC_V5] / (g_data + 1e-18)
-        n_eq_reverb = max(p_evm, 1e-4) * (0.35 + 0.65 * (g_med / (g_data + 0.02 * g_med)))
-        snr_eff = 1.0 / (n_eq_train + n_eq_reverb + 1e-6)
-        return s1_out, s2_out, snr_eff, p_evm
-
-    # Decode 2 Alamouti STBC control symbols (average both diversity-combined copies for +3 dB!)
-    c1_eq, c2_eq, ctl_snr, ctl_pevm = eq_pair_alamouti(N_TRAIN_AL, 0, 1, bps_for_dd=0, slm_enabled=False)
-    ctl_avg = 0.5 * (c1_eq + c2_eq)
-    ctl_llr, _ = _qam_soft_llr(ctl_avg, 2, ctl_snr * 2.0)
-    ctl = _decode_ctl_v5_llrs(ctl_llr)
-    if ctl["cp_mode"] != cp_mode or ctl["spatial_mode"] != 1:
-        raise ValueError(f"v5 Alamouti header mismatch: cp={ctl['cp_mode']} sp={ctl['spatial_mode']}")
-    mode: UltraMode = ctl["mode"]
-    info_len: int = ctl["info_len"]
-    slm_enabled = ctl["slm_idx"] == 1
-    n_blks = len(_rs_shortened_block_plan(info_len, RS_NSYM))
-    total_rs_bytes = info_len + n_blks * RS_NSYM
-    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=True)
-    n_data_syms = lay["n_data_syms"]
-    total_end_in_rx = ofdm_start + int(
-        math.ceil(((N_TRAIN_AL + 2 + n_data_syms) * sym_len + n_fade) * (1.0 + abs(est_sco) + 2e-4))
-    )
-    return {
-        "phy": "v5-almt",
-        "spatial_mode": 1,
-        "slm_enabled": slm_enabled,
-        "mode": mode,
-        "cp_mode": cp_mode,
-        "cp_ms": round(clean_cp_ms, 2),
-        "info_len": info_len,
-        "n_blks": n_blks,
-        "total_rs_bytes": total_rs_bytes,
-        "n_data_syms": n_data_syms,
-        "ofdm_start": ofdm_start,
-        "total_end_in_rx": total_end_in_rx,
-        "work_start": work_start,
-        "rx_work": rx_work,
-        "sym_len": sym_len,
-        "n_fft": n_fft,
-        "k_eff": k_eff,
-        "eq_pair": eq_pair_alamouti,
-        "est_ppm": est_ppm,
-        "cir_shift_samp": dt_samp,
-        "bin_snr_lin": bin_snr_lin,
-        "bin_snr_db": bin_snr_db,
-        "h_est": hl_est,
-        "h_est_r": hr_est,
-        "data_h2": g_est[DATA_LOC_V5],
-        "ctl_pevm": ctl_pevm,
-        "kalman_omega_log": kalman_omega_log,
-        "get_dd_used": lambda: dd_used_count,
-    }
-
-
 def decode_ultra_v5(
     rx: np.ndarray,
     fs: int = 48000,
     c_idx_hint: int | None = None,
     cp_mode_hint: int | None = None,
-    spatial_hint: int | None = None,
 ) -> dict:
-    """Decode one silent 18.21-21.49 kHz v5-ofdm burst (auto SISO CP1 + 2x1 Alamouti STBC CP2 + 8-mask SLM)."""
+    """Decode one frozen U5 SISO (18.21-21.49 kHz v5-ofdm) ultrasonic burst."""
     t0 = time.perf_counter()
     rx64 = rx.astype(np.float64)
     chirp_ref = _build_chirp(fs)
@@ -2159,20 +1795,13 @@ def decode_ultra_v5(
 
     ctx = None
     last_exc: Exception | None = None
-    try_sp = (spatial_hint,) if spatial_hint is not None else (0, 1)
     try_cm = (cp_mode_hint,) if cp_mode_hint is not None else (0, 1)
-    for sp in try_sp:
-        for cm in try_cm:
-            try:
-                if sp == 0:
-                    ctx = _decode_control_and_channel_v5(rx_hpf, c_idx, fs, cp_mode=cm)
-                else:
-                    ctx = _decode_control_and_channel_v5_alamouti(rx_hpf, c_idx, fs, cp_mode=cm)
-                break
-            except Exception as exc:
-                last_exc = exc
-        if ctx is not None:
+    for cm in try_cm:
+        try:
+            ctx = _decode_control_and_channel_v5(rx_hpf, c_idx, fs, cp_mode=cm)
             break
+        except Exception as exc:
+            last_exc = exc
     if ctx is None:
         raise ValueError(f"v5 control lock failed: {last_exc}")
 
@@ -2181,37 +1810,19 @@ def decode_ultra_v5(
     info_len: int = ctx["info_len"]
     total_rs_bytes: int = ctx["total_rs_bytes"]
     n_data_syms: int = ctx["n_data_syms"]
-    is_alamouti = ctx["spatial_mode"] == 1
-    slm_enabled = ctx["slm_enabled"]
-    hdr_syms = (N_TRAIN_AL + 2) if is_alamouti else (N_TRAIN_V5 + 1)
-    if ctx["work_start"] + (hdr_syms + n_data_syms) * ctx["sym_len"] > len(ctx["rx_work"]):
+    if ctx["work_start"] + (N_TRAIN_V5 + 1 + n_data_syms) * ctx["sym_len"] > len(ctx["rx_work"]):
         raise ValueError(f"Truncated v5 payload: need {n_data_syms} syms")
 
     all_llrs = []
     data_evms = []
     pilot_evms = []
     w_d = ctx["data_h2"] / (float(np.sum(ctx["data_h2"])) + 1e-18)
-    if not is_alamouti:
-        for s in range(n_data_syms):
-            d_eq, snr_eff, p_evm = ctx["eq_symbol"](
-                N_TRAIN_V5 + 1 + s, s + 1, bps_for_dd=mode.bps, slm_enabled=slm_enabled
-            )
-            llr_s, dec_s = _qam_soft_llr(d_eq, mode.bps, snr_eff)
-            all_llrs.append(llr_s)
-            pilot_evms.append(p_evm)
-            data_evms.append(float(np.sum(w_d * (np.abs(d_eq - dec_s) ** 2))))
-    else:
-        for m in range(n_data_syms // 2):
-            s1_eq, s2_eq, snr_eff, p_evm = ctx["eq_pair"](
-                N_TRAIN_AL + 2 + 2 * m, 2 + 2 * m, 2 + 2 * m + 1, bps_for_dd=mode.bps, slm_enabled=slm_enabled
-            )
-            llr1, dec1 = _qam_soft_llr(s1_eq, mode.bps, snr_eff)
-            llr2, dec2 = _qam_soft_llr(s2_eq, mode.bps, snr_eff)
-            all_llrs.append(llr1)
-            all_llrs.append(llr2)
-            pilot_evms.append(p_evm)
-            data_evms.append(float(np.sum(w_d * (np.abs(s1_eq - dec1) ** 2))))
-            data_evms.append(float(np.sum(w_d * (np.abs(s2_eq - dec2) ** 2))))
+    for s in range(n_data_syms):
+        d_eq, snr_eff, p_evm = ctx["eq_symbol"](N_TRAIN_V5 + 1 + s, s + 1, bps_for_dd=mode.bps)
+        llr_s, dec_s = _qam_soft_llr(d_eq, mode.bps, snr_eff)
+        all_llrs.append(llr_s)
+        pilot_evms.append(p_evm)
+        data_evms.append(float(np.sum(w_d * (np.abs(d_eq - dec_s) ** 2))))
 
     evm_db = 10.0 * math.log10(max(float(np.median(data_evms)), 1e-12))
     pevm_db = 10.0 * math.log10(max(float(np.median(pilot_evms)), 1e-12))
@@ -2230,9 +1841,9 @@ def decode_ultra_v5(
         ppm_resid = 0.0
 
     diag = {
+        "spec_version": U5_SPEC_VERSION,
         "phy": ctx["phy"],
-        "spatial": "2x1-alamouti" if is_alamouti else "siso",
-        "slm": slm_enabled,
+        "spatial": "siso",
         "mode": mode.name,
         "qam": f"{1 << mode.bps}-QAM",
         "rate": mode.rate_label,
@@ -2267,7 +1878,7 @@ def decode_ultra_v5(
     }
 
     rx_llr = np.concatenate(all_llrs)
-    rs_interleaved = _bicm_decode_v5(rx_llr, total_rs_bytes, mode, even_syms=is_alamouti)
+    rs_interleaved = _bicm_decode_v5(rx_llr, total_rs_bytes, mode)
     try:
         stream, total_rs_errs, max_rs_errs = _rs_shortened_decode(rs_interleaved, info_len, nsym=RS_NSYM)
     except Exception as exc:
@@ -2518,7 +2129,6 @@ class UltraStreamListener:
         self.target_samples: int | None = None
         self.locked_phy: str | None = None
         self.locked_cp_mode: int | None = None
-        self.locked_spatial: int | None = None
 
     def feed(self, chunk: np.ndarray) -> list[dict]:
         events: list[dict] = []
@@ -2544,7 +2154,6 @@ class UltraStreamListener:
                     self.target_samples = None
                     self.locked_phy = None
                     self.locked_cp_mode = None
-                    self.locked_spatial = None
                 else:
                     break
             else:
@@ -2553,13 +2162,6 @@ class UltraStreamListener:
                     + len(self.chirp_ref)
                     + int(round(self.fs * CHIRP_GAP_V5))
                     + (N_TRAIN_V5 + 1) * self.sym_len_v5_max
-                    + int(self.fs * 0.04)
-                )
-                min_ctl_almt = (
-                    self.c_idx
-                    + len(self.chirp_ref)
-                    + int(round(self.fs * CHIRP_GAP_V5))
-                    + (N_TRAIN_AL + 2) * self.sym_len_v5_max
                     + int(self.fs * 0.04)
                 )
                 min_ctl_v4 = (
@@ -2576,36 +2178,22 @@ class UltraStreamListener:
                     rx_hpf = signal.sosfilt(_rx_hpf_sos_v5(self.fs), buf64)
                     ctx = None
                     last_errs = []
-                    # Try v5 SISO first (zero latency penalty on SISO!)
                     for cm in (0, 1):
                         try:
                             ctx = _decode_control_and_channel_v5(rx_hpf, self.c_idx, self.fs, cp_mode=cm)
                             self.locked_phy = "v5"
                             self.locked_cp_mode = cm
-                            self.locked_spatial = 0
                             break
                         except Exception as exc:
-                            last_errs.append(f"v5-siso(cp={cm}):{exc}")
-                    # If SISO didn't lock yet, wait until enough samples for Alamouti (6 syms) & v4 (5 syms)
-                    if ctx is None and len(self.buf) < max(min_ctl_almt, min_ctl_v4):
+                            last_errs.append(f"v5(cp={cm}):{exc}")
+                    if ctx is None and len(self.buf) < min_ctl_v4:
                         break
-                    if ctx is None:
-                        for cm in (0, 1):
-                            try:
-                                ctx = _decode_control_and_channel_v5_alamouti(rx_hpf, self.c_idx, self.fs, cp_mode=cm)
-                                self.locked_phy = "v5"
-                                self.locked_cp_mode = cm
-                                self.locked_spatial = 1
-                                break
-                            except Exception as exc:
-                                last_errs.append(f"v5-almt(cp={cm}):{exc}")
                     if ctx is None:
                         bp = signal.sosfiltfilt(self.sos, buf64)
                         try:
                             ctx = _decode_control_and_channel(bp, self.c_idx, self.fs)
                             self.locked_phy = "v4"
                             self.locked_cp_mode = None
-                            self.locked_spatial = 0
                         except Exception as exc:
                             last_errs.append(f"v4:{exc}")
                     if ctx is None:
@@ -2626,8 +2214,7 @@ class UltraStreamListener:
                 pkt = self.buf[: self.target_samples]
                 if self.locked_phy == "v5":
                     res = decode_ultra_v5(
-                        pkt, fs=self.fs, c_idx_hint=self.c_idx,
-                        cp_mode_hint=self.locked_cp_mode, spatial_hint=self.locked_spatial,
+                        pkt, fs=self.fs, c_idx_hint=self.c_idx, cp_mode_hint=self.locked_cp_mode,
                     )
                 else:
                     res = decode_ultra_v4(pkt, fs=self.fs, c_idx_hint=self.c_idx)
@@ -2656,17 +2243,28 @@ def pick_device_sr(name_sub: str, is_input: bool) -> tuple[int, str, int]:
 def play_ultra(wav: np.ndarray, idx: int, fs: int, ch_mode: str = "left") -> None:
     import sounddevice as sd
 
-    if wav.ndim == 2 and wav.shape[1] == 2:
-        pcm = np.ascontiguousarray(wav, dtype=np.float32)
+    zeros = np.zeros_like(wav)
+    if ch_mode == "left":
+        pcm = np.column_stack([wav, zeros]).astype(np.float32)
+    elif ch_mode == "right":
+        pcm = np.column_stack([zeros, wav]).astype(np.float32)
     else:
-        zeros = np.zeros_like(wav)
-        if ch_mode == "left":
-            pcm = np.column_stack([wav, zeros]).astype(np.float32)
-        elif ch_mode == "right":
-            pcm = np.column_stack([zeros, wav]).astype(np.float32)
-        else:
-            pcm = np.column_stack([wav, wav]).astype(np.float32)
+        pcm = np.column_stack([wav, wav]).astype(np.float32)
     sd.play(pcm, samplerate=fs, device=idx, blocking=True)
+
+
+def play_ultra_plan(
+    bursts: list[tuple[np.ndarray, dict]],
+    idx: int,
+    fs: int,
+    ch_mode: str = "left",
+    gap_s: float = REPEAT_GAP_S,
+) -> None:
+    """Transmit a sequence of bursts (--repeat / --fallback) with a clean silence gap between bursts."""
+    for i, (wav, _) in enumerate(bursts):
+        if i > 0 and gap_s > 0:
+            time.sleep(gap_s)
+        play_ultra(wav, idx, fs, ch_mode=ch_mode)
 
 
 def _format_event_line(ts: str, ev: dict, tag: str) -> str:
@@ -2752,12 +2350,13 @@ def cmd_listen(args: argparse.Namespace) -> int:
                             txt = ev["text"]
                             is_ping = txt.startswith("ULTRA_PING|")
                             now_m = time.monotonic()
-                            if not is_ping and ev["sha256"] == last_sha and (now_m - last_ts) < 3.0:
+                            if not is_ping and ev["sha256"] == last_sha and (now_m - last_ts) < DEDUPE_WINDOW_S:
                                 print(f"[{ts}] DUP ignored sha={ev['sha256']}", flush=True)
                                 continue
                             rx_num += 1
-                            if has_pbcopy and not is_ping:
-                                subprocess.run(["pbcopy"], input=txt.encode("utf-8"), check=False)
+                            if not is_ping:
+                                if has_pbcopy:
+                                    subprocess.run(["pbcopy"], input=txt.encode("utf-8"), check=False)
                                 last_sha = ev["sha256"]
                                 last_ts = now_m
                             tag = "PING OK" if is_ping else f"CLIP OK #{rx_num} -> pbcopy(RAM)"
@@ -2807,21 +2406,32 @@ def cmd_send(args: argparse.Namespace) -> int:
     idx, name, _ = pick_device_sr(args.device, is_input=False)
     fs = args.fs if args.fs else 48000
     text = args.text if args.text is not None else sys.stdin.read()
-    alamouti = args.ch == "alamouti"
-    rms = args.rms if args.rms is not None else (-20.0 if alamouti else -24.0)
-    wav, meta = encode_ultra(
-        text, mode_name=args.mode, fs=fs, rms_dbfs=rms, phy=args.phy,
-        reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
+    bursts = encode_ultra_plan(
+        text,
+        profile=args.profile,
+        mode_name=args.mode,
+        rms_dbfs=args.rms,
+        fs=fs,
+        phy=args.phy,
+        reverb=args.reverb,
+        codec=args.codec,
+        repeat=args.repeat,
+        fallback=args.fallback,
     )
     with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
-        papr_s = f" PAPR={meta['papr_db']:.1f}dB" if "papr_db" in meta else ""
-        print(
-            f"[ultra {meta['phy']}] TX [{idx}] {name} ({args.ch} rms={rms:+.1f}dBFS{papr_s}) @ {fs}Hz | {meta['mode']} {meta['band_khz']}kHz | "
-            f"{meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}, {meta['rs_blocks']} RS, {meta['data_syms']} syms) | "
-            f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}kbps eff={meta['eff_kbps']:.1f}kbps sha={meta['sha256']}",
-            flush=True,
-        )
-        play_ultra(wav, idx, fs, ch_mode=args.ch)
+        total = len(bursts)
+        for i, (wav, meta) in enumerate(bursts, 1):
+            role = f" [{i}/{total} {meta['burst_role']}]" if total > 1 else ""
+            print(
+                f"[ultra {meta['phy']}]{role} TX [{idx}] {name} ({args.ch} rms={meta['rms_dbfs']:+.1f}dBFS) @ {fs}Hz | "
+                f"{meta['profile']}:{meta['mode']} {meta['band_khz']}kHz | "
+                f"{meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}, {meta['rs_blocks']} RS, {meta['data_syms']} syms) | "
+                f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}kbps eff={meta['eff_kbps']:.1f}kbps sha={meta['sha256']}",
+                flush=True,
+            )
+            if i > 1:
+                time.sleep(REPEAT_GAP_S)
+            play_ultra(wav, idx, fs, ch_mode=args.ch)
     return 0
 
 
@@ -2829,20 +2439,19 @@ def _realistic_code_payload() -> str:
     """Realistic ~1.2 KB non-repeated Python payload from ultra_ofdm.py (no fake x4 zstd repetition)."""
     src_p = Path(__file__).resolve()
     if src_p.exists():
-        return "ULTRA_PING|CP2-v5-benchmark\n" + src_p.read_text(encoding="utf-8", errors="replace")[:1200]
-    return "ULTRA_PING|CP2-v5-benchmark\n" + ("def verify(x): return x * 2\n" * 40)
+        return "ULTRA_PING|U5-SISO-benchmark\n" + src_p.read_text(encoding="utf-8", errors="replace")[:1200]
+    return "ULTRA_PING|U5-SISO-benchmark\n" + ("def verify(x): return x * 2\n" * 40)
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
     idx, name, _ = pick_device_sr(args.device, is_input=False)
     fs = args.fs if args.fs else 48000
-    alamouti = args.ch == "alamouti"
-    rms = args.rms if args.rms is not None else (-20.0 if alamouti else -24.0)
+    rms = args.rms if args.rms is not None else -24.0
     sample = _realistic_code_payload()
     with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
         print(
-            f"[ultra {args.phy}] Silent Ultrasonic Sweep on [{idx}] {name} ({args.ch}) @ {fs} Hz "
-            f"(rms={rms:.1f} dBFS, slm={not args.no_slm}, reverb={args.reverb})...",
+            f"[ultra {args.phy}] Silent Ultrasonic SISO Sweep on [{idx}] {name} ({args.ch}) @ {fs} Hz "
+            f"(rms={rms:.1f} dBFS, codec={args.codec}, reverb={args.reverb})...",
             flush=True,
         )
         modes = ("qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-2/3", "256qam-3/4")
@@ -2851,7 +2460,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         for mode_name in modes:
             wav, meta = encode_ultra(
                 sample, mode_name=mode_name, fs=fs, rms_dbfs=rms, phy=args.phy,
-                reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
+                reverb=args.reverb, codec=args.codec,
             )
             print(
                 f"[SWEEP {meta['phy']} {mode_name:>10s}] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}, "
@@ -2863,15 +2472,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             time.sleep(0.8)
 
         clip = (
-            f"Silent Ultrasonic {args.phy} ({args.ch}) works! "
+            f"Silent Ultrasonic {U5_SPEC_VERSION} ({args.ch}) works! "
             "Beamed 18.21-21.49 kHz through thin air straight into Mac B clipboard with zero wires, zero Bluetooth, and zero sound."
         )
         wav, meta = encode_ultra(
-            clip, mode_name="64qam-3/4", fs=fs, rms_dbfs=rms, phy=args.phy,
-            reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
+            clip, profile="safe", fs=fs, rms_dbfs=rms, phy=args.phy, reverb=args.reverb, codec=args.codec,
         )
         print(
-            f"[CLIP {meta['phy']} 64qam-3/4] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}) | "
+            f"[CLIP {meta['phy']} {meta['mode']}] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}) | "
             f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}kbps sha={meta['sha256']}",
             flush=True,
         )
@@ -2880,43 +2488,301 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cp2_sweep(args: argparse.Namespace) -> int:
-    """CP2 Live Gate: Interleaved CP1 SISO (-24 dBFS, no SLM) vs CP2 2x1 Alamouti STBC + 8-mask SLM (-20 dBFS/ch)."""
+def cmd_gate_sweep(args: argparse.Namespace) -> int:
+    """Frozen U5 SISO live verification pass: qpsk-1/2 (zlib), 16qam-3/4 (zstd), 64qam-2/3 (zstd), 256qam-2/3 (zstd)."""
     idx, name, _ = pick_device_sr(args.device, is_input=False)
     fs = args.fs if args.fs else 48000
+    rms = args.rms if args.rms is not None else -24.0
     sample = _realistic_code_payload()
-    al_rms = args.rms if args.rms is not None else -20.0
+    runs = [
+        ("robust", "qpsk-1/2",   "zlib"),
+        ("safe",   "16qam-3/4",  "zstd"),
+        ("fast",   "64qam-2/3",  "zstd"),
+        ("opt-in", "256qam-2/3", "zstd"),
+    ]
     with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
         print(
-            f"[ultra CP2-GATE] Interleaved CP1 SISO (-24 dBFS) vs CP2 Alamouti+SLM ({al_rms:+.1f} dBFS/ch) "
-            f"on [{idx}] {name} @ {fs} Hz...",
+            f"[ultra U5-GATE] Frozen {U5_SPEC_VERSION} SISO verification on [{idx}] {name} ({args.ch} rms={rms:+.1f} dBFS) @ {fs} Hz...",
             flush=True,
         )
-        runs = [
-            ("siso", False, False, -24.0, "64qam-2/3"),
-            ("almt", True,  True,  al_rms, "64qam-2/3"),
-            ("siso", False, False, -24.0, "64qam-3/4"),
-            ("almt", True,  True,  al_rms, "64qam-3/4"),
-            ("siso", False, False, -24.0, "256qam-2/3"),
-            ("almt", True,  True,  al_rms, "256qam-2/3"),
-            ("siso", False, False, -24.0, "256qam-3/4"),
-            ("almt", True,  True,  al_rms, "256qam-3/4"),
-            ("almt-hi", True, True, -18.0, "256qam-3/4"),
-        ]
-        for lbl, is_al, use_slm, rms_v, mode_name in runs:
+        for lbl, mode_name, codec_name in runs:
             wav, meta = encode_ultra(
-                sample, mode_name=mode_name, fs=fs, rms_dbfs=rms_v, phy="v5",
-                reverb=args.reverb, alamouti=is_al, slm=use_slm,
+                sample, mode_name=mode_name, fs=fs, rms_dbfs=rms, phy="v5", reverb=args.reverb, codec=codec_name
             )
             print(
-                f"[CP2 {lbl:>7s} {mode_name:>10s} rms={rms_v:+5.1f} PAPR={meta['papr_db']:4.1f}dB] "
-                f"{meta['raw_bytes']}B->{meta['body_bytes']}B ({meta['data_syms']:2d} syms) | "
-                f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}k eff={meta['eff_kbps']:.1f}k",
+                f"[U5-GATE {lbl:>6s} {mode_name:>10s} {meta['codec']:>4s}] {meta['raw_bytes']}B->{meta['body_bytes']}B "
+                f"({meta['rs_blocks']} RS, {meta['data_syms']:2d} syms) | air={meta['air_s']:.3f}s "
+                f"net={meta['net_wire_kbps']:.2f}k eff={meta['eff_kbps']:.1f}k sha={meta['sha256']}",
                 flush=True,
             )
-            play_ultra(wav, idx, fs, ch_mode="alamouti" if is_al else "left")
+            play_ultra(wav, idx, fs, ch_mode=args.ch)
             time.sleep(0.8)
-        print("[ultra CP2-GATE] Sweep complete!", flush=True)
+        print("[ultra U5-GATE] Verification sweep complete!", flush=True)
+    return 0
+
+
+def _qpsk_to_signs(vec: np.ndarray) -> str:
+    """Compact lossless QPSK sign encoding: '++', '+-', '-+', '--' per bin (exact +/- 1/sqrt(2))."""
+    return "".join(("+" if v.real >= 0 else "-") + ("+" if v.imag >= 0 else "-") for v in vec)
+
+
+def _golden_vector_specs() -> list[dict]:
+    """Deterministic frozen U5 SISO golden test vector definitions (48 kHz canonical, -24 dBFS)."""
+    sample_prompt = (
+        "Pairling U5 SISO golden vector: silent 18.21-21.49 kHz ultrasonic clipboard transport.\n"
+        "def verify_u5(frame_bytes: bytes) -> bool:\n"
+        "    return frame_bytes[:2] == b'U5' and len(frame_bytes) >= 14\n"
+        "UTF-8 check: café · naïve · 日本語 · 🚀 · 100% deterministic!\n"
+    )
+    return [
+        {
+            "id": "u5_robust_qpsk12_zstd",
+            "profile": "robust",
+            "mode": "qpsk-1/2",
+            "codec": "zstd",
+            "fs": 48000,
+            "rms_dbfs": -24.0,
+            "reverb": False,
+            "text": sample_prompt,
+        },
+        {
+            "id": "u5_safe_16qam34_zstd",
+            "profile": "safe",
+            "mode": "16qam-3/4",
+            "codec": "zstd",
+            "fs": 48000,
+            "rms_dbfs": -24.0,
+            "reverb": False,
+            "text": sample_prompt,
+        },
+        {
+            "id": "u5_fast_64qam23_zstd",
+            "profile": "fast",
+            "mode": "64qam-2/3",
+            "codec": "zstd",
+            "fs": 48000,
+            "rms_dbfs": -24.0,
+            "reverb": False,
+            "text": sample_prompt,
+        },
+        {
+            "id": "u5_safe_16qam34_zlib",
+            "profile": "safe",
+            "mode": "16qam-3/4",
+            "codec": "zlib",
+            "fs": 48000,
+            "rms_dbfs": -24.0,
+            "reverb": False,
+            "text": sample_prompt,
+        },
+    ]
+
+
+def export_u5_golden_vectors(out_dir: str | Path) -> dict:
+    """Export frozen U5 SISO reference tables, golden float32 WAVs, and exact JSON metadata."""
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    n_fft_48, n_cp_desk, n_fade_48, _ = _phy_dims_v5(48000, cp_mode=0)
+    _, n_cp_rev, _, _ = _phy_dims_v5(48000, cp_mode=1)
+    ctl_n_slot = N_DATA_V5 * 2
+    ctl_perm = np.random.default_rng(0x43544C35).permutation(ctl_n_slot).tolist()
+    ctl_scr = _prbs_bits(ctl_n_slot, 0x43544C55)
+    rs_obj = sm.get_rs(RS_NSYM)
+    rs_gen_poly = [int(x) for x in rs_obj.gen]
+    tx_fir_48 = _tx_hpf_v5(np.array([1.0] + [0.0] * 168, dtype=np.float64), 48000)
+    _ = tx_fir_48
+    fir_taps = _V5_HPF_FIR_CACHE[48000]
+
+    tables = {
+        "spec_version": U5_SPEC_VERSION,
+        "phy": PHY_VERSION,
+        "canonical_fs_hz": 48000,
+        "supported_fs_hz": [48000, 96000],
+        "n_fft_48k": n_fft_48,
+        "n_cp_desk_48k": n_cp_desk,
+        "n_cp_reverb_48k": n_cp_rev,
+        "n_fade_48k": n_fade_48,
+        "clean_cp_desk_ms": round(1000.0 * (n_cp_desk - n_fade_48) / 48000.0, 4),
+        "clean_cp_reverb_ms": round(1000.0 * (n_cp_rev - n_fade_48) / 48000.0, 4),
+        "df_hz": DF_V5,
+        "bin_lo": BIN_LO_V5,
+        "bin_hi_exclusive": BIN_HI_V5,
+        "n_bins": len(BINS_V5),
+        "pilot_step": PILOT_STEP_V5,
+        "pilot_loc": PILOT_LOC_V5.tolist(),
+        "data_loc": DATA_LOC_V5.tolist(),
+        "n_train": N_TRAIN_V5,
+        "wake_hz": 20250.0,
+        "wake_dur_s": WAKE_DUR_V5,
+        "wake_tukey_alpha": 0.30,
+        "wake_amp_scale": 0.4,
+        "lead_s": 0.04,
+        "wake_gap_s": 0.02,
+        "chirp_f0_hz": 19000.0,
+        "chirp_f1_hz": 21450.0,
+        "chirp_dur_s": CHIRP_DUR,
+        "chirp_tukey_alpha": 0.12,
+        "chirp_gap_s": CHIRP_GAP_V5,
+        "tail_s": 0.07,
+        "tx_hpf_48k_ntaps": int(len(fir_taps)),
+        "tx_hpf_48k_fc_hz": 17850.0,
+        "tx_hpf_48k_kaiser_beta": 8.0,
+        "tx_hpf_48k_sha256": hashlib.sha256(fir_taps.astype("<f8").tobytes()).hexdigest(),
+        "rx_hpf_butter_order": 6,
+        "rx_hpf_fc_hz": 14000.0,
+        "ctl_magic_hex": f"0x{V5_CTL_MAGIC:02x}",
+        "frame_magic_ascii": "U5",
+        "rs_nsym": RS_NSYM,
+        "rs_gf_prim_poly_hex": "0x11d",
+        "rs_gen_poly": rs_gen_poly,
+        "viterbi_k": 7,
+        "viterbi_polys_octal": ["0171", "0133"],
+        "codecs": {"0": "raw", "1": "zstd", "2": "lzma", "3": "zlib"},
+        "zstd_dict_id_hex": f"0x{sm.ZSTD_DICT_ID:08x}",
+        "zstd_dict_sha256": sm.ZSTD_DICT_SHA256,
+        "profiles": ULTRA_PROFILES,
+        "modes": {
+            k: {"id": m.id, "bps": m.bps, "rate": m.rate_label, "puncture": list(m.puncture)}
+            for k, m in ULTRA_MODES.items()
+        },
+        "gray_pam_levels": {str(hb): [round(float(x), 12) for x in _gray_pam_info(hb)[0]] for hb in (1, 2, 3, 4)},
+        "train_mat_v5_signs": [_qpsk_to_signs(TRAIN_MAT_V5[t]) for t in range(N_TRAIN_V5)],
+        "pilots_sym_0_to_31_signs": [_qpsk_to_signs(_pilot_vec_v5(s)) for s in range(32)],
+        "ctl_perm_490": ctl_perm,
+        "ctl_scr_490_hex": np.packbits(ctl_scr).tobytes().hex(),
+    }
+    tables_path = out_p / "u5_tables.json"
+    tables_bytes = (json.dumps(tables, indent=2) + "\n").encode("utf-8")
+    tables_path.write_bytes(tables_bytes)
+
+    vec_entries = []
+    for spec in _golden_vector_specs():
+        trace: dict = {}
+        wav, meta = encode_ultra(
+            spec["text"],
+            profile=spec["profile"],
+            mode_name=spec["mode"],
+            fs=spec["fs"],
+            rms_dbfs=spec["rms_dbfs"],
+            phy="v5",
+            reverb=spec["reverb"],
+            codec=spec["codec"],
+            debug_trace=trace,
+        )
+        wav_name = f"{spec['id']}.wav"
+        wav_path = out_p / wav_name
+        with Float32WavWriter(wav_path, fs=spec["fs"], channels=1) as writer:
+            writer.write(wav)
+        wav_bytes = wav_path.read_bytes()
+        wav_sha = hashlib.sha256(wav_bytes).hexdigest()
+        pcm_sha = hashlib.sha256(np.ascontiguousarray(wav, dtype="<f4").tobytes()).hexdigest()
+        aud = measure_acoustic_audible_bands(wav, spec["fs"])
+        pk_db = 20.0 * math.log10(float(np.max(np.abs(wav))) + 1e-18)
+        # Immediate round-trip sanity check on the written WAV
+        fs_r, rx_r = read_wav_f32(wav_path)
+        ev = decode_ultra_v5(rx_r, fs=fs_r)
+        assert ev["ok"] and ev["text"] == spec["text"] and ev["rs_errs"] == 0, f"Golden vector decode failed: {ev}"
+
+        vec_meta = {
+            "id": spec["id"],
+            "spec_version": U5_SPEC_VERSION,
+            "wav_file": wav_name,
+            "wav_bytes": len(wav_bytes),
+            "wav_sha256": wav_sha,
+            "pcm_f32le_sha256": pcm_sha,
+            "fs": spec["fs"],
+            "profile": spec["profile"],
+            "requested_codec": spec["codec"],
+            "reverb": spec["reverb"],
+            "text": spec["text"],
+            "encode_meta": meta,
+            "wire_trace": trace,
+            "measured": {
+                "peak_dbfs": round(pk_db, 2),
+                "audible_ratio_db": aud["audible_ratio_db"],
+                "decode_evm_db": ev["evm_db"],
+                "decode_pilot_evm_db": ev["pilot_evm_db"],
+                "decode_rs_errs": ev["rs_errs"],
+            },
+        }
+        meta_name = f"{spec['id']}.json"
+        meta_path = out_p / meta_name
+        meta_bytes = (json.dumps(vec_meta, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        meta_path.write_bytes(meta_bytes)
+        vec_entries.append({
+            "id": spec["id"],
+            "profile": spec["profile"],
+            "mode": spec["mode"],
+            "codec": meta["codec"],
+            "wav_file": wav_name,
+            "wav_sha256": wav_sha,
+            "meta_file": meta_name,
+            "meta_sha256": hashlib.sha256(meta_bytes).hexdigest(),
+        })
+
+    manifest = {
+        "spec_version": U5_SPEC_VERSION,
+        "phy": PHY_VERSION,
+        "tables_file": "u5_tables.json",
+        "tables_sha256": hashlib.sha256(tables_bytes).hexdigest(),
+        "vectors": vec_entries,
+    }
+    manifest_path = out_p / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def verify_u5_golden_vectors(vec_dir: str | Path) -> list[str]:
+    """Verify every golden vector WAV + JSON in vec_dir is bit-exact against current encoder & decodes RS=0."""
+    base = Path(vec_dir)
+    manifest = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["spec_version"] == U5_SPEC_VERSION
+    t_sha = hashlib.sha256((base / manifest["tables_file"]).read_bytes()).hexdigest()
+    assert t_sha == manifest["tables_sha256"], "u5_tables.json SHA-256 mismatch"
+    lines = []
+    for entry in manifest["vectors"]:
+        meta_p = base / entry["meta_file"]
+        wav_p = base / entry["wav_file"]
+        assert hashlib.sha256(meta_p.read_bytes()).hexdigest() == entry["meta_sha256"], f"{entry['meta_file']} sha mismatch"
+        assert hashlib.sha256(wav_p.read_bytes()).hexdigest() == entry["wav_sha256"], f"{entry['wav_file']} sha mismatch"
+        vmeta = json.loads(meta_p.read_text(encoding="utf-8"))
+        trace: dict = {}
+        wav_re, _ = encode_ultra(
+            vmeta["text"],
+            profile=vmeta["profile"],
+            mode_name=vmeta["encode_meta"]["mode"],
+            fs=vmeta["fs"],
+            rms_dbfs=vmeta["encode_meta"]["rms_dbfs"],
+            phy="v5",
+            reverb=vmeta["reverb"],
+            codec=vmeta["requested_codec"],
+            debug_trace=trace,
+        )
+        pcm_sha = hashlib.sha256(np.ascontiguousarray(wav_re, dtype="<f4").tobytes()).hexdigest()
+        assert pcm_sha == vmeta["pcm_f32le_sha256"], f"{entry['id']} re-encoded PCM drifted!"
+        assert trace == vmeta["wire_trace"], f"{entry['id']} wire_trace mismatch!"
+        fs_r, rx_r = read_wav_f32(wav_p)
+        ev = decode_ultra_v5(rx_r, fs=fs_r)
+        assert ev["ok"] and ev["text"] == vmeta["text"] and ev["rs_errs"] == 0, f"{entry['id']} decode failed: {ev}"
+        lines.append(
+            f"[VECTOR {entry['id']:>22s}] BIT-EXACT + DECODE OK | {ev['mode']:>9s} {ev['codec']:>4s} | "
+            f"EVM={ev['evm_db']:5.1f}dB | RS=0 | sha={entry['wav_sha256'][:12]}"
+        )
+    return lines
+
+
+def cmd_export_vectors(args: argparse.Namespace) -> int:
+    manifest = export_u5_golden_vectors(args.out_dir)
+    print(f"[ultra] Exported frozen {manifest['spec_version']} golden vectors to {args.out_dir}:")
+    for line in verify_u5_golden_vectors(args.out_dir):
+        print(line)
+    return 0
+
+
+def cmd_verify_vectors(args: argparse.Namespace) -> int:
+    for line in verify_u5_golden_vectors(args.dir):
+        print(line)
+    print(f"All frozen {U5_SPEC_VERSION} golden vectors verified BIT-EXACT!")
     return 0
 
 
@@ -3074,81 +2940,47 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             f"| Tm={ev_n['tau_rms_ms']:.1f}/{ev_n['t99_ms']:.1f}ms Cwf={ev_n['c_wf_kbps']:.1f}k"
         )
 
-    # 6. CP2 2x1 Alamouti STBC + 8-mask Walsh SLM adversarial selftest:
-    #    - 0.875 ms stereo baseline + opposing -24 dB single-tweeter comb notches on L & R + 8.5 ms reverb + 40 ppm + voice!
-    #    - Verifies PAPR reduction (<= 9.8 dB vs ~12.2 dB unmasked), <-83 dB <17.5 kHz silence,
-    #      high-SNR STBC crosstalk < -44 dB @ +40 ppm, and Alamouti passing 256qam-3/4 where SISO fails!
-    w_noslm, m_noslm = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", alamouti=False, slm=False)
-    w_slm, m_slm = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", alamouti=False, slm=True)
-    w_al_sp, m_al_sp = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", rms_dbfs=-20.0, alamouti=True, slm=True)
-    assert m_slm["papr_db"] <= m_noslm["papr_db"] - 1.2, f"SLM PAPR did not improve: {m_slm['papr_db']} vs {m_noslm['papr_db']}"
-    for ch_i, ch_lbl in [(0, "L"), (1, "R")]:
-        sp_al = np.abs(np.fft.rfft(w_al_sp[:, ch_i] * np.hanning(len(w_al_sp)))) ** 2
-        fa_al = np.fft.rfftfreq(len(w_al_sp), 1.0 / 48000)
-        leak_al = 10.0 * math.log10((float(np.sum(sp_al[fa_al < 17500])) + 1e-30) / (float(np.sum(sp_al[(fa_al >= 18200) & (fa_al <= 21600)])) + 1e-30))
-        assert leak_al < -80.0, f"Alamouti {ch_lbl} excess audible leakage: {leak_al:.1f} dB"
-    print(f"[CP2-SLM] PAPR unmasked={m_noslm['papr_db']:.2f}dB -> SISO+SLM={m_slm['papr_db']:.2f}dB | Alamouti+SLM={m_al_sp['papr_db']:.2f}dB (<-83dB <17.5kHz)")
+    # 6. Profiles (robust/safe/fast + 256qam-2/3 opt-in), Codecs (zstd/zlib/raw), and --repeat / --fallback dedupe!
+    sample_mix = _realistic_code_payload()
+    for prof_name, exp_mode in (("robust", "qpsk-1/2"), ("safe", "16qam-3/4"), ("fast", "64qam-2/3")):
+        for codec_name in ("zstd", "zlib", "raw"):
+            w_p, m_p = encode_ultra(sample_mix, profile=prof_name, fs=48000, phy="v5", codec=codec_name)
+            assert m_p["mode"] == exp_mode and m_p["codec"] == codec_name, f"Profile/codec mismatch: {m_p}"
+            ev_p = decode_ultra_v5(w_p, fs=48000)
+            assert ev_p["ok"] and ev_p["text"] == sample_mix and ev_p["codec"] == codec_name and ev_p["rs_errs"] == 0
+    print("[PROFILES+CODECS] OK | robust(qpsk-1/2) + safe(16qam-3/4) + fast(64qam-2/3) x {zstd, zlib, raw} all RS=0")
 
-    for fs_al in (48000, 96000):
-        lst_al = UltraStreamListener(fs=fs_al)
-        h_l = np.zeros(int(fs_al * 0.010), dtype=np.float64)
-        h_l[0] = 0.020
-        h_l[int(fs_al * 0.00050)] = -0.0175  # brutal -22 dB Left comb null!
-        h_l[int(fs_al * 0.0040)] = 0.0055
-        h_l[int(fs_al * 0.0084)] = -0.0030
-        h_r = np.zeros(int(fs_al * 0.010), dtype=np.float64)
-        d_lr = int(round(fs_al * 0.000875))  # 30 cm MacBook stereo tweeter baseline!
-        h_r[d_lr] = 0.019
-        h_r[d_lr + int(fs_al * 0.00033)] = 0.014  # orthogonal R phase fills L null!
-        h_r[d_lr + int(fs_al * 0.0046)] = -0.0050
-        h_r[min(len(h_r) - 1, d_lr + int(fs_al * 0.0082))] = 0.0028
+    # Test --repeat 2 and --fallback burst plans end-to-end through UltraStreamListener
+    fb_msg = (
+        "Mission-critical degraded send with --fallback (safe 16qam-3/4 + robust qpsk-1/2)!\n"
+        "Testing native RFC 1950 zlib compression for Pairling iOS interoperability across repeat & fallback bursts.\n"
+    )
+    plan_fb = encode_ultra_plan(fb_msg, profile="safe", fs=48000, codec="zlib", repeat=1, fallback=True)
+    assert len(plan_fb) == 2 and plan_fb[0][1]["mode"] == "16qam-3/4" and plan_fb[1][1]["mode"] == "qpsk-1/2"
+    plan_rep = encode_ultra_plan(fb_msg, profile="fast", fs=48000, codec="zstd", repeat=2, fallback=False)
+    assert len(plan_rep) == 2 and plan_rep[0][1]["mode"] == "64qam-2/3" and plan_rep[1][1]["mode"] == "64qam-2/3"
+    gap_f32 = np.zeros(int(48000 * REPEAT_GAP_S), dtype=np.float32)
+    stream_fb = np.concatenate([gap_f32, plan_fb[0][0], gap_f32, plan_fb[1][0], gap_f32])
+    lst_fb = UltraStreamListener(fs=48000)
+    evs_fb = []
+    for off in range(0, len(stream_fb), 4800):
+        evs_fb.extend(lst_fb.feed(stream_fb[off : off + 4800]))
+    assert len(evs_fb) == 2 and all(e["ok"] and e["text"] == fb_msg for e in evs_fb)
+    assert evs_fb[0]["sha256"] == evs_fb[1]["sha256"] and evs_fb[0]["codec"] == "zlib" and evs_fb[1]["codec"] == "zlib"
+    print(f"[REPEAT+FALLBACK] OK | 2/2 bursts decoded ({evs_fb[0]['mode']} + {evs_fb[1]['mode']} zlib) matching sha={evs_fb[0]['sha256']}")
 
-        parts_l = [np.zeros(int(fs_al * 0.25), dtype=np.float64)]
-        parts_r = [np.zeros(int(fs_al * 0.25), dtype=np.float64)]
-        exp_al = []
-        for mname in ("16qam-3/4", "64qam-3/4", "256qam-2/3", "256qam-3/4"):
-            msg_a = f"CP2 Alamouti STBC+SLM fs={fs_al} mode={mname} 0.875ms-baseline+40ppm! " * 10
-            wa, _ = encode_ultra(msg_a, mode_name=mname, fs=fs_al, rms_dbfs=-20.0, phy="v5", alamouti=True, slm=True)
-            exp_al.append((mname, msg_a))
-            parts_l.append(wa[:, 0].astype(np.float64))
-            parts_r.append(wa[:, 1].astype(np.float64))
-            parts_l.append(np.zeros(int(fs_al * 0.35), dtype=np.float64))
-            parts_r.append(np.zeros(int(fs_al * 0.35), dtype=np.float64))
-        full_l = np.concatenate(parts_l)
-        full_r = np.concatenate(parts_r)
-        rx_al = np.convolve(full_l, h_l)[: len(full_l)] + np.convolve(full_r, h_r)[: len(full_r)]
-        t_al = np.arange(len(rx_al)) / fs_al
-        rx_al += 0.08 * np.sin(2 * np.pi * 440 * t_al) + rng.normal(0.0, 1.2e-5, size=len(rx_al))
-        t_idx = np.arange(int(len(rx_al) / (1.0 + 40e-6)), dtype=np.float64) * (1.0 + 40e-6)
-        rx_al_d = _sinc_resample(rx_al, t_idx).astype(np.float32)
-
-        got_al = []
-        step = int(fs_al * 0.10)
-        for off in range(0, len(rx_al_d), step):
-            got_al.extend(lst_al.feed(rx_al_d[off : off + step]))
-        assert len(got_al) == len(exp_al), f"CP2 Alamouti fs={fs_al}: expected {len(exp_al)}, got {len(got_al)}"
-        for (mn, et), ev in zip(exp_al, got_al):
-            assert ev["ok"] and ev["text"] == et and ev["phy"] == "v5-almt", f"CP2 Alamouti fs={fs_al} {mn} failed: {ev}"
-            assert abs(ev["ppm_resid"]) <= 0.25, f"CP2 Alamouti residual SRO too high ({ev['ppm_resid']} ppm)"
-            assert ev["pilot_evm_db"] <= -44.0, f"CP2 Alamouti pilot crosstalk too high ({ev['pilot_evm_db']} dB)"
-            print(
-                f"[CP2-ALMT {fs_al//1000}k {mn:>10s}] OK | EVM={ev['evm_db']:5.1f}dB (pil={ev['pilot_evm_db']:5.1f}dB) | "
-                f"ppm={ev['ppm']:+5.1f}({ev['ppm_resid']:+.2f}) | RS={ev['rs_errs']} | net={ev['net_wire_kbps']:.2f}k | {ev['decode_ms']:.0f}ms"
-            )
-
-    # 7. Float32WavWriter + offline replay round-trip check (CP1 SISO + CP2 Alamouti+SLM + legacy v4 in ONE WAV!)
+    # 7. Float32WavWriter + offline replay round-trip check (v5-ofdm zstd + v5-ofdm zlib + legacy v4 in ONE WAV!)
     with tempfile.TemporaryDirectory() as td:
         wp = Path(td) / "roundtrip.wav"
-        msg_rt5 = "Offline float32 WAV replay CP1 SISO round-trip check!"
-        msg_rtal = "Offline float32 WAV replay CP2 Alamouti+SLM round-trip check!"
+        msg_rt5 = "Offline float32 WAV replay frozen U5 SISO zstd round-trip check!"
+        msg_rtz = "Offline float32 WAV replay frozen U5 SISO zlib iOS-interop round-trip check!"
         msg_rt4 = "Offline float32 WAV replay legacy v4-bicm round-trip check!"
-        wav_rt5, _ = encode_ultra(msg_rt5, mode_name="64qam-3/4", fs=48000, phy="v5", alamouti=False, slm=False)
-        wav_rtal, _ = encode_ultra(msg_rtal, mode_name="256qam-3/4", fs=48000, rms_dbfs=-20.0, phy="v5", alamouti=True, slm=True)
-        wav_rtal_rx = (0.7 * wav_rtal[:, 0] + 0.6 * np.roll(wav_rtal[:, 1], 42)).astype(np.float32)  # 0.875ms L/R sum!
-        wav_rt4, _ = encode_ultra(msg_rt4, mode_name="16qam-3/4", fs=48000, phy="v4")
+        wav_rt5, _ = encode_ultra(msg_rt5, profile="fast", fs=48000, phy="v5", codec="zstd")
+        wav_rtz, _ = encode_ultra(msg_rtz, profile="safe", fs=48000, phy="v5", codec="zlib")
+        wav_rt4, _ = encode_ultra(msg_rt4, mode_name="16qam-3/4", fs=48000, phy="v4", codec="zstd")
         with Float32WavWriter(wp, fs=48000, channels=1) as w:
             pad = np.zeros(9600, dtype=np.float32)
-            for blk in (pad, wav_rt5, pad, wav_rtal_rx, pad, wav_rt4, pad):
+            for blk in (pad, wav_rt5, pad, wav_rtz, pad, wav_rt4, pad):
                 w.write(blk)
         fs_r, rx_r = read_wav_f32(wp)
         assert fs_r == 48000
@@ -3157,18 +2989,26 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         for off in range(0, len(rx_r), 4800):
             evs.extend(lst.feed(rx_r[off : off + 4800].astype(np.float32)))
         assert len(evs) == 3 and all(e["ok"] for e in evs), f"WAV replay failed: {evs}"
-        assert evs[0]["text"] == msg_rt5 and evs[1]["text"] == msg_rtal and evs[2]["text"] == msg_rt4
-        print(f"[WAV-REPLAY] OK | 3/3 multi-protocol bursts ({evs[0]['phy']} + {evs[1]['phy']} + {evs[2]['phy']}) | {len(rx_r)/fs_r:.2f}s")
+        assert evs[0]["text"] == msg_rt5 and evs[1]["text"] == msg_rtz and evs[2]["text"] == msg_rt4
+        print(f"[WAV-REPLAY] OK | 3/3 bursts ({evs[0]['phy']}/{evs[0]['codec']} + {evs[1]['phy']}/{evs[1]['codec']} + {evs[2]['phy']}) | {len(rx_r)/fs_r:.2f}s")
 
-    print("All CP1+CP2 (v5-ofdm + v5-almt + 8-mask SLM + v4-bicm) ultrasonic selftests PASSED!")
+    # 8. Verify frozen golden vectors in tests/fixtures/ultra_u5/ if present
+    vec_dir = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "ultra_u5"
+    if (vec_dir / "manifest.json").exists():
+        for line in verify_u5_golden_vectors(vec_dir):
+            print(line)
+
+    print(f"All frozen {U5_SPEC_VERSION} (v5-ofdm SISO + profiles + zlib/zstd + v4-bicm compat) selftests PASSED!")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Silent 18.21-21.49 kHz Ultrasonic OTA OFDM Modem v5 (CP1+CP2) + v4 compat")
+    ap = argparse.ArgumentParser(
+        description=f"Frozen Silent 18.21-21.49 kHz Ultrasonic OTA OFDM Modem ({U5_SPEC_VERSION} SISO + v4 compat)"
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_l = sub.add_parser("listen", help="Listen on built-in mic and auto-decode v5-almt/v5-ofdm/v4 packets into RAM pbcopy")
+    p_l = sub.add_parser("listen", help="Listen on built-in mic and auto-decode v5-ofdm/v4 packets into RAM pbcopy")
     p_l.add_argument("--device", default="Microphone")
     p_l.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_l.add_argument("--no-pbcopy", action="store_true")
@@ -3180,40 +3020,60 @@ def main() -> int:
     p_r.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_r.add_argument("--json", action="store_true", help="Emit full JSON diagnostics")
 
-    p_s = sub.add_parser("send", help="Send UTF-8 text over silent ultrasonic OFDM (supports --ch alamouti + 8-mask SLM)")
+    p_s = sub.add_parser("send", help="Send UTF-8 text over frozen U5 SISO ultrasonic OFDM")
     p_s.add_argument("--device", default="MacBook Pro Speakers")
-    p_s.add_argument("--ch", choices=["left", "right", "both", "alamouti"], default="alamouti")
-    p_s.add_argument("--mode", choices=list(ULTRA_MODES.keys()), default=DEFAULT_ULTRA_MODE)
+    p_s.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_s.add_argument(
+        "--profile",
+        choices=list(ULTRA_PROFILES.keys()),
+        default=DEFAULT_ULTRA_PROFILE,
+        help="Ultrasonic profile: robust (qpsk-1/2), safe [default: 16qam-3/4], fast (64qam-2/3)",
+    )
+    p_s.add_argument(
+        "--mode",
+        choices=list(ULTRA_MODES.keys()),
+        default=None,
+        help="Explicit modulation/rate override (e.g. 256qam-2/3 opt-in); defaults to --profile mode",
+    )
+    p_s.add_argument("--codec", choices=list(ULTRA_CODECS), default="auto", help="Payload codec (auto|zstd|zlib|raw; RX decodes all)")
+    p_s.add_argument("--repeat", type=int, default=1, help="Transmit burst N times with 0.35s gap (RX sha256 dedupes)")
+    p_s.add_argument("--fallback", action="store_true", help="Follow primary burst with a robust (qpsk-1/2) backup burst")
     p_s.add_argument("--phy", choices=["v5", "v4"], default="v5")
     p_s.add_argument("--reverb", action="store_true", help="Use 15.5 ms CP for large echoey rooms (default 9.5 ms desk CP)")
-    p_s.add_argument("--no-slm", action="store_true", help="Disable per-symbol 8-mask Walsh SLM + gentle 9.5 dB ICF")
-    p_s.add_argument("--rms", type=float, default=None, help="TX RMS dBFS (default -20.0/ch for alamouti, -24.0 for SISO)")
+    p_s.add_argument("--rms", type=float, default=None, help="TX RMS dBFS (default -24.0 dBFS)")
     p_s.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_s.add_argument("--text", default=None)
 
-    p_w = sub.add_parser("sweep", help="Send silent ultrasonic sweep across all modes + live clip")
+    p_w = sub.add_parser("sweep", help="Send silent ultrasonic SISO sweep across all modes + live clip")
     p_w.add_argument("--device", default="MacBook Pro Speakers")
-    p_w.add_argument("--ch", choices=["left", "right", "both", "alamouti"], default="alamouti")
+    p_w.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_w.add_argument("--codec", choices=list(ULTRA_CODECS), default="auto")
     p_w.add_argument("--phy", choices=["v5", "v4"], default="v5")
     p_w.add_argument("--reverb", action="store_true")
-    p_w.add_argument("--no-slm", action="store_true")
-    p_w.add_argument("--rms", type=float, default=None)
+    p_w.add_argument("--rms", type=float, default=-24.0)
     p_w.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
-    p_ab = sub.add_parser("ab-sweep", help="Interleaved v4-bicm vs v5-ofdm CP1 gate sweep on real 1.2 KB code (48 kHz)")
+    p_g = sub.add_parser("gate-sweep", help="Frozen U5 SISO live verification (qpsk-1/2 zlib, 16qam-3/4, 64qam-2/3, 256qam-2/3)")
+    p_g.add_argument("--device", default="MacBook Pro Speakers")
+    p_g.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_g.add_argument("--reverb", action="store_true")
+    p_g.add_argument("--rms", type=float, default=-24.0)
+    p_g.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
+
+    p_ab = sub.add_parser("ab-sweep", help="Interleaved v4-bicm vs v5-ofdm A/B sweep on real 1.2 KB code (48 kHz)")
     p_ab.add_argument("--device", default="MacBook Pro Speakers")
     p_ab.add_argument("--ch", choices=["left", "right", "both"], default="left")
     p_ab.add_argument("--reverb", action="store_true")
     p_ab.add_argument("--rms", type=float, default=-24.0)
     p_ab.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
-    p_cp2 = sub.add_parser("cp2-sweep", help="Interleaved CP1 SISO (-24 dBFS) vs CP2 Alamouti+SLM (-20/-18 dBFS/ch) gate sweep")
-    p_cp2.add_argument("--device", default="MacBook Pro Speakers")
-    p_cp2.add_argument("--reverb", action="store_true")
-    p_cp2.add_argument("--rms", type=float, default=-20.0)
-    p_cp2.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
+    p_ev = sub.add_parser("export-vectors", help="Export frozen U5 SISO golden test vectors and reference tables")
+    p_ev.add_argument("--out-dir", default="tests/fixtures/ultra_u5")
 
-    sub.add_parser("selftest", help="Run full silence, CP1+CP2 Alamouti/SLM, 48k/96k multipath, cross-rate, and WAV replay tests")
+    p_vv = sub.add_parser("verify-vectors", help="Verify frozen U5 SISO golden test vectors are bit-exact")
+    p_vv.add_argument("--dir", default="tests/fixtures/ultra_u5")
+
+    sub.add_parser("selftest", help="Run full silence, U5 SISO profiles, zlib/zstd codecs, repeat/fallback, 48k/96k, and vector tests")
 
     args = ap.parse_args()
     if args.cmd == "listen":
@@ -3224,10 +3084,14 @@ def main() -> int:
         return cmd_send(args)
     if args.cmd == "sweep":
         return cmd_sweep(args)
+    if args.cmd == "gate-sweep":
+        return cmd_gate_sweep(args)
     if args.cmd == "ab-sweep":
         return cmd_ab_sweep(args)
-    if args.cmd == "cp2-sweep":
-        return cmd_cp2_sweep(args)
+    if args.cmd == "export-vectors":
+        return cmd_export_vectors(args)
+    if args.cmd == "verify-vectors":
+        return cmd_verify_vectors(args)
     return cmd_selftest(args)
 
 

@@ -385,6 +385,16 @@ def _resolve_ultra_output_device(device_query: str | None) -> dict:
     )
 
 
+def _resolve_ultra_cli_profile(args: argparse.Namespace) -> tuple[str, str | None]:
+    """Map wirecast CLI --profile / --mode / --ultra-mode onto frozen U5 SISO profiles."""
+    prof = "safe" if args.profile == "auto" else args.profile
+    if prof not in ("robust", "safe", "fast"):
+        raise ValueError(
+            f"Profile {args.profile!r} is wired/BT only; with --ultra use --profile robust|safe|fast (or --mode 256qam-2/3)."
+        )
+    return prof, args.ultra_mode
+
+
 def _transmit_ultra_clip(
     raw_bytes: bytes,
     args: argparse.Namespace,
@@ -395,26 +405,42 @@ def _transmit_ultra_clip(
     text = data.decode("utf-8")
     fs = int(out_dev["ultra_fs"]) if out_dev is not None else 48000
     phy = "v4" if args.ultra_v4 else "v5"
-    alamouti = (args.ultra_ch == "alamouti") and (phy == "v5")
-    rms = args.ultra_rms if args.ultra_rms is not None else (-20.0 if alamouti else -24.0)
-    wav, meta = uo.encode_ultra(
-        text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=rms, phy=phy,
-        reverb=args.ultra_reverb, alamouti=alamouti, slm=not args.ultra_no_slm,
+    prof, mode_override = _resolve_ultra_cli_profile(args)
+    bursts = uo.encode_ultra_plan(
+        text,
+        profile=prof,
+        mode_name=mode_override,
+        rms_dbfs=args.ultra_rms,
+        fs=fs,
+        phy=phy,
+        reverb=args.ultra_reverb,
+        codec=args.codec,
+        repeat=args.repeat,
+        fallback=args.fallback,
     )
+    meta = dict(bursts[0][1])
     meta["mode_transport"] = "ultra-ota"
     meta["channel"] = args.ultra_ch
     meta["sample_rate"] = fs
+    meta["burst_count"] = len(bursts)
+    meta["repeat"] = max(1, int(args.repeat))
+    meta["fallback"] = bool(args.fallback)
+    if len(bursts) > 1:
+        meta["burst_modes"] = [m["mode"] for _, m in bursts]
+        meta["total_air_s"] = round(sum(m["air_s"] for _, m in bursts) + uo.REPEAT_GAP_S * (len(bursts) - 1), 3)
     if out_dev:
         meta["output_device"] = out_dev["name"]
 
+    plan_note = f" x{len(bursts)}({'+'.join(m['mode'] for _, m in bursts)})" if len(bursts) > 1 else ""
     if args.dry_run:
         if args.json:
             print(json.dumps(meta, indent=2))
         else:
             print(
                 f"[wirecast] DRY-RUN <clipboard> | {meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B ({meta['codec']}) | "
-                f"ULTRA {meta['phy']} {meta['mode']} [{meta['band_khz']}kHz {args.ultra_ch}] | air={meta['air_s']:.3f}s | "
-                f"net={meta['net_wire_kbps']:.2f} kbps | eff={meta['eff_kbps']:.1f} kbps | sha256={meta['sha256']}"
+                f"ULTRA {meta['phy']} {meta['profile']}:{meta['mode']}{plan_note} [{meta['band_khz']}kHz {args.ultra_ch}] | "
+                f"air={meta.get('total_air_s', meta['air_s']):.3f}s | net={meta['net_wire_kbps']:.2f} kbps | "
+                f"eff={meta['eff_kbps']:.1f} kbps | sha256={meta['sha256']}"
             )
         return meta
 
@@ -422,13 +448,14 @@ def _transmit_ultra_clip(
     if not args.json:
         print(
             f"[wirecast] TX(ultra-silent) <clipboard> ({meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B {meta['codec']}) "
-            f"via [{out_dev['index']}] {out_dev['name']} ({fs}Hz {args.ultra_ch}) | {meta['phy']} {meta['mode']} [{meta['band_khz']}kHz] | "
-            f"air={meta['air_s']:.3f}s ({meta['net_wire_kbps']:.2f} kbps net / {meta['eff_kbps']:.1f} kbps eff) | "
+            f"via [{out_dev['index']}] {out_dev['name']} ({fs}Hz {args.ultra_ch}) | "
+            f"{meta['phy']} {meta['profile']}:{meta['mode']}{plan_note} [{meta['band_khz']}kHz] | "
+            f"air={meta.get('total_air_s', meta['air_s']):.3f}s ({meta['net_wire_kbps']:.2f} kbps net / {meta['eff_kbps']:.1f} kbps eff) | "
             f"sha256={meta['sha256']}",
             flush=True,
         )
     with uo.CoreAudioSampleRateGuard(out_dev["name"], target_fs=fs, is_input=False):
-        uo.play_ultra(wav, out_dev["index"], fs, ch_mode=args.ultra_ch)
+        uo.play_ultra_plan(bursts, out_dev["index"], fs, ch_mode=args.ultra_ch)
     if args.json:
         print(json.dumps(meta, indent=2))
     return meta
@@ -526,11 +553,13 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             buf_frames=512 * sm.RATE_MULT,
             allow_blocked_speakers=args.force_speakers,
         )
-    mode_note = (
-        f"ultra-silent={args.ultra_mode} ({args.ultra_ch})"
-        if is_ultra
-        else f"backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}" + (", bt-a2dp=0.38-8.25kHz" if is_bt else "")
-    )
+    if is_ultra:
+        uo = _get_ultra_mod()
+        prof, mode_override = _resolve_ultra_cli_profile(args)
+        rmode, _, _ = uo.resolve_ultra_profile(prof, mode_override, args.ultra_rms)
+        mode_note = f"ultra-u5={prof}:{rmode} codec={args.codec} ({args.ultra_ch})"
+    else:
+        mode_note = f"backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}" + (", bt-a2dp=0.38-8.25kHz" if is_bt else "")
     print(
         f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> [{out_dev['index']}] {out_dev['name']} "
         f"({mode_note}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
@@ -578,9 +607,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-clip-kb", type=int, default=512, help="Max UTF-8 clipboard size in KB (default 512)")
     ap.add_argument(
         "--profile",
-        choices=["auto", "bt"] + list(sm.PROFILES.keys()),
+        choices=["auto", "bt", "safe", "fast"] + list(sm.PROFILES.keys()),
         default="auto",
-        help="Modem profile (default 'auto': wired linein-max/dmt-1m, or BT 256-QAM Stereo 0.38-8.25 kHz on B-10S)",
+        help="Profile (wired: auto/bt/dmt-1m/linein-max/...; --ultra: robust=qpsk-1/2, safe=16qam-3/4 [default], fast=64qam-2/3)",
     )
     ap.add_argument(
         "--bt",
@@ -590,18 +619,37 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--ultra",
         action="store_true",
-        help="Silent 18.21-21.49 kHz v5-ofdm ultrasonic OTA mode (Mac speaker -> Mac B built-in mic; zero cables/BT)",
+        help="Frozen U5 SISO silent 18.21-21.49 kHz ultrasonic OTA mode (Mac speaker -> Mac B / iPhone mic; zero cables/BT)",
     )
     ap.add_argument(
         "--ultra-mode",
+        "--mode",
+        dest="ultra_mode",
         choices=["qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-2/3", "256qam-3/4"],
-        default="16qam-3/4",
-        help="Ultrasonic Soft-BICM modulation/rate (default '16qam-3/4')",
+        default=None,
+        help="Explicit --ultra modulation/rate override (e.g. 256qam-2/3 opt-in); defaults to --profile mode",
+    )
+    ap.add_argument(
+        "--codec",
+        choices=["auto", "zstd", "zlib", "raw"],
+        default="auto",
+        help="Payload codec for --ultra (auto|zstd|zlib|raw; use zlib for native Pairling iOS interop; RX decodes all)",
+    )
+    ap.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Transmit --ultra burst N times with 0.35s gap (RX sha256 dedupes automatically)",
+    )
+    ap.add_argument(
+        "--fallback",
+        action="store_true",
+        help="Follow primary --ultra burst with a robust (qpsk-1/2) backup burst (RX sha256 dedupes)",
     )
     ap.add_argument(
         "--ultra-v4",
         action="store_true",
-        help="Use legacy v4-bicm (19.03-21.47 kHz, N_fft=2048) instead of v5-ofdm",
+        help="Use legacy v4-bicm (19.03-21.47 kHz, N_fft=2048) instead of frozen U5 v5-ofdm",
     )
     ap.add_argument(
         "--ultra-reverb",
@@ -610,20 +658,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--ultra-ch",
-        choices=["left", "right", "both", "alamouti"],
-        default="alamouti",
-        help="Speaker tweeter mode for --ultra (default 'alamouti': 2x1 Alamouti STBC + 8-mask SLM)",
+        choices=["left", "right", "both"],
+        default="left",
+        help="Speaker tweeter channel for --ultra (default 'left': SISO, avoids two-tweeter comb nulls)",
     )
     ap.add_argument(
         "--ultra-rms",
         type=float,
         default=None,
-        help="TX RMS dBFS for --ultra (default -20.0/ch for alamouti, -24.0 for single-tweeter SISO)",
-    )
-    ap.add_argument(
-        "--ultra-no-slm",
-        action="store_true",
-        help="Disable per-symbol 8-mask Walsh SLM + gentle 9.5 dB ICF PAPR reduction",
+        help="TX RMS dBFS for --ultra (default -24.0 dBFS: silent, zero tweeter IMD)",
     )
     ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired -> B-10S BT)")
     ap.add_argument("--backend", choices=["auto", "coreaudio", "sounddevice"], default="auto", help="Audio TX backend (default: auto -> native CoreAudio HAL)")
@@ -667,6 +710,17 @@ def main(argv: list[str] | None = None) -> int:
         print("[wirecast] Error: --ultra cannot be combined with --bt.", file=sys.stderr)
         return 2
 
+    if not args.ultra and args.profile in ("safe", "fast"):
+        print(f"[wirecast] Error: --profile {args.profile} is for --ultra mode; add --ultra.", file=sys.stderr)
+        return 2
+
+    if args.ultra:
+        try:
+            _resolve_ultra_cli_profile(args)
+        except ValueError as exc:
+            print(f"[wirecast] Error: {exc}", file=sys.stderr)
+            return 2
+
     bt_requested = bool(args.bt or args.profile == "bt")
     out_dev = None
     if not args.dry_run:
@@ -682,12 +736,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         assert out_dev is not None
         if args.ultra:
+            uo = _get_ultra_mod()
+            prof, mode_override = _resolve_ultra_cli_profile(args)
+            rmode, rrms, _ = uo.resolve_ultra_profile(prof, mode_override, args.ultra_rms)
             low = out_dev["name"].lower()
             bad_bt = any(tok in low for tok in ("airpods", "bluetooth", "b-10s", "beats", "bose", "airplay"))
             status = (
                 "BLOCKED (Bluetooth/AirPlay cuts off >18.75 kHz; use built-in Mac speaker)"
                 if bad_bt
-                else f"SAFE (Silent Ultrasonic OTA 19.03-21.47 kHz -> {args.ultra_mode}, {args.ultra_ch} tweeter @ {out_dev['ultra_fs']} Hz)"
+                else f"SAFE (Frozen U5 SISO 18.21-21.49 kHz -> {prof}:{rmode} @ {rrms:+.1f} dBFS, codec={args.codec}, {args.ultra_ch} tweeter @ {out_dev['ultra_fs']} Hz)"
             )
             print(
                 f"[wirecast] Target Output: [{out_dev['index']}] {out_dev['name']} "

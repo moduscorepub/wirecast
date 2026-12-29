@@ -1,0 +1,48 @@
+{
+  "spec_version": "u5-siso-v1.0",
+  "phy": "v5-ofdm",
+  "tables_file": "u5_tables.json",
+  "tables_sha256": "d724a076c64ce68794f771927534a17d45c85cae046bd7b1a43b6bd6087c4730",
+  "vectors": [
+    {
+      "id": "u5_robust_qpsk12_zstd",
+      "profile": "robust",
+      "mode": "qpsk-1/2",
+      "codec": "zstd",
+      "wav_file": "u5_robust_qpsk12_zstd.wav",
+      "wav_sha256": "bbee30e8deed38f3d4a24fed2dc81f2e200c61dd38f1f3d408c7ed275d564ca4",
+      "meta_file": "u5_robust_qpsk12_zstd.json",
+      "meta_sha256": "b583fdf14eeea3890500f0e33ae6ab172ae80502f1ff1be45c6277df25fd6072"
+    },
+    {
+      "id": "u5_safe_16qam34_zstd",
+      "profile": "safe",
+      "mode": "16qam-3/4",
+      "codec": "zstd",
+      "wav_file": "u5_safe_16qam34_zstd.wav",
+      "wav_sha256": "58b7d1fc39067821978c618f4a636a7b42d0680598cd7816199c265f5506e507",
+      "meta_file": "u5_safe_16qam34_zstd.json",
+      "meta_sha256": "3db769ee9320a02352e3a04c18ba4049aa885cb32c09925c2a5256c8fa4ff977"
+    },
+    {
+      "id": "u5_fast_64qam23_zstd",
+      "profile": "fast",
+      "mode": "64qam-2/3",
+      "codec": "zstd",
+      "wav_file": "u5_fast_64qam23_zstd.wav",
+      "wav_sha256": "1ec11ad881ed85cd310ee179d6db6f2370bba92b2f5e24ec4108d3d5d25bafcb",
+      "meta_file": "u5_fast_64qam23_zstd.json",
+      "meta_sha256": "0a5d017cb1d67791733debb44d756c749a0c306ccd3645f108f34e1d4e529c59"
+    },
+    {
+      "id": "u5_safe_16qam34_zlib",
+      "profile": "safe",
+      "mode": "16qam-3/4",
+      "codec": "zlib",
+      "wav_file": "u5_safe_16qam34_zlib.wav",
+      "wav_sha256": "73e0b10b880e05b9cb18ee1a4b70f24afa9b66281c0a15c24f5e73a0282d7e2f",
+      "meta_file": "u5_safe_16qam34_zlib.json",
+      "meta_sha256": "9ba11fd967e99957dc7d5503a287c2be3694d9ac9bf056a40d51272a3c076bfd"
+    }
+  ]
+}

@@ -40,9 +40,12 @@ printf '%s' "$TEXT" | ./wirecast -
 # Wireless Bluetooth A2DP Line-IN (auto-detected on B-10S, or explicit --bt; ~350-450 kbps eff):
 ./wirecast --bt --text "hello over Bluetooth"
 
-# Silent 19.03-21.47 kHz Ultrasonic Over-the-Air (zero cables, zero Bluetooth, ~19-28 kbps eff):
+# Silent 18.21-21.49 kHz Ultrasonic Over-the-Air (frozen U5 SISO v1.0, 48 kHz, zero cables/BT):
 # Mac B listens on built-in mic: uv run --with numpy --with scipy --with sounddevice python3 tools/ultra_ofdm.py listen
-./wirecast --ultra --text "hello silently through thin air"
+./wirecast --ultra --text "hello silently through thin air"                         # --profile safe (default: 16qam-3/4)
+./wirecast --ultra --profile robust --codec zlib --repeat 2 --text "iOS-ready"     # degraded air / Pairling iOS zlib
+./wirecast --ultra --profile fast --fallback --text "fast with qpsk-1/2 backup"    # 64qam-2/3 + robust fallback
+./wirecast --ultra --mode 256qam-2/3 --text "opt-in max speed"                     # explicit 256qam-2/3 opt-in
 ```
 
 ## Envelope Protocol (Clip-Only)
