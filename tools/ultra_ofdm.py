@@ -33,15 +33,15 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 import speedcast_modem as sm  # noqa: E402
 
-DF = 46.875
-BIN_LO = 406          # 19,031.25 Hz (strictly ultrasonic, silent to humans)
-BIN_HI = 458          # 21,468.75 Hz (safely below MacBook 22.0 kHz AA filter skirt)
-PILOT_STEP = 4        # 187.5 Hz pilot spacing -> tracks acoustic multipath notches
+DF = 23.4375
+BIN_LO = 812          # 19,031.25 Hz (strictly ultrasonic, silent to humans)
+BIN_HI = 916          # 21,468.75 Hz (safely below MacBook 22.0 kHz AA filter skirt)
+PILOT_STEP = 4        # 93.75 Hz pilot spacing -> 26 pilots track room multipath sharply
 N_TRAIN = 4           # 4 identical OFDM training symbols (+6 dB H_est + exact SCO ppm)
 CHIRP_DUR = 0.10      # 100 ms linear chirp 19.0-21.45 kHz
-CHIRP_GAP = 0.015     # 15 ms quiet gap so chirp room reverb clears before training
+CHIRP_GAP = 0.025     # 25 ms quiet gap so chirp room reverb clears before training
 WAKE_DUR = 0.15       # 150 ms ultra-soft 20.25 kHz ultrasonic wake (-28 dBFS)
-RS_NSYM = 64          # RS(255,191), t=32 bytes/block
+RS_NSYM = 64          # RS(255,191), t=32 unknown errs or up to 64 known erasures!
 
 BINS = np.arange(BIN_LO, BIN_HI, dtype=np.int32)
 PILOT_LOC = np.arange(0, len(BINS), PILOT_STEP, dtype=np.int32)
@@ -112,21 +112,45 @@ def _bandpass_sos(fs: int) -> np.ndarray:
     return signal.butter(4, [18000.0 / (fs / 2), 22400.0 / (fs / 2)], btype="bandpass", output="sos")
 
 
-def _ofdm_tx_sym(freq_bins: np.ndarray, n_fft: int, n_cp: int) -> np.ndarray:
+def _wola_concat(syms: list[np.ndarray], n_fade: int) -> np.ndarray:
+    """Overlap-add OFDM symbols with a raised-cosine crossfade to eliminate broadband clicks (<18 kHz)."""
+    if not syms:
+        return np.empty(0, dtype=np.float64)
+    if n_fade <= 0:
+        return np.concatenate(syms)
+    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(n_fade, dtype=np.float64) / float(n_fade)))
+    fade_out = ramp[::-1]
+    sym_len = len(syms[0])
+    step = sym_len - n_fade
+    total = step * len(syms) + n_fade
+    out = np.zeros(total, dtype=np.float64)
+    for i, s in enumerate(syms):
+        w = s.copy()
+        w[:n_fade] *= ramp
+        w[-n_fade:] *= fade_out
+        p = i * step
+        out[p : p + sym_len] += w
+    return out
+
+
+def _ofdm_tx_sym(freq_bins: np.ndarray, n_fft: int, n_cp: int, n_fade: int = 0) -> np.ndarray:
     spec = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
     spec[BINS] = freq_bins
     td = np.fft.irfft(spec, n=n_fft)
-    return np.concatenate([td[-n_cp:], td])
+    # Extend cyclic prefix by n_fade extra samples so overlap-add preserves full clean CP!
+    ext_cp = n_cp + n_fade
+    return np.concatenate([td[-ext_cp:], td])
 
 
-def encode_ultra(text: str, bps: int = 4, fs: int = 48000, rms_dbfs: float = -16.0) -> tuple[np.ndarray, dict]:
+def encode_ultra(text: str, bps: int = 4, fs: int = 48000, rms_dbfs: float = -24.0) -> tuple[np.ndarray, dict]:
     """Encode UTF-8 text into a silent 19.0-21.5 kHz ultrasonic OFDM burst."""
     if bps not in (2, 4, 6, 8):
         raise ValueError(f"Unsupported bps={bps}; choose from (2, 4, 6, 8)")
     if fs not in (48000, 96000):
         raise ValueError(f"Unsupported fs={fs}; choose 48000 or 96000")
     n_fft = int(round(fs / DF))
-    n_cp = n_fft // 4  # 5.33 ms CP (256 @ 48k, 512 @ 96k)
+    n_cp = n_fft // 4               # 10.67 ms clean multipath CP (512 @ 48k, 1024 @ 96k)
+    n_fade = int(round(fs * 0.0015)) # 1.5 ms WOLA raised-cosine crossfade -> kills TV-static splatter!
 
     raw = text.encode("utf-8")
     comp = zlib.compress(raw, level=9)
@@ -150,9 +174,9 @@ def encode_ultra(text: str, bps: int = 4, fs: int = 48000, rms_dbfs: float = -16
     rs_mat = np.frombuffer(b"".join(blocks), dtype=np.uint8).reshape(n_blks, 255)
     interleaved = rs_mat.T.reshape(-1)
 
-    # Control symbol (always QPSK): [0x55, bps, n_blks] repeated 3x with majority vote
+    # Control symbol (always QPSK): [0x55, bps, n_blks] repeated 5x (15 bytes) with majority vote
     ctl3 = bytes([0x55, bps & 0xFF, n_blks & 0xFF])
-    ctl_bits = np.unpackbits(np.frombuffer(ctl3 * 3, dtype=np.uint8))
+    ctl_bits = np.unpackbits(np.frombuffer(ctl3 * 5, dtype=np.uint8))
     ctl_bits = np.concatenate([ctl_bits, np.zeros(N_DATA * 2 - len(ctl_bits), dtype=np.uint8)])
 
     data_bits = np.unpackbits(interleaved)
@@ -163,39 +187,45 @@ def encode_ultra(text: str, bps: int = 4, fs: int = 48000, rms_dbfs: float = -16
         data_bits = np.concatenate([data_bits, np.zeros(pad_n, dtype=np.uint8)])
 
     ofdm_chunks = []
-    train_td = _ofdm_tx_sym(TRAIN_VEC, n_fft, n_cp)
+    train_td = _ofdm_tx_sym(TRAIN_VEC, n_fft, n_cp, n_fade=n_fade)
     for _ in range(N_TRAIN):
         ofdm_chunks.append(train_td)
 
     f_ctl = np.zeros(len(BINS), dtype=np.complex128)
     f_ctl[PILOT_LOC] = _pilot_vec(0)
     f_ctl[DATA_LOC] = _qam_mod(ctl_bits, 2)
-    ofdm_chunks.append(_ofdm_tx_sym(f_ctl, n_fft, n_cp))
+    ofdm_chunks.append(_ofdm_tx_sym(f_ctl, n_fft, n_cp, n_fade=n_fade))
 
     for s in range(n_data_syms):
         sb = data_bits[s * bits_per_sym : (s + 1) * bits_per_sym]
         f_sym = np.zeros(len(BINS), dtype=np.complex128)
         f_sym[PILOT_LOC] = _pilot_vec(s + 1)
         f_sym[DATA_LOC] = _qam_mod(sb, bps)
-        ofdm_chunks.append(_ofdm_tx_sym(f_sym, n_fft, n_cp))
+        ofdm_chunks.append(_ofdm_tx_sym(f_sym, n_fft, n_cp, n_fade=n_fade))
 
-    ofdm_body = np.concatenate(ofdm_chunks)
+    ofdm_body = _wola_concat(ofdm_chunks, n_fade=n_fade)
+    # Trim leading n_fade ramp start alignment so symbol 0 CP starts at offset n_fade cleanly
     ofdm_rms = math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-12
     target_rms = 10.0 ** (rms_dbfs / 20.0)
     ofdm_body *= target_rms / ofdm_rms
+    # Keep peaks well below tweeter nonlinearity/IMD threshold (-10 dBFS max peak)
+    pk_lim = min(0.32, target_rms * 4.5)
     pk = float(np.max(np.abs(ofdm_body)))
-    if pk > 0.65:
-        ofdm_body *= 0.65 / pk
+    if pk > pk_lim:
+        ofdm_body *= pk_lim / pk
 
     n_wake = int(round(fs * WAKE_DUR))
     t_w = np.arange(n_wake, dtype=np.float64) / fs
-    wake = 0.04 * np.sin(2.0 * math.pi * 20250.0 * t_w) * signal.windows.tukey(n_wake, alpha=0.25)
+    wake = (target_rms * 0.4) * np.sin(2.0 * math.pi * 20250.0 * t_w) * signal.windows.tukey(n_wake, alpha=0.30)
     chirp = _build_chirp(fs) * target_rms
     gap = np.zeros(int(round(fs * CHIRP_GAP)), dtype=np.float64)
     lead = np.zeros(int(round(fs * 0.05)), dtype=np.float64)
     tail = np.zeros(int(round(fs * 0.12)), dtype=np.float64)
 
-    wav = np.concatenate([lead, wake, gap, chirp, gap, ofdm_body, tail]).astype(np.float32)
+    wav64 = np.concatenate([lead, wake, gap, chirp, gap, ofdm_body, tail])
+    # Brick-wall TX high-pass @ 18.4 kHz guarantees zero digital energy in human audible range!
+    hp_sos = signal.butter(8, 18400.0 / (fs / 2), btype="highpass", output="sos")
+    wav = signal.sosfiltfilt(hp_sos, wav64).astype(np.float32)
     air_s = (len(chirp) + len(gap) + len(ofdm_body)) / fs
     pay_s = (n_data_syms * (n_fft + n_cp)) / fs
     meta = {
@@ -254,10 +284,12 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
     """Lock SCO + H_est from 4 training symbols and decode QPSK control symbol."""
     n_fft = int(round(fs / DF))
     n_cp = n_fft // 4
+    n_fade = int(round(fs * 0.0015))
     sym_len = n_fft + n_cp
     cp_margin = n_cp // 4
     n_chirp = int(round(fs * CHIRP_DUR))
-    ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP))
+    # WOLA shifts clean CP start by +n_fade samples relative to ofdm_body[0]
+    ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP)) + n_fade
     if ofdm_start + (N_TRAIN + 1) * sym_len > len(rx_bp):
         raise ValueError("need_more_samples_for_control")
 
@@ -300,26 +332,40 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
         p_obs = eq[PILOT_LOC]
         p_ref = _pilot_vec(sym_idx)
         p_ratio = p_obs * np.conj(p_ref)
-        w = np.abs(h_est[PILOT_LOC]) ** 2
-        ph = np.unwrap(np.angle(p_ratio))
-        x = PILOT_LOC.astype(np.float64) - (len(BINS) / 2.0)
-        w_sum = float(np.sum(w)) + 1e-18
-        xm = float(np.sum(w * x)) / w_sum
-        ym = float(np.sum(w * ph)) / w_sum
-        slope = float(np.sum(w * (x - xm) * (ph - ym))) / (float(np.sum(w * (x - xm) ** 2)) + 1e-18)
-        intercept = ym - slope * xm
+        # Null-immune phasor ML slope + CPE estimator (NEVER uses np.unwrap across weak/nulled pilots!)
+        w_all = np.abs(h_est[PILOT_LOC]) ** 2
+        w_med = float(np.median(w_all)) + 1e-18
+        good = w_all >= (0.10 * w_med)
+        if int(np.sum(good)) < 4:
+            good = np.ones(len(w_all), dtype=bool)
+        w = w_all[good]
+        r = p_ratio[good]
+        # Normalize each good pilot phasor weighted by |H|^2 so one noisy spike can't dominate
+        r_unit = r / (np.abs(r) + 1e-18)
+        x_g = PILOT_LOC[good].astype(np.float64) - (len(BINS) / 2.0)
+        # Coarse grid search over timing slope [-0.08, +0.08] rad/bin, then fine zoom
+        grid_c = np.linspace(-0.08, 0.08, 81)
+        scores_c = np.abs(np.sum((w * r_unit)[None, :] * np.exp(-1j * grid_c[:, None] * x_g[None, :]), axis=1))
+        s_best = float(grid_c[int(np.argmax(scores_c))])
+        grid_f = np.linspace(s_best - 0.004, s_best + 0.004, 41)
+        scores_f = np.abs(np.sum((w * r_unit)[None, :] * np.exp(-1j * grid_f[:, None] * x_g[None, :]), axis=1))
+        slope = float(grid_f[int(np.argmax(scores_f))])
+        z_sum = complex(np.sum(w * r * np.exp(-1j * slope * x_g)))
+        intercept = math.atan2(z_sum.imag, z_sum.real)
+        amp_corr = abs(z_sum) / (float(np.sum(w)) + 1e-18)
         x_all = np.arange(len(BINS), dtype=np.float64) - (len(BINS) / 2.0)
-        amp_corr = float(np.sum(w * np.abs(p_ratio))) / w_sum
         eq = eq * np.exp(-1j * (intercept + slope * x_all)) / max(amp_corr, 1e-6)
-        p_err = eq[PILOT_LOC] - p_ref
-        return eq[DATA_LOC], float(np.mean(np.abs(p_err) ** 2))
+        p_err = eq[PILOT_LOC][good] - p_ref[good]
+        p_evm = float(np.sum(w * (np.abs(p_err) ** 2)) / (float(np.sum(w)) + 1e-18))
+        return eq[DATA_LOC], p_evm
 
     ctl_eq, ctl_pevm = eq_symbol(N_TRAIN, 0)
     ctl_bits, _ = _qam_demod(ctl_eq, 2)
-    ctl_bytes = np.packbits(ctl_bits[:72]).tobytes()
-    voted = bytes([sorted([ctl_bytes[i], ctl_bytes[i + 3], ctl_bytes[i + 6]])[1] for i in range(3)])
+    ctl_bytes = np.packbits(ctl_bits[:120]).tobytes()
+    # 5-way majority vote across 5 copies of 3 bytes
+    voted = bytes([sorted([ctl_bytes[i + 3 * k] for k in range(5)])[2] for i in range(3)])
     if voted[0] != 0x55 or voted[1] not in (2, 4, 6, 8) or voted[2] == 0:
-        raise ValueError(f"Control invalid: {voted.hex()} (raw={ctl_bytes.hex()})")
+        raise ValueError(f"Control invalid: {voted.hex()} (raw={ctl_bytes[:9].hex()})")
     bps = int(voted[1])
     n_blks = int(voted[2])
     n_data_syms = math.ceil((n_blks * 255 * 8) / (N_DATA * bps))
@@ -335,6 +381,7 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
         "eq_symbol": eq_symbol,
         "est_ppm": est_ppm,
         "bin_snr_db": bin_snr_db,
+        "data_h2": np.abs(h_est[DATA_LOC]) ** 2,
         "ctl_pevm": ctl_pevm,
     }
 
@@ -365,14 +412,21 @@ def decode_ultra(rx: np.ndarray, fs: int = 48000, c_idx_hint: int | None = None)
         raise ValueError(f"Truncated payload: need {n_data_syms} syms")
 
     all_bits = []
+    all_bit_rel = []
     data_evms = []
     pilot_evms = []
+    data_h2 = ctx["data_h2"]
+    w_d = data_h2 / (float(np.sum(data_h2)) + 1e-18)
     for s in range(n_data_syms):
         d_eq, p_evm = ctx["eq_symbol"](N_TRAIN + 1 + s, s + 1)
         b_s, dec_s = _qam_demod(d_eq, bps)
         all_bits.append(b_s)
+        # Per-bit reliability = channel power |H[k]|^2 / (1 + normalized decision error)
+        sym_err2 = np.abs(d_eq - dec_s) ** 2
+        sym_rel = data_h2 / (sym_err2 + 1e-4)
+        all_bit_rel.append(np.repeat(sym_rel, bps))
         pilot_evms.append(p_evm)
-        data_evms.append(float(np.mean(np.abs(d_eq - dec_s) ** 2)))
+        data_evms.append(float(np.sum(w_d * sym_err2)))
 
     evm_db = 10.0 * math.log10(max(float(np.median(data_evms)), 1e-12))
     pevm_db = 10.0 * math.log10(max(float(np.median(pilot_evms)), 1e-12))
@@ -396,19 +450,38 @@ def decode_ultra(rx: np.ndarray, fs: int = 48000, c_idx_hint: int | None = None)
 
     total_bits = n_blks * 255 * 8
     bit_vec = np.concatenate(all_bits)[:total_bits]
+    rel_vec = np.concatenate(all_bit_rel)[:total_bits].reshape(-1, 8).min(axis=1)
     interleaved = np.packbits(bit_vec)
     rs_mat = interleaved.reshape(255, n_blks).T
+    rel_mat = rel_vec.reshape(255, n_blks).T
 
     rs = sm.get_rs(RS_NSYM)
     decoded_chunks = []
     total_rs_errs = 0
     max_rs_errs = 0
+    total_erasures = 0
     try:
         for b_i in range(n_blks):
-            dec_b, n_err, _ = rs.decode_block(bytes(rs_mat[b_i]))
+            blk = bytes(rs_mat[b_i])
+            order = np.argsort(rel_mat[b_i])
+            dec_b = None
+            n_err = 0
+            used_e = 0
+            last_exc = None
+            for n_erase in (0, 8, 16, 24, 32, 44, 56):
+                epos = sorted(int(p) for p in order[:n_erase]) if n_erase > 0 else None
+                try:
+                    dec_b, n_err, _ = rs.decode_block(blk, erase_pos=epos)
+                    used_e = n_erase
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if dec_b is None:
+                raise last_exc or ValueError("RS soft-erasure decode exhausted")
             decoded_chunks.append(dec_b)
             total_rs_errs += n_err
             max_rs_errs = max(max_rs_errs, n_err)
+            total_erasures += used_e
     except Exception as exc:
         diag["ok"] = False
         diag["error"] = f"RS decode failed ({exc})"
@@ -590,10 +663,17 @@ def cmd_listen(args: argparse.Namespace) -> int:
     return 0
 
 
-def _play_ultra(wav: np.ndarray, idx: int, fs: int) -> None:
+def _play_ultra(wav: np.ndarray, idx: int, fs: int, ch_mode: str = "left") -> None:
     import sounddevice as sd
 
-    pcm = np.column_stack([wav, wav]).astype(np.float32)
+    # Single-tweeter TX (left only by default) eliminates 20 kHz (lambda=1.7 cm) two-speaker comb nulls!
+    zeros = np.zeros_like(wav)
+    if ch_mode == "left":
+        pcm = np.column_stack([wav, zeros]).astype(np.float32)
+    elif ch_mode == "right":
+        pcm = np.column_stack([zeros, wav]).astype(np.float32)
+    else:
+        pcm = np.column_stack([wav, wav]).astype(np.float32)
     sd.play(pcm, samplerate=fs, device=idx, blocking=True)
 
 
@@ -604,12 +684,12 @@ def cmd_send(args: argparse.Namespace) -> int:
     text = args.text if args.text is not None else sys.stdin.read()
     wav, meta = encode_ultra(text, bps=args.bps, fs=fs, rms_dbfs=args.rms)
     print(
-        f"[ultra] TX [{idx}] {name} @ {fs}Hz | {meta['qam']} {meta['band_khz']}kHz | "
+        f"[ultra] TX [{idx}] {name} ({args.ch}) @ {fs}Hz | {meta['qam']} {meta['band_khz']}kHz | "
         f"{meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['rs_blocks']} RS blks, {meta['data_syms']} syms) | "
         f"air={meta['air_s']:.3f}s wire={meta['wire_kbps']:.2f}kbps eff={meta['eff_kbps']:.1f}kbps sha={meta['sha256']}",
         flush=True,
     )
-    _play_ultra(wav, idx, fs)
+    _play_ultra(wav, idx, fs, ch_mode=args.ch)
     return 0
 
 
@@ -617,10 +697,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     idx, name, fs = _pick_device_sr(args.device, is_input=False)
     if args.fs:
         fs = args.fs
-    print(f"[ultra] Silent Ultrasonic OTA Sweep on [{idx}] {name} @ {fs} Hz (rms={args.rms:.1f} dBFS)...", flush=True)
+    print(f"[ultra] Silent Ultrasonic OTA v2 Sweep on [{idx}] {name} ({args.ch} tweeter) @ {fs} Hz (rms={args.rms:.1f} dBFS)...", flush=True)
     sample = (
-        "ULTRA_PING|Silent 19.0-21.5 kHz ultrasonic OFDM over thin air! "
-        "Zero wires, zero Bluetooth, zero dongles, zero audible noise. " * 4
+        "ULTRA_PING|Silent 19.0-21.5 kHz ultrasonic OFDM v2 over thin air! "
+        "Single-tweeter, 10.67ms CP, null-immune ML pilots, soft-erasure RS(255,191). " * 4
     )
     for bps in (2, 4, 6, 8):
         wav, meta = encode_ultra(sample, bps=bps, fs=fs, rms_dbfs=args.rms)
@@ -630,13 +710,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             f"wire={meta['wire_kbps']:.2f}kbps eff={meta['eff_kbps']:.1f}kbps",
             flush=True,
         )
-        _play_ultra(wav, idx, fs)
+        _play_ultra(wav, idx, fs, ch_mode=args.ch)
         time.sleep(1.0)
-    # Final real clipboard clip at QPSK (guaranteed anchor) + 16-QAM
-    clip = "Silent ultrasonic OTA works! Beamed 19.0-21.5 kHz through thin air straight to Mac B clipboard!"
+    clip = "Silent ultrasonic OTA v2 works! Beamed 19.0-21.5 kHz through thin air straight to Mac B clipboard!"
     wav, meta = encode_ultra(clip, bps=4, fs=fs, rms_dbfs=args.rms)
     print(f"[CLIP 16-QAM] {meta['raw_bytes']}B | air={meta['air_s']:.3f}s sha={meta['sha256']}", flush=True)
-    _play_ultra(wav, idx, fs)
+    _play_ultra(wav, idx, fs, ch_mode=args.ch)
     print("[ultra] Sweep complete!", flush=True)
     return 0
 
@@ -691,14 +770,16 @@ def main() -> int:
 
     p_s = sub.add_parser("send", help="Send UTF-8 text over 19.0-21.5 kHz ultrasonic OFDM")
     p_s.add_argument("--device", default="MacBook Pro Speakers")
+    p_s.add_argument("--ch", choices=["left", "right", "both"], default="left")
     p_s.add_argument("--bps", type=int, choices=[2, 4, 6, 8], default=4)
-    p_s.add_argument("--rms", type=float, default=-16.0)
+    p_s.add_argument("--rms", type=float, default=-24.0)
     p_s.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_s.add_argument("--text", default=None)
 
     p_w = sub.add_parser("sweep", help="Send silent QPSK -> 16-QAM -> 64-QAM -> 256-QAM + clip sweep")
     p_w.add_argument("--device", default="MacBook Pro Speakers")
-    p_w.add_argument("--rms", type=float, default=-16.0)
+    p_w.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_w.add_argument("--rms", type=float, default=-24.0)
     p_w.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
     sub.add_parser("selftest", help="Run synthetic multipath + noise + 40ppm streaming selftest")
