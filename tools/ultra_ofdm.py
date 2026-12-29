@@ -21,19 +21,23 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import hashlib
+import json
 import math
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
 
 import numpy as np
 from scipy import signal
+from scipy.io import wavfile
 
 for _cand_dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent):
     if (_cand_dir / "speedcast_modem.py").exists() and str(_cand_dir) not in sys.path:
@@ -531,6 +535,7 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
     all_idx = np.arange(len(BINS), dtype=np.float64)
     # Per-bin noise floor from training (in raw FFT power units)
     base_noise_bin = np.maximum(tr_noise, float(np.median(tr_noise)) * 0.1 + 1e-18)
+    slope_log: list[tuple[int, float]] = []
 
     def eq_symbol(sym_pos: int, sym_idx: int) -> tuple[np.ndarray, np.ndarray, float]:
         nonlocal h_cur
@@ -558,6 +563,7 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
         grid_f = np.linspace(s_best - 0.004, s_best + 0.004, 41)
         scores_f = np.abs(np.sum((w * r_unit)[None, :] * np.exp(-1j * grid_f[:, None] * x_g[None, :]), axis=1))
         slope = float(grid_f[int(np.argmax(scores_f))])
+        slope_log.append((sym_idx, slope))
         z_sum = complex(np.sum(w * r * np.exp(-1j * slope * x_g)))
         intercept = math.atan2(z_sum.imag, z_sum.real)
         amp_corr = abs(z_sum) / (float(np.sum(w)) + 1e-18)
@@ -601,16 +607,304 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
         "mode": mode,
         "n_blks": n_blks,
         "n_data_syms": n_data_syms,
+        "ofdm_start": ofdm_start,
         "total_end_in_rx": total_end_in_rx,
         "work_start": work_start,
         "rx_work": rx_work,
         "sym_len": sym_len,
         "eq_symbol": eq_symbol,
         "est_ppm": est_ppm,
+        "bin_snr_lin": bin_snr_lin,
         "bin_snr_db": bin_snr_db,
+        "h_est": h_est,
         "data_h2": np.abs(h_est[DATA_LOC]) ** 2,
         "ctl_pevm": ctl_pevm,
+        "slope_log": slope_log,
     }
+
+
+def estimate_delay_spread_ms(h_bins: np.ndarray, df: float = DF, pad_mult: int = 8) -> dict:
+    """Estimate acoustic CIR delay spread (tau_rms_ms, t90_ms, t99_ms) from complex frequency response."""
+    h = np.asarray(h_bins, dtype=np.complex128)
+    n_bins = len(h)
+    if n_bins < 8:
+        return {"tau_rms_ms": 0.0, "t90_ms": 0.0, "t99_ms": 0.0, "peak_idx": 0}
+    win = np.hanning(n_bins)
+    n_ifft = max(256, int(2 ** math.ceil(math.log2(n_bins * pad_mult))))
+    cir = np.fft.ifft(h * win, n=n_ifft)
+    pwr = np.abs(cir) ** 2
+    dt_ms = (1000.0 / (n_bins * df)) * (n_bins / float(n_ifft))
+    pk = int(np.argmax(pwr))
+    # Circularly roll so main direct arrival is at index 0; inspect forward 25 ms causal window
+    pwr_roll = np.roll(pwr, -pk)
+    n_fwd = min(n_ifft // 2, int(round(25.0 / dt_ms)))
+    # Noise floor from quiet late region (60%-90% of IFFT circle, away from direct & reverb)
+    q_lo, q_hi = int(0.60 * n_ifft), int(0.90 * n_ifft)
+    n_floor = float(np.median(pwr_roll[q_lo:q_hi])) if q_hi > q_lo else 0.0
+    p_fwd = np.maximum(pwr_roll[:n_fwd] - 3.0 * n_floor, 0.0)
+    tot = float(np.sum(p_fwd))
+    if tot <= 1e-30:
+        return {"tau_rms_ms": 0.0, "t90_ms": 0.0, "t99_ms": 0.0, "peak_idx": pk}
+    t_ms = np.arange(n_fwd, dtype=np.float64) * dt_ms
+    w = p_fwd / tot
+    tau_mean = float(np.sum(w * t_ms))
+    tau_rms = math.sqrt(max(0.0, float(np.sum(w * (t_ms - tau_mean) ** 2))))
+    cdf = np.cumsum(w)
+    t90 = float(t_ms[int(np.searchsorted(cdf, 0.90))])
+    t99 = float(t_ms[min(n_fwd - 1, int(np.searchsorted(cdf, 0.99)))])
+    return {
+        "tau_rms_ms": round(tau_rms, 2),
+        "t90_ms": round(t90, 2),
+        "t99_ms": round(t99, 2),
+        "peak_idx": pk,
+    }
+
+
+def waterfilling_capacity_kbps(gamma_lin: np.ndarray, df: float = DF) -> dict:
+    """Compute equal-power capacity, optimal water-filling capacity, and PPV finite-blocklength stats."""
+    g = np.maximum(np.asarray(gamma_lin, dtype=np.float64), 0.0)
+    n_bins = len(g)
+    if n_bins == 0:
+        return {"c_equal_kbps": 0.0, "c_wf_kbps": 0.0, "disp_v": 0.0}
+    c_eq = float(np.sum(np.log2(1.0 + g))) * df / 1000.0
+    # Water-filling under total power constraint sum(p_k) = n_bins (unit average power per bin)
+    pos = g > 1e-12
+    if not np.any(pos):
+        return {"c_equal_kbps": 0.0, "c_wf_kbps": 0.0, "disp_v": 0.0}
+    inv_g = np.sort(1.0 / g[pos])
+    m = len(inv_g)
+    # Find water level mu: sum_i max(0, mu - inv_g[i]) = n_bins
+    csum = np.cumsum(inv_g)
+    mu = (n_bins + csum[-1]) / m
+    for k in range(m, 0, -1):
+        cand = (n_bins + csum[k - 1]) / k
+        if cand > inv_g[k - 1] and (k == m or cand <= inv_g[k]):
+            mu = cand
+            break
+    p_wf = np.maximum(0.0, mu - (1.0 / np.maximum(g, 1e-18)))
+    p_wf[~pos] = 0.0
+    g_wf = p_wf * g
+    c_wf = float(np.sum(np.log2(1.0 + g_wf))) * df / 1000.0
+    log2e_sq = (1.0 / math.log(2.0)) ** 2
+    disp_v = float(np.sum(1.0 - (1.0 + g_wf) ** (-2.0))) * log2e_sq
+    return {
+        "c_equal_kbps": round(c_eq, 2),
+        "c_wf_kbps": round(c_wf, 2),
+        "disp_v": round(disp_v, 3),
+    }
+
+
+def measure_acoustic_audible_bands(rx_seg: np.ndarray, fs: int) -> dict:
+    """Measure Mac B mic energy in full audible (0.2-17.5k), quadratic IMD (0.2-2.6k), cubic skirt (15-18.2k), and in-band."""
+    x = np.asarray(rx_seg, dtype=np.float64)
+    if len(x) < 256:
+        return {
+            "audible_dbfs": -120.0,
+            "imd_quad_dbfs": -120.0,
+            "imd_cubic_dbfs": -120.0,
+            "inband_dbfs": -120.0,
+            "audible_ratio_db": -120.0,
+        }
+    win = np.hanning(len(x))
+    w_pow = float(np.mean(win ** 2))
+    spec = np.fft.rfft(x * win)
+    # Parseval scaling: mean(x^2) = sum(psd_bin) where one-sided bin power = 2*|X[k]|^2 / (N^2 * w_pow)
+    n = len(x)
+    p_bin = (2.0 * (np.abs(spec) ** 2)) / (float(n) ** 2 * w_pow + 1e-30)
+    p_bin[0] *= 0.5
+    if n % 2 == 0:
+        p_bin[-1] *= 0.5
+    freqs = np.fft.rfftfreq(n, 1.0 / fs)
+
+    def _band_pwr(f_lo: float, f_hi: float) -> float:
+        m = (freqs >= f_lo) & (freqs <= f_hi)
+        return float(np.sum(p_bin[m])) if np.any(m) else 0.0
+
+    p_aud = _band_pwr(200.0, 17500.0)
+    p_quad = _band_pwr(200.0, 2600.0)
+    p_cubic = _band_pwr(15000.0, 18200.0)
+    p_in = _band_pwr(19000.0, 21500.0)
+    eps = 1e-18
+    return {
+        "audible_dbfs": round(10.0 * math.log10(p_aud + eps), 1),
+        "imd_quad_dbfs": round(10.0 * math.log10(p_quad + eps), 1),
+        "imd_cubic_dbfs": round(10.0 * math.log10(p_cubic + eps), 1),
+        "inband_dbfs": round(10.0 * math.log10(p_in + eps), 1),
+        "audible_ratio_db": round(10.0 * math.log10((p_aud + eps) / (p_in + eps)), 1),
+    }
+
+
+class Float32WavWriter:
+    """Crash/Ctrl-C-safe streaming RIFF IEEE_FLOAT (32-bit float) WAV writer."""
+
+    def __init__(self, path: str | Path, fs: int, channels: int = 1):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fs = int(fs)
+        self.channels = int(channels)
+        self.n_frames = 0
+        self._fp = self.path.open("wb")
+        self._write_header(0)
+        self._last_flush_frames = 0
+
+    def _write_header(self, data_bytes: int) -> None:
+        block_align = self.channels * 4
+        byte_rate = self.fs * block_align
+        # Standard RIFF WAVE IEEE_FLOAT header (44 bytes; fmt chunk=16, format tag=3)
+        hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            3,  # WAVE_FORMAT_IEEE_FLOAT
+            self.channels,
+            self.fs,
+            byte_rate,
+            block_align,
+            32,
+            b"data",
+            data_bytes,
+        )
+        self._fp.seek(0)
+        self._fp.write(hdr)
+
+    def write(self, samples: np.ndarray) -> None:
+        arr = np.ascontiguousarray(samples, dtype=np.float32)
+        if self.channels == 1 and arr.ndim == 2:
+            arr = arr[:, 0]
+        raw = arr.tobytes()
+        self._fp.seek(0, 2)
+        self._fp.write(raw)
+        self.n_frames += int(arr.shape[0])
+        # Periodically update header (~every 1s) so SIGINT/crash still yields a valid WAV
+        if (self.n_frames - self._last_flush_frames) >= self.fs:
+            self._sync_header()
+
+    def _sync_header(self) -> None:
+        data_bytes = self.n_frames * self.channels * 4
+        self._write_header(data_bytes)
+        self._fp.flush()
+        self._last_flush_frames = self.n_frames
+
+    def close(self) -> None:
+        if self._fp and not self._fp.closed:
+            self._sync_header()
+            self._fp.close()
+
+    def __enter__(self) -> "Float32WavWriter":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+def read_wav_f32(path: str | Path) -> tuple[int, np.ndarray]:
+    """Read any PCM or IEEE_FLOAT WAV file as (fs, float64 array scaled to [-1, 1])."""
+    fs, data = wavfile.read(str(path))
+    if np.issubdtype(data.dtype, np.floating):
+        arr = data.astype(np.float64)
+    elif data.dtype == np.int16:
+        arr = data.astype(np.float64) / 32768.0
+    elif data.dtype == np.int32:
+        arr = data.astype(np.float64) / 2147483648.0
+    elif data.dtype == np.uint8:
+        arr = (data.astype(np.float64) - 128.0) / 128.0
+    else:
+        arr = data.astype(np.float64)
+    if arr.ndim == 2:
+        arr = arr[:, 0]
+    return int(fs), arr
+
+
+class CoreAudioSampleRateGuard:
+    """Switch macOS CoreAudio hardware nominal sample rate (nsrt) so PortAudio does not silently resample,
+    and restore the device's original hardware sample rate cleanly on exit."""
+
+    def __init__(self, device_name: str, target_fs: int | None, is_input: bool = True):
+        self.device_name = device_name
+        self.target_fs = int(target_fs) if target_fs else None
+        self.is_input = is_input
+        self.device_id: int | None = None
+        self.orig_fs: float | None = None
+        self.active_fs: float | None = None
+        self.switched = False
+        self._ca = None
+
+    @staticmethod
+    def _fcc(s: str) -> int:
+        return struct.unpack(">I", s.encode("ascii"))[0]
+
+    def _find_ca_device_id(self) -> int | None:
+        try:
+            spv1 = sm._get_shannon_phy()
+            devs = spv1.list_coreaudio_devices()
+        except Exception:
+            return None
+        key = "in_channels" if self.is_input else "out_channels"
+        q = self.device_name.lower()
+        for d in devs:
+            if int(d.get(key, 0)) > 0 and str(d.get("name", "")).lower() == q:
+                return int(d["device_id"])
+        for d in devs:
+            if int(d.get(key, 0)) > 0 and q in str(d.get("name", "")).lower():
+                return int(d["device_id"])
+        return None
+
+    def _get_nsrt(self, dev_id: int) -> float | None:
+        if self._ca is None:
+            return None
+        class _AOPA(ctypes.Structure):
+            _fields_ = [("mSelector", ctypes.c_uint32), ("mScope", ctypes.c_uint32), ("mElement", ctypes.c_uint32)]
+        addr = _AOPA(self._fcc("nsrt"), self._fcc("glob"), 0)
+        val = ctypes.c_double(0.0)
+        sz = ctypes.c_uint32(8)
+        err = self._ca.AudioObjectGetPropertyData(
+            ctypes.c_uint32(dev_id), ctypes.byref(addr), 0, None, ctypes.byref(sz), ctypes.byref(val)
+        )
+        return float(val.value) if err == 0 else None
+
+    def _set_nsrt(self, dev_id: int, sr: float) -> bool:
+        if self._ca is None:
+            return False
+        class _AOPA(ctypes.Structure):
+            _fields_ = [("mSelector", ctypes.c_uint32), ("mScope", ctypes.c_uint32), ("mElement", ctypes.c_uint32)]
+        addr = _AOPA(self._fcc("nsrt"), self._fcc("glob"), 0)
+        val = ctypes.c_double(float(sr))
+        err = self._ca.AudioObjectSetPropertyData(
+            ctypes.c_uint32(dev_id), ctypes.byref(addr), 0, None, ctypes.c_uint32(8), ctypes.byref(val)
+        )
+        return err == 0
+
+    def query_current_fs(self) -> float | None:
+        if self.device_id is None:
+            return None
+        return self._get_nsrt(self.device_id)
+
+    def __enter__(self) -> "CoreAudioSampleRateGuard":
+        if sys.platform != "darwin":
+            return self
+        try:
+            self._ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        except OSError:
+            return self
+        self.device_id = self._find_ca_device_id()
+        if self.device_id is None:
+            return self
+        self.orig_fs = self._get_nsrt(self.device_id)
+        self.active_fs = self.orig_fs
+        if self.target_fs and self.orig_fs and abs(self.orig_fs - self.target_fs) > 1.0:
+            if self._set_nsrt(self.device_id, float(self.target_fs)):
+                time.sleep(0.12)
+                self.active_fs = self._get_nsrt(self.device_id)
+                self.switched = self.active_fs is not None and abs(self.active_fs - self.target_fs) <= 1.0
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self.switched and self.device_id is not None and self.orig_fs is not None:
+            self._set_nsrt(self.device_id, self.orig_fs)
+            time.sleep(0.08)
 
 
 def decode_ultra(rx: np.ndarray, fs: int = 48000, c_idx_hint: int | None = None) -> dict:
@@ -653,20 +947,45 @@ def decode_ultra(rx: np.ndarray, fs: int = 48000, c_idx_hint: int | None = None)
     evm_db = 10.0 * math.log10(max(float(np.median(data_evms)), 1e-12))
     pevm_db = 10.0 * math.log10(max(float(np.median(pilot_evms)), 1e-12))
     bin_snr_db = ctx["bin_snr_db"]
+    ds_info = estimate_delay_spread_ms(ctx["h_est"])
+    cap_info = waterfilling_capacity_kbps(ctx["bin_snr_lin"])
+    seg_s = max(0, min(len(rx), ctx["ofdm_start"]))
+    seg_e = max(seg_s + 256, min(len(rx), ctx["total_end_in_rx"]))
+    aud_info = measure_acoustic_audible_bands(rx[seg_s:seg_e], fs)
+    # Cumulative pilot phase slope over payload -> residual clock ppm drift
+    slopes = [sl for _, sl in ctx["slope_log"][1:]]
+    if len(slopes) >= 2:
+        cum_sl = np.cumsum(slopes)
+        t_sym_s = ctx["sym_len"] / float(fs)
+        dslope_per_sym = float(np.polyfit(np.arange(len(cum_sl), dtype=np.float64), cum_sl, 1)[0])
+        ppm_resid = (dslope_per_sym / (2.0 * math.pi * DF * t_sym_s)) * 1e6
+    else:
+        ppm_resid = 0.0
     diag = {
         "phy": PHY_VERSION,
         "mode": mode.name,
         "qam": f"{1 << mode.bps}-QAM",
         "rate": mode.rate_label,
         "rs_blocks": n_blks,
+        "data_syms": n_data_syms,
         "evm_db": round(evm_db, 1),
         "pilot_evm_db": round(pevm_db, 1),
         "ppm": round(ctx["est_ppm"], 1),
+        "ppm_resid": round(ppm_resid, 2),
         "bin_snr": (
             round(float(np.min(bin_snr_db)), 1),
             round(float(np.median(bin_snr_db)), 1),
             round(float(np.max(bin_snr_db)), 1),
         ),
+        "bin_snr_db_vec": [round(float(v), 2) for v in bin_snr_db],
+        "tau_rms_ms": ds_info["tau_rms_ms"],
+        "t99_ms": ds_info["t99_ms"],
+        "c_wf_kbps": cap_info["c_wf_kbps"],
+        "c_equal_kbps": cap_info["c_equal_kbps"],
+        "audible_dbfs": aud_info["audible_dbfs"],
+        "audible_ratio_db": aud_info["audible_ratio_db"],
+        "imd_quad_dbfs": aud_info["imd_quad_dbfs"],
+        "imd_cubic_dbfs": aud_info["imd_cubic_dbfs"],
         "chirp_snr": round(chirp_snr, 1),
         "nc": round(nc, 3),
         "end_sample": ctx["total_end_in_rx"],
@@ -733,6 +1052,7 @@ def decode_ultra(rx: np.ndarray, fs: int = 48000, c_idx_hint: int | None = None)
         "text": text,
         "codec": sm.CODEC_NAMES.get(codec_id, str(codec_id)),
         "raw_bytes": len(raw),
+        "body_bytes": len(body),
         "rs_errs": total_rs_errs,
         "rs_max": max_rs_errs,
         "decode_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -850,6 +1170,28 @@ def play_ultra(wav: np.ndarray, idx: int, fs: int, ch_mode: str = "left") -> Non
     sd.play(pcm, samplerate=fs, device=idx, blocking=True)
 
 
+def _format_event_line(ts: str, ev: dict, tag: str) -> str:
+    snrs = ev.get("bin_snr")
+    if ev.get("ok"):
+        aud_s = f" | aud={ev['audible_ratio_db']:+.1f}dB({ev['audible_dbfs']:.1f})" if "audible_ratio_db" in ev else ""
+        tm_s = f" | Tm={ev['tau_rms_ms']:.1f}/{ev['t99_ms']:.1f}ms Cwf={ev['c_wf_kbps']:.1f}k" if "t99_ms" in ev else ""
+        return (
+            f"[{ts}] {tag} | {ev['mode']:>10s} | EVM={ev['evm_db']:5.1f}dB (pil={ev['pilot_evm_db']:5.1f}dB) | "
+            f"binSNR={snrs[0]:.0f}/{snrs[1]:.0f}/{snrs[2]:.0f}dB | ppm={ev['ppm']:+5.1f}({ev.get('ppm_resid', 0.0):+.1f}) | "
+            f"RS={ev['rs_errs']}(max={ev['rs_max']}/8) | {ev['raw_bytes']}B {ev['codec']} "
+            f"({ev['decode_ms']:.0f}ms) sha={ev['sha256']}{tm_s}{aud_s}"
+        )
+    snr_s = f" | binSNR={snrs[0]:.0f}/{snrs[1]:.0f}/{snrs[2]:.0f}dB" if snrs else ""
+    evm_s = f" | EVM={ev['evm_db']}dB pil={ev['pilot_evm_db']}dB" if "evm_db" in ev else ""
+    ppm_s = f" | ppm={ev['ppm']:+.1f}" if "ppm" in ev else ""
+    aud_s = f" | aud={ev['audible_ratio_db']:+.1f}dB" if "audible_ratio_db" in ev else ""
+    tm_s = f" | Tm={ev['tau_rms_ms']:.1f}/{ev['t99_ms']:.1f}ms" if "t99_ms" in ev else ""
+    return (
+        f"[{ts}] FAIL | {ev.get('mode', '?')}{evm_s}{snr_s}{ppm_s}{tm_s}{aud_s} | "
+        f"chirp={ev.get('chirp_snr', 0):.0f} nc={ev.get('nc', 0):.2f} | {ev.get('error')}"
+    )
+
+
 def cmd_listen(args: argparse.Namespace) -> int:
     import sounddevice as sd
 
@@ -859,57 +1201,103 @@ def cmd_listen(args: argparse.Namespace) -> int:
     listener = UltraStreamListener(fs=fs)
     chunk_n = int(fs * 0.10)
     has_pbcopy = bool(shutil.which("pbcopy")) and not args.no_pbcopy
-    print(
-        f"[ultra {PHY_VERSION}] Listening on [{idx}] {name} @ {fs} Hz | band {BIN_LO*DF/1000:.2f}-{BIN_HI*DF/1000:.2f} kHz "
-        f"(RAM pbcopy={'ON' if has_pbcopy else 'OFF'}; Ctrl+C to stop)",
-        flush=True,
-    )
-    rx_num = 0
-    last_sha: str | None = None
-    last_ts = 0.0
-    with sd.InputStream(device=idx, channels=1, samplerate=fs, dtype="float32", blocksize=chunk_n) as stream:
+    wav_writer: Float32WavWriter | None = None
+    jsonl_fp = None
+    if args.save_wav:
+        wav_writer = Float32WavWriter(args.save_wav, fs=fs, channels=1)
+    if args.diag_jsonl:
+        jp = Path(args.diag_jsonl)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jsonl_fp = jp.open("a", encoding="utf-8")
+
+    with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=True) as sr_guard:
+        hw_fs = sr_guard.query_current_fs()
+        hw_note = f" (CoreAudio HW={hw_fs:.0f}Hz)" if hw_fs else ""
+        save_note = f" | save_wav={args.save_wav}" if args.save_wav else ""
+        print(
+            f"[ultra {PHY_VERSION}] Listening on [{idx}] {name} @ {fs} Hz{hw_note} | "
+            f"band {BIN_LO*DF/1000:.2f}-{BIN_HI*DF/1000:.2f} kHz "
+            f"(RAM pbcopy={'ON' if has_pbcopy else 'OFF'}{save_note}; Ctrl+C to stop)",
+            flush=True,
+        )
+        if hw_fs and abs(hw_fs - fs) > 1.0:
+            print(
+                f"[ultra] WARNING: Hardware mic nominal rate is {hw_fs:.0f} Hz != requested {fs} Hz "
+                f"(macOS AUHAL is software-resampling; check Audio MIDI Setup).",
+                file=sys.stderr,
+                flush=True,
+            )
+        rx_num = 0
+        last_sha: str | None = None
+        last_ts = 0.0
         try:
-            while True:
-                data, _ = stream.read(chunk_n)
-                events = listener.feed(data[:, 0])
-                for ev in events:
-                    ts = time.strftime("%H:%M:%S")
-                    if ev.get("ok"):
-                        txt = ev["text"]
-                        is_ping = txt.startswith("ULTRA_PING|")
-                        now_m = time.monotonic()
-                        if not is_ping and ev["sha256"] == last_sha and (now_m - last_ts) < 3.0:
-                            print(f"[{ts}] DUP ignored sha={ev['sha256']}", flush=True)
-                            continue
-                        rx_num += 1
-                        if has_pbcopy and not is_ping:
-                            subprocess.run(["pbcopy"], input=txt.encode("utf-8"), check=False)
-                            last_sha = ev["sha256"]
-                            last_ts = now_m
-                        tag = "PING OK" if is_ping else f"CLIP OK #{rx_num} -> pbcopy(RAM)"
-                        snrs = ev["bin_snr"]
-                        print(
-                            f"[{ts}] {tag} | {ev['mode']:>10s} | EVM={ev['evm_db']:5.1f}dB (pil={ev['pilot_evm_db']:5.1f}dB) | "
-                            f"binSNR={snrs[0]:.0f}/{snrs[1]:.0f}/{snrs[2]:.0f}dB | ppm={ev['ppm']:+5.1f} | "
-                            f"RS={ev['rs_errs']}(max={ev['rs_max']}/8) | {ev['raw_bytes']}B {ev['codec']} "
-                            f"({ev['decode_ms']:.0f}ms) sha={ev['sha256']} | nc={ev['nc']:.2f}",
-                            flush=True,
-                        )
-                        if not is_ping:
-                            preview = txt.replace("\n", " ")[:90]
-                            print(f"         text: {preview!r}", flush=True)
-                    else:
-                        snrs = ev.get("bin_snr")
-                        snr_s = f" | binSNR={snrs[0]:.0f}/{snrs[1]:.0f}/{snrs[2]:.0f}dB" if snrs else ""
-                        evm_s = f" | EVM={ev['evm_db']}dB pil={ev['pilot_evm_db']}dB" if "evm_db" in ev else ""
-                        ppm_s = f" | ppm={ev['ppm']:+.1f}" if "ppm" in ev else ""
-                        print(
-                            f"[{ts}] FAIL | {ev.get('mode', '?')}{evm_s}{snr_s}{ppm_s} | "
-                            f"chirp={ev.get('chirp_snr', 0):.0f} nc={ev.get('nc', 0):.2f} | {ev.get('error')}",
-                            flush=True,
-                        )
+            with sd.InputStream(device=idx, channels=1, samplerate=fs, dtype="float32", blocksize=chunk_n) as stream:
+                while True:
+                    data, _ = stream.read(chunk_n)
+                    mono = data[:, 0]
+                    if wav_writer is not None:
+                        wav_writer.write(mono)
+                    events = listener.feed(mono)
+                    for ev in events:
+                        ts = time.strftime("%H:%M:%S")
+                        if jsonl_fp is not None:
+                            rec = {k: v for k, v in ev.items() if k != "text"}
+                            rec["ts"] = ts
+                            rec["fs"] = fs
+                            jsonl_fp.write(json.dumps(rec) + "\n")
+                            jsonl_fp.flush()
+                        if ev.get("ok"):
+                            txt = ev["text"]
+                            is_ping = txt.startswith("ULTRA_PING|")
+                            now_m = time.monotonic()
+                            if not is_ping and ev["sha256"] == last_sha and (now_m - last_ts) < 3.0:
+                                print(f"[{ts}] DUP ignored sha={ev['sha256']}", flush=True)
+                                continue
+                            rx_num += 1
+                            if has_pbcopy and not is_ping:
+                                subprocess.run(["pbcopy"], input=txt.encode("utf-8"), check=False)
+                                last_sha = ev["sha256"]
+                                last_ts = now_m
+                            tag = "PING OK" if is_ping else f"CLIP OK #{rx_num} -> pbcopy(RAM)"
+                            print(_format_event_line(ts, ev, tag), flush=True)
+                            if not is_ping:
+                                preview = txt.replace("\n", " ")[:90]
+                                print(f"         text: {preview!r}", flush=True)
+                        else:
+                            print(_format_event_line(ts, ev, "FAIL"), flush=True)
         except KeyboardInterrupt:
             print("\n[ultra] Stopped.", flush=True)
+        finally:
+            if wav_writer is not None:
+                n_fr = wav_writer.n_frames
+                wav_writer.close()
+                print(f"[ultra] Saved raw float32 WAV: {args.save_wav} ({n_fr / fs:.2f}s @ {fs} Hz)", flush=True)
+            if jsonl_fp is not None:
+                jsonl_fp.close()
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    fs, rx = read_wav_f32(args.wav)
+    if args.fs and args.fs != fs:
+        raise RuntimeError(f"WAV sample rate is {fs} Hz, does not match --fs {args.fs}")
+    listener = UltraStreamListener(fs=fs)
+    step = int(fs * 0.10)
+    events: list[dict] = []
+    for off in range(0, len(rx), step):
+        events.extend(listener.feed(rx[off : off + step].astype(np.float32)))
+    if args.json:
+        out = [{k: v for k, v in ev.items() if k != "text"} for ev in events]
+        print(json.dumps({"wav": str(args.wav), "fs": fs, "dur_s": round(len(rx) / fs, 3), "events": out}, indent=2))
+        return 0
+    print(f"[ultra replay] {args.wav} ({len(rx)/fs:.2f}s @ {fs} Hz) -> {len(events)} burst(s)", flush=True)
+    ok_n = 0
+    for i, ev in enumerate(events, 1):
+        if ev.get("ok"):
+            ok_n += 1
+        tag = f"BURST #{i} OK" if ev.get("ok") else f"BURST #{i} FAIL"
+        print(_format_event_line(f"#{i:02d}", ev, tag), flush=True)
+    print(f"[ultra replay] Summary: {ok_n}/{len(events)} decoded OK", flush=True)
     return 0
 
 
@@ -1042,7 +1430,28 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         rx_n = sig_n + rng.normal(0.0, noise_std, size=len(sig_n))
         ev_n = decode_ultra(rx_n, fs=48000)
         assert ev_n["ok"] and ev_n["text"] == msg_n, f"Harsh {snr_db}dB {mode_name} failed: {ev_n}"
-        print(f"[TORTURE {snr_db:4.1f}dB {mode_name:>10s}] OK | EVM={ev_n['evm_db']:5.1f}dB | RS={ev_n['rs_errs']}(max={ev_n['rs_max']}/8)")
+        print(
+            f"[TORTURE {snr_db:4.1f}dB {mode_name:>10s}] OK | EVM={ev_n['evm_db']:5.1f}dB | RS={ev_n['rs_errs']}(max={ev_n['rs_max']}/8) "
+            f"| Tm={ev_n['tau_rms_ms']:.1f}/{ev_n['t99_ms']:.1f}ms Cwf={ev_n['c_wf_kbps']:.1f}k aud={ev_n['audible_ratio_db']:+.1f}dB"
+        )
+
+    # 5. Float32WavWriter + offline replay round-trip check
+    with tempfile.TemporaryDirectory() as td:
+        wp = Path(td) / "roundtrip.wav"
+        msg_rt = "Offline float32 WAV save & replay round-trip check!"
+        wav_rt, _ = encode_ultra(msg_rt, mode_name="16qam-3/4", fs=48000)
+        with Float32WavWriter(wp, fs=48000, channels=1) as w:
+            pad = np.zeros(4800, dtype=np.float32)
+            for blk in (pad, wav_rt, pad):
+                w.write(blk)
+        fs_r, rx_r = read_wav_f32(wp)
+        assert fs_r == 48000
+        lst = UltraStreamListener(fs=fs_r)
+        evs = []
+        for off in range(0, len(rx_r), 4800):
+            evs.extend(lst.feed(rx_r[off : off + 4800].astype(np.float32)))
+        assert len(evs) == 1 and evs[0]["ok"] and evs[0]["text"] == msg_rt, f"WAV replay failed: {evs}"
+        print(f"[WAV-REPLAY] OK | {len(rx_r)/fs_r:.2f}s @ {fs_r}Hz | Cwf={evs[0]['c_wf_kbps']:.1f}k Tm={evs[0]['t99_ms']:.1f}ms")
 
     print("All v4 Soft-BICM ultrasonic selftests PASSED!")
     return 0
@@ -1056,6 +1465,13 @@ def main() -> int:
     p_l.add_argument("--device", default="Microphone")
     p_l.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_l.add_argument("--no-pbcopy", action="store_true")
+    p_l.add_argument("--save-wav", default=None, help="Save raw float32 mic capture WAV for offline replay (off by default)")
+    p_l.add_argument("--diag-jsonl", default=None, help="Append per-burst JSON diagnostics (bin_snr, IMD, delay spread, Cwf)")
+
+    p_r = sub.add_parser("replay", help="Replay a saved float32 WAV capture offline through the exact v4-bicm decoder")
+    p_r.add_argument("wav", help="Path to saved WAV capture")
+    p_r.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
+    p_r.add_argument("--json", action="store_true", help="Emit full JSON diagnostics")
 
     p_s = sub.add_parser("send", help="Send UTF-8 text over 19.03-21.47 kHz Soft-BICM ultrasonic OFDM")
     p_s.add_argument("--device", default="MacBook Pro Speakers")
@@ -1071,11 +1487,13 @@ def main() -> int:
     p_w.add_argument("--rms", type=float, default=-24.0)
     p_w.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
-    sub.add_parser("selftest", help="Run full silence, 48k/96k multipath, cross-rate, and low-SNR torture tests")
+    sub.add_parser("selftest", help="Run full silence, 48k/96k multipath, cross-rate, WAV replay, and low-SNR torture tests")
 
     args = ap.parse_args()
     if args.cmd == "listen":
         return cmd_listen(args)
+    if args.cmd == "replay":
+        return cmd_replay(args)
     if args.cmd == "send":
         return cmd_send(args)
     if args.cmd == "sweep":
