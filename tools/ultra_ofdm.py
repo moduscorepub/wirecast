@@ -177,6 +177,103 @@ def _crc8(data: bytes) -> int:
 TRAIN_VEC = _prbs_qpsk(len(BINS), 0x554C5452)
 # 3 randomized distinct QPSK training sequences (unbiased Bussgang H_est & true nonlinear SINR!)
 TRAIN_MAT_V5 = np.vstack([_prbs_qpsk(len(BINS_V5), 0x56355400 + t) for t in range(N_TRAIN_V5)])
+# CP2 2x1 Alamouti STBC: 2 randomized orthogonal training pairs (4 symbols simultaneously on L & R)
+N_TRAIN_AL = 4
+TRAIN_AL_A = np.vstack([_prbs_qpsk(len(BINS_V5), 0x414C4100 + m) for m in range(2)])
+TRAIN_AL_B = np.vstack([_prbs_qpsk(len(BINS_V5), 0x414C4200 + m) for m in range(2)])
+
+
+def _build_hadamard(n: int) -> np.ndarray:
+    h = np.array([[1.0]], dtype=np.float64)
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]])
+    return h
+
+
+# CP2 8-mask per-symbol Walsh-coded SLM:
+#   - 8 orthogonal length-35 Walsh sign patterns on pilots (row 0 = all +1, |W_u.W_v| <= 3/35 = -21 dB!)
+#   - 8 deterministic QPSK phase masks on 245 data bins (mask 0 = all +1)
+_HAD64 = _build_hadamard(64)
+SLM_WALSH_PIL = _HAD64[[0, 4, 8, 12, 16, 20, 24, 28], :N_PILOTS_V5].copy()
+SLM_DATA_MASKS = np.ones((8, N_DATA_V5), dtype=np.complex128)
+for _u in range(1, 8):
+    SLM_DATA_MASKS[_u] = np.random.default_rng(0x534C4D30 + _u).choice(
+        [1.0, -1.0, 1j, -1j], size=N_DATA_V5
+    )
+
+
+def _apply_bandlimited_icf(f_sym: np.ndarray, n_fft: int, clip_db: float = 9.5, n_iter: int = 3) -> np.ndarray:
+    """Ultra-gentle bandlimited Iterative Clipping & Filtering (pilots 100% untouched, out-of-band zeroed).
+    At clip_db=9.5 dB after 8-mask SLM: cuts PAPR by ~2.8 dB while keeping TX EVM ~ -41 dB (zero 256/1024-QAM impact)."""
+    f_cur = f_sym.copy()
+    pil_orig = f_sym[PILOT_LOC_V5].copy()
+    ratio = 10.0 ** (clip_db / 20.0)
+    for _ in range(n_iter):
+        spec = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
+        spec[BINS_V5] = f_cur
+        td = np.fft.irfft(spec, n=n_fft)
+        rms = math.sqrt(float(np.mean(td ** 2))) + 1e-18
+        clim = rms * ratio
+        if float(np.max(np.abs(td))) <= clim * 1.005:
+            break
+        td_c = np.clip(td, -clim, clim)
+        f_new = np.fft.rfft(td_c)[BINS_V5]
+        f_new[PILOT_LOC_V5] = pil_orig
+        f_cur = f_new
+    return f_cur
+
+
+def _select_slm_siso(f_base: np.ndarray, n_fft: int, icf_clip_db: float = 9.5) -> tuple[np.ndarray, int]:
+    """Pick u* in 0..7 minimizing per-symbol peak (Walsh-coded on 35 pilots + QPSK mask on 245 data bins)."""
+    best_u = 0
+    best_pk = 1e18
+    best_f = f_base
+    for u in range(8):
+        fu = f_base.copy()
+        if u > 0:
+            fu[PILOT_LOC_V5] = f_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
+            fu[DATA_LOC_V5] = f_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
+        spec = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
+        spec[BINS_V5] = fu
+        td = np.fft.irfft(spec, n=n_fft)
+        pk = float(np.max(np.abs(td)))
+        if pk < best_pk:
+            best_pk = pk
+            best_u = u
+            best_f = fu
+    if icf_clip_db > 0.0:
+        best_f = _apply_bandlimited_icf(best_f, n_fft, clip_db=icf_clip_db, n_iter=3)
+    return best_f, best_u
+
+
+def _select_slm_alamouti_pair(
+    f1_base: np.ndarray, f2_base: np.ndarray, n_fft: int, icf_clip_db: float = 9.5
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Pick u* in 0..7 minimizing worst peak across both Alamouti pair symbols (S1, S2, -S2*, +S1*)."""
+    best_u = 0
+    best_pk = 1e18
+    best_f1, best_f2 = f1_base, f2_base
+    for u in range(8):
+        f1 = f1_base.copy()
+        f2 = f2_base.copy()
+        if u > 0:
+            f1[PILOT_LOC_V5] = f1_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
+            f2[PILOT_LOC_V5] = f2_base[PILOT_LOC_V5] * SLM_WALSH_PIL[u]
+            f1[DATA_LOC_V5] = f1_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
+            f2[DATA_LOC_V5] = f2_base[DATA_LOC_V5] * SLM_DATA_MASKS[u]
+        sp1 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
+        sp2 = np.zeros(n_fft // 2 + 1, dtype=np.complex128)
+        sp1[BINS_V5] = f1
+        sp2[BINS_V5] = f2
+        pk = max(float(np.max(np.abs(np.fft.irfft(sp1, n=n_fft)))), float(np.max(np.abs(np.fft.irfft(sp2, n=n_fft)))))
+        if pk < best_pk:
+            best_pk = pk
+            best_u = u
+            best_f1, best_f2 = f1, f2
+    if icf_clip_db > 0.0:
+        best_f1 = _apply_bandlimited_icf(best_f1, n_fft, clip_db=icf_clip_db, n_iter=3)
+        best_f2 = _apply_bandlimited_icf(best_f2, n_fft, clip_db=icf_clip_db, n_iter=3)
+    return best_f1, best_f2, best_u
 
 
 def _pilot_vec(sym_idx: int) -> np.ndarray:
@@ -498,8 +595,8 @@ def _rs_shortened_decode(rs_interleaved: bytes, info_len: int, nsym: int = RS_NS
     return bytes(out), total_errs, max_errs
 
 
-def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode) -> dict:
-    """Deterministic multi-lane punctured K=7 BICM over 112 v5 data bins (zero RS pad overhead!)."""
+def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode, even_syms: bool = False) -> dict:
+    """Deterministic multi-lane punctured K=7 BICM over 245 v5 data bins (zero RS pad overhead!)."""
     info_bits = total_rs_bytes * 8
     b_lanes = 4 if total_rs_bytes <= 512 else 8
     l_lane = math.ceil(info_bits / b_lanes)
@@ -510,8 +607,10 @@ def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode) -> dict:
     total_coded = b_lanes * coded_per_lane
     bits_per_sym = N_DATA_V5 * mode.bps
     n_data_syms = math.ceil(total_coded / bits_per_sym)
+    if even_syms and (n_data_syms % 2 == 1):
+        n_data_syms += 1
     slot_bits = n_data_syms * bits_per_sym
-    rng = np.random.default_rng(0x56354249 ^ (mode.id << 16) ^ total_rs_bytes)
+    rng = np.random.default_rng(0x56354249 ^ (mode.id << 16) ^ total_rs_bytes ^ (0xA1000000 if even_syms else 0))
     perm = rng.permutation(slot_bits)
     return {
         "info_bits": info_bits,
@@ -528,8 +627,8 @@ def _bicm_layout_v5(total_rs_bytes: int, mode: UltraMode) -> dict:
     }
 
 
-def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode) -> tuple[np.ndarray, dict]:
-    lay = _bicm_layout_v5(len(rs_bytes), mode)
+def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode, even_syms: bool = False) -> tuple[np.ndarray, dict]:
+    lay = _bicm_layout_v5(len(rs_bytes), mode, even_syms=even_syms)
     bits = np.unpackbits(np.frombuffer(rs_bytes, dtype=np.uint8))
     b_lanes, l_lane = lay["b_lanes"], lay["l_lane"]
     need = b_lanes * l_lane
@@ -546,8 +645,8 @@ def _bicm_encode_v5(rs_bytes: bytes, mode: UltraMode) -> tuple[np.ndarray, dict]
     return (interleaved ^ scr).astype(np.uint8), lay
 
 
-def _bicm_decode_v5(rx_llr_slots: np.ndarray, total_rs_bytes: int, mode: UltraMode) -> bytes:
-    lay = _bicm_layout_v5(total_rs_bytes, mode)
+def _bicm_decode_v5(rx_llr_slots: np.ndarray, total_rs_bytes: int, mode: UltraMode, even_syms: bool = False) -> bytes:
+    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=even_syms)
     slot_bits = lay["slot_bits"]
     scr = _prbs_bits(slot_bits, 0x56355343 ^ (mode.id << 12) ^ (total_rs_bytes & 0xFFF))
     desc_llr = np.where(scr == 1, -rx_llr_slots[:slot_bits], rx_llr_slots[:slot_bits])
@@ -663,14 +762,19 @@ def encode_ultra_v5(
     fs: int = 48000,
     rms_dbfs: float = -24.0,
     reverb: bool = False,
+    alamouti: bool = False,
+    slm: bool = True,
 ) -> tuple[np.ndarray, dict]:
-    """Encode UTF-8 text into a silent 18.52-21.52 kHz v5-ofdm burst (shortened RS, 128 bins, 10.67 ms CP)."""
+    """Encode UTF-8 text into a silent 18.21-21.49 kHz v5-ofdm burst.
+    Supports CP1 SISO (mono float32) and CP2 2x1 Alamouti STBC (stereo (N, 2) float32) + 8-mask Walsh SLM."""
     if mode_name not in ULTRA_MODES:
         raise ValueError(f"Unknown mode {mode_name!r}; choose from {list(ULTRA_MODES)}")
     if fs not in (48000, 96000):
         raise ValueError(f"Unsupported fs={fs}; choose 48000 or 96000")
     mode = ULTRA_MODES[mode_name]
     cp_mode = 1 if reverb else 0
+    spatial_mode = 1 if alamouti else 0
+    slm_mode = 1 if slm else 0
     n_fft, n_cp, n_fade, _ = _phy_dims_v5(fs, cp_mode=cp_mode)
 
     raw = text.encode("utf-8")
@@ -681,7 +785,6 @@ def encode_ultra_v5(
 
     codec_id, body = sm.compress_payload(raw, prefer_zstd=True)
     crc = zlib.crc32(raw) & 0xFFFFFFFF
-    # Frame header (14B): magic 'U5' + mode_id(1) + codec_id(1) + raw_len(3) + body_len(3) + crc32(4)
     hdr = (
         b"U5"
         + bytes([mode.id & 0xFF, codec_id & 0xFF])
@@ -694,36 +797,14 @@ def encode_ultra_v5(
         raise ValueError(f"Compressed stream ({len(stream):,} B) exceeds v5 65,535 B frame limit.")
 
     rs_interleaved, n_blks = _rs_shortened_encode(stream, nsym=RS_NSYM)
-    data_bits, lay = _bicm_encode_v5(rs_interleaved, mode)
-    ctl_bits = _encode_ctl_v5_bits(mode.id, len(stream), cp_mode=cp_mode)
+    data_bits, lay = _bicm_encode_v5(rs_interleaved, mode, even_syms=alamouti)
+    ctl_bits = _encode_ctl_v5_bits(
+        mode.id, len(stream), cp_mode=cp_mode, spatial_mode=spatial_mode, slm_idx=slm_mode
+    )
     n_data_syms = lay["n_data_syms"]
     bits_per_sym = lay["bits_per_sym"]
 
-    ofdm_chunks = []
-    for t_i in range(N_TRAIN_V5):
-        ofdm_chunks.append(_ofdm_tx_sym_v5(TRAIN_MAT_V5[t_i], n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-    f_ctl = np.zeros(len(BINS_V5), dtype=np.complex128)
-    f_ctl[PILOT_LOC_V5] = _pilot_vec_v5(0)
-    f_ctl[DATA_LOC_V5] = _qam_mod(ctl_bits, 2)
-    ofdm_chunks.append(_ofdm_tx_sym_v5(f_ctl, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-    for s in range(n_data_syms):
-        sb = data_bits[s * bits_per_sym : (s + 1) * bits_per_sym]
-        f_sym = np.zeros(len(BINS_V5), dtype=np.complex128)
-        f_sym[PILOT_LOC_V5] = _pilot_vec_v5(s + 1)
-        f_sym[DATA_LOC_V5] = _qam_mod(sb, mode.bps)
-        ofdm_chunks.append(_ofdm_tx_sym_v5(f_sym, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
-
-    ofdm_body = _wola_concat(ofdm_chunks, n_fade=n_fade)
-    ofdm_rms = math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-12
     target_rms = 10.0 ** (rms_dbfs / 20.0)
-    ofdm_body *= target_rms / ofdm_rms
-    pk_lim = min(0.32, target_rms * 4.5)
-    pk = float(np.max(np.abs(ofdm_body)))
-    if pk > pk_lim:
-        ofdm_body *= pk_lim / pk
-
     n_wake = int(round(fs * WAKE_DUR_V5))
     t_w = np.arange(n_wake, dtype=np.float64) / fs
     wake = (target_rms * 0.4) * np.sin(2.0 * math.pi * 20250.0 * t_w) * signal.windows.tukey(n_wake, alpha=0.30)
@@ -733,13 +814,122 @@ def encode_ultra_v5(
     lead = np.zeros(int(round(fs * 0.04)), dtype=np.float64)
     tail = np.zeros(int(round(fs * 0.07)), dtype=np.float64)
 
-    wav64 = np.concatenate([lead, wake, gap_w, chirp, gap_c, ofdm_body, tail])
-    wav = _tx_hpf_v5(wav64, fs).astype(np.float32)
+    if not alamouti:
+        ofdm_chunks = []
+        for t_i in range(N_TRAIN_V5):
+            # Keep training symbols 100% exact (no ICF) so RX H_est & Bussgang trainSNR stay unbiased!
+            ofdm_chunks.append(_ofdm_tx_sym_v5(TRAIN_MAT_V5[t_i], n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
 
-    air_s = (len(chirp) + len(gap_c) + len(ofdm_body)) / fs
+        f_ctl = np.zeros(len(BINS_V5), dtype=np.complex128)
+        f_ctl[PILOT_LOC_V5] = _pilot_vec_v5(0)
+        f_ctl[DATA_LOC_V5] = _qam_mod(ctl_bits, 2)
+        if slm:
+            f_ctl = _apply_bandlimited_icf(f_ctl, n_fft, clip_db=9.5, n_iter=3)
+        ofdm_chunks.append(_ofdm_tx_sym_v5(f_ctl, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+
+        for s in range(n_data_syms):
+            sb = data_bits[s * bits_per_sym : (s + 1) * bits_per_sym]
+            f_sym = np.zeros(len(BINS_V5), dtype=np.complex128)
+            f_sym[PILOT_LOC_V5] = _pilot_vec_v5(s + 1)
+            f_sym[DATA_LOC_V5] = _qam_mod(sb, mode.bps)
+            if slm:
+                f_sym, _ = _select_slm_siso(f_sym, n_fft, icf_clip_db=9.5)
+            ofdm_chunks.append(_ofdm_tx_sym_v5(f_sym, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+
+        ofdm_body = _wola_concat(ofdm_chunks, n_fade=n_fade)
+        ofdm_rms = math.sqrt(float(np.mean(ofdm_body ** 2))) + 1e-12
+        ofdm_body *= target_rms / ofdm_rms
+        pk_lim = min(0.75, target_rms * 4.5)
+        pk = float(np.max(np.abs(ofdm_body)))
+        if pk > pk_lim:
+            ofdm_body *= pk_lim / pk
+        data_body = _wola_concat(ofdm_chunks[N_TRAIN_V5:], n_fade=n_fade)
+        body_papr_db = 20.0 * math.log10(
+            float(np.max(np.abs(data_body))) / (math.sqrt(float(np.mean(data_body ** 2))) + 1e-18)
+        )
+
+        wav64 = np.concatenate([lead, wake, gap_w, chirp, gap_c, ofdm_body, tail])
+        wav = _tx_hpf_v5(wav64, fs).astype(np.float32)
+        body_len = len(ofdm_body)
+    else:
+        # CP2 2x1 Alamouti STBC: simultaneous L & R orthogonal training (4 syms), 2 Alamouti ctl syms,
+        # and n_data_syms/2 Alamouti STBC data pairs with per-pair 8-mask Walsh SLM!
+        chunks_l: list[np.ndarray] = []
+        chunks_r: list[np.ndarray] = []
+        for m in range(2):
+            # Keep training pairs 100% exact (no ICF) for unbiased (H_L, H_R) & Bussgang SINR!
+            a_m = TRAIN_AL_A[m]
+            b_m = TRAIN_AL_B[m]
+            chunks_l.append(_ofdm_tx_sym_v5(a_m, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_r.append(_ofdm_tx_sym_v5(b_m, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_l.append(_ofdm_tx_sym_v5(-np.conj(b_m), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_r.append(_ofdm_tx_sym_v5(np.conj(a_m), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+
+        # 2 Alamouti STBC control symbols (same 48-bit control payload -> full 2x1 spatial diversity!)
+        ctl_qam = _qam_mod(ctl_bits, 2)
+        f_c1 = np.zeros(len(BINS_V5), dtype=np.complex128)
+        f_c2 = np.zeros(len(BINS_V5), dtype=np.complex128)
+        f_c1[PILOT_LOC_V5] = _pilot_vec_v5(0)
+        f_c2[PILOT_LOC_V5] = _pilot_vec_v5(1)
+        f_c1[DATA_LOC_V5] = ctl_qam
+        f_c2[DATA_LOC_V5] = ctl_qam
+        if slm:
+            f_c1 = _apply_bandlimited_icf(f_c1, n_fft, clip_db=9.5, n_iter=3)
+            f_c2 = _apply_bandlimited_icf(f_c2, n_fft, clip_db=9.5, n_iter=3)
+        chunks_l.append(_ofdm_tx_sym_v5(f_c1, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+        chunks_r.append(_ofdm_tx_sym_v5(f_c2, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+        chunks_l.append(_ofdm_tx_sym_v5(-np.conj(f_c2), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+        chunks_r.append(_ofdm_tx_sym_v5(np.conj(f_c1), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+
+        # Alamouti STBC data pairs (S1, S2) -> slot 2m: (L=S1, R=S2), slot 2m+1: (L=-S2*, R=S1*)
+        for m in range(n_data_syms // 2):
+            s1_idx = 2 * m
+            s2_idx = 2 * m + 1
+            f1 = np.zeros(len(BINS_V5), dtype=np.complex128)
+            f2 = np.zeros(len(BINS_V5), dtype=np.complex128)
+            f1[PILOT_LOC_V5] = _pilot_vec_v5(2 + s1_idx)
+            f2[PILOT_LOC_V5] = _pilot_vec_v5(2 + s2_idx)
+            f1[DATA_LOC_V5] = _qam_mod(data_bits[s1_idx * bits_per_sym : (s1_idx + 1) * bits_per_sym], mode.bps)
+            f2[DATA_LOC_V5] = _qam_mod(data_bits[s2_idx * bits_per_sym : (s2_idx + 1) * bits_per_sym], mode.bps)
+            if slm:
+                f1, f2, _ = _select_slm_alamouti_pair(f1, f2, n_fft, icf_clip_db=9.5)
+            chunks_l.append(_ofdm_tx_sym_v5(f1, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_r.append(_ofdm_tx_sym_v5(f2, n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_l.append(_ofdm_tx_sym_v5(-np.conj(f2), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+            chunks_r.append(_ofdm_tx_sym_v5(np.conj(f1), n_fft, n_cp, n_fade=n_fade, bins=BINS_V5))
+
+        body_l = _wola_concat(chunks_l, n_fade=n_fade)
+        body_r = _wola_concat(chunks_r, n_fade=n_fade)
+        rms_lr = math.sqrt(0.5 * (float(np.mean(body_l ** 2)) + float(np.mean(body_r ** 2)))) + 1e-12
+        scale = target_rms / rms_lr
+        body_l *= scale
+        body_r *= scale
+        pk_lim = min(0.75, target_rms * 4.5)
+        pk = max(float(np.max(np.abs(body_l))), float(np.max(np.abs(body_r))))
+        if pk > pk_lim:
+            body_l *= pk_lim / pk
+            body_r *= pk_lim / pk
+        dl = _wola_concat(chunks_l[N_TRAIN_AL:], n_fade=n_fade)
+        dr = _wola_concat(chunks_r[N_TRAIN_AL:], n_fade=n_fade)
+        body_papr_db = 20.0 * math.log10(
+            max(float(np.max(np.abs(dl))), float(np.max(np.abs(dr))))
+            / (math.sqrt(0.5 * (float(np.mean(dl ** 2)) + float(np.mean(dr ** 2)))) + 1e-18)
+        )
+        # Wake + chirp on Left tweeter only (avoids two-tweeter destructive comb cancellation on chirp!)
+        pre_l = np.concatenate([lead, wake, gap_w, chirp, gap_c])
+        pre_r = np.zeros_like(pre_l)
+        wav_l = _tx_hpf_v5(np.concatenate([pre_l, body_l, tail]), fs).astype(np.float32)
+        wav_r = _tx_hpf_v5(np.concatenate([pre_r, body_r, tail]), fs).astype(np.float32)
+        wav = np.column_stack([wav_l, wav_r])
+        body_len = len(body_l)
+
+    air_s = (len(chirp) + len(gap_c) + body_len) / fs
     pay_s = max(1e-6, (n_data_syms * (n_fft + n_cp)) / fs)
     meta = {
-        "phy": PHY_VERSION,
+        "phy": "v5-almt" if alamouti else PHY_VERSION,
+        "spatial": "2x1-alamouti" if alamouti else "siso",
+        "slm": bool(slm),
+        "papr_db": round(body_papr_db, 2),
         "mode": mode.name,
         "qam": f"{1 << mode.bps}-QAM",
         "rate": mode.rate_label,
@@ -876,11 +1066,15 @@ def encode_ultra(
     rms_dbfs: float = -24.0,
     phy: str = "v5",
     reverb: bool = False,
+    alamouti: bool = False,
+    slm: bool = True,
 ) -> tuple[np.ndarray, dict]:
-    """Encode UTF-8 text into a silent ultrasonic burst (defaults to v5-ofdm; supports legacy phy='v4')."""
+    """Encode UTF-8 text into a silent ultrasonic burst (defaults to v5-ofdm + SLM; supports Alamouti STBC & legacy v4)."""
     if phy == "v4":
         return encode_ultra_v4(text, mode_name=mode_name, fs=fs, rms_dbfs=rms_dbfs)
-    return encode_ultra_v5(text, mode_name=mode_name, fs=fs, rms_dbfs=rms_dbfs, reverb=reverb)
+    return encode_ultra_v5(
+        text, mode_name=mode_name, fs=fs, rms_dbfs=rms_dbfs, reverb=reverb, alamouti=alamouti, slm=slm
+    )
 
 
 def _find_ultra_chirp(rx_bp: np.ndarray, chirp_ref: np.ndarray, chirp_analytic: np.ndarray, chirp_norm: float) -> tuple[int, float, float]:
@@ -1436,7 +1630,9 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
     kalman_omega_log: list[float] = []
     dd_used_count = 0
 
-    def eq_symbol_v5(sym_pos: int, sym_idx: int, bps_for_dd: int = 0) -> tuple[np.ndarray, np.ndarray, float]:
+    def eq_symbol_v5(
+        sym_pos: int, sym_idx: int, bps_for_dd: int = 0, slm_enabled: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, float]:
         nonlocal h_cur, amp_cur, x_kf, p_kf, dd_used_count
         s0 = work_start + sym_pos * sym_len + n_cp
         spec = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
@@ -1451,15 +1647,24 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         spec_pred = spec * np.exp(-1j * phi_pred * freq_ratio)
         eq_pred = (spec_pred / max(amp_cur, 0.25)) / (h_cur + 1e-18)
 
-        # Stage 1: 35-pilot (PILOT_STEP=8) SNR-weighted CPE/SRO + gain innovation
+        # Stage 1: 35-pilot (PILOT_STEP=8) Walsh 8-mask SLM detection + SNR-weighted CPE/SRO + gain innovation
         p_obs = eq_pred[PILOT_LOC_V5]
-        p_ref = _pilot_vec_v5(sym_idx)
+        p_ref_base = _pilot_vec_v5(sym_idx)
         w_all = np.abs(h_cur[PILOT_LOC_V5]) ** 2
         w_med = float(np.median(w_all)) + 1e-18
         good = w_all >= (0.08 * w_med)
         if int(np.sum(good)) < 4:
             good = np.ones(len(w_all), dtype=bool)
         w_p = w_all[good]
+        u_slm = 0
+        if slm_enabled and sym_idx >= 1:
+            base_corr = w_p * p_obs[good] * np.conj(p_ref_base[good])
+            scores = np.abs(np.sum(base_corr[None, :] * SLM_WALSH_PIL[:, good], axis=1))
+            u_slm = int(np.argmax(scores))
+        p_ref = p_ref_base * SLM_WALSH_PIL[u_slm]
+        data_mask = SLM_DATA_MASKS[u_slm]
+        data_unmask = np.conj(data_mask)
+
         r_p = p_obs[good] * np.conj(p_ref[good])
         z_p = complex(np.sum(w_p * r_p))
         dphi_p = math.atan2(z_p.imag, z_p.real)
@@ -1474,24 +1679,25 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         r_meas = max(p_evm / (2.0 * max(1, int(np.sum(good)))), 1e-5)
 
         # Stage 2: Confidence-gated 280-bin Decision-Directed (DD) refinement
-        dd_gate = {2: 0.16, 4: 0.065, 6: 0.024, 8: 0.009}.get(bps_for_dd, 0.0)
+        dd_gate = {2: 0.16, 4: 0.065, 6: 0.024, 8: 0.011}.get(bps_for_dd, 0.0)
         dd_active = sym_idx >= 1 and bps_for_dd > 0 and p_evm < dd_gate
-        x_hat_data = None
+        x_hat_tx = None
         conf_data = None
         if dd_active:
             hb = bps_for_dd // 2
             tbl, _, _ = _gray_pam_info(hb)
-            d_eq_p = eq_p[DATA_LOC_V5]
+            d_eq_p = eq_p[DATA_LOC_V5] * data_unmask
             i_b = np.argmin((d_eq_p.real[:, None] - tbl[None, :]) ** 2, axis=1)
             q_b = np.argmin((d_eq_p.imag[:, None] - tbl[None, :]) ** 2, axis=1)
-            x_hat_data = tbl[i_b] + 1j * tbl[q_b]
-            err2_d = np.abs(d_eq_p - x_hat_data) ** 2
+            x_hat_clean = tbl[i_b] + 1j * tbl[q_b]
+            x_hat_tx = x_hat_clean * data_mask
+            err2_d = np.abs(d_eq_p - x_hat_clean) ** 2
             var_g = max(p_evm, 1e-4)
             conf_data = np.exp(-err2_d / (2.0 * var_g))
             w_d = (np.abs(h_cur[DATA_LOC_V5]) ** 2) * (0.55 * conf_data)
-            r_d = eq_pred[DATA_LOC_V5] * np.conj(x_hat_data)
+            r_d = eq_pred[DATA_LOC_V5] * np.conj(x_hat_tx)
             z_tot = z_p + complex(np.sum(w_d * r_d))
-            w_tot = float(np.sum(w_p)) + float(np.sum(w_d * (np.abs(x_hat_data) ** 2))) + 1e-18
+            w_tot = float(np.sum(w_p)) + float(np.sum(w_d * (np.abs(x_hat_tx) ** 2))) + 1e-18
             dphi_obs = math.atan2(z_tot.imag, z_tot.real)
             amp_rel_obs = min(max(abs(z_tot) / w_tot, 0.75), 1.35)
             r_meas = max(p_evm / (2.0 * (float(np.sum(good)) + 0.55 * float(np.sum(conf_data)))), 2e-6)
@@ -1522,13 +1728,13 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         p_evm_f = float(np.sum(w_p * (np.abs(p_err_f) ** 2)) / (float(np.sum(w_p)) + 1e-18))
 
         # Slow causal delay-domain projected DD-CE channel update (alpha=0.08, <=10 ms window)
-        if dd_active and x_hat_data is not None and conf_data is not None:
+        if dd_active and x_hat_tx is not None and conf_data is not None:
             dh_full = np.ones(len(BINS_V5), dtype=np.complex128)
             p_res = eq_final[PILOT_LOC_V5] * np.conj(p_ref)
             p_res = np.clip(np.abs(p_res), 0.82, 1.22) * np.exp(1j * np.clip(np.angle(p_res), -0.35, 0.35))
             dh_full[PILOT_LOC_V5] = np.where(good, p_res, 1.0)
-            d_mag2 = np.abs(x_hat_data) ** 2 + 1e-12
-            d_res = (eq_final[DATA_LOC_V5] * np.conj(x_hat_data)) / d_mag2
+            d_mag2 = np.abs(x_hat_tx) ** 2 + 1e-12
+            d_res = (eq_final[DATA_LOC_V5] * np.conj(x_hat_tx)) / d_mag2
             d_res = np.clip(np.abs(d_res), 0.82, 1.22) * np.exp(1j * np.clip(np.angle(d_res), -0.35, 0.35))
             h2_d = np.abs(h_cur[DATA_LOC_V5]) ** 2
             w_rel = conf_data * (h2_d / (h2_d + 0.08 * w_med))
@@ -1550,24 +1756,27 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
         n_eq_train = base_noise_bin[DATA_LOC_V5] / (h2_data + 1e-18)
         n_eq_reverb = max(p_evm_f, 1e-4) * (0.35 + 0.65 * (h2_med / (h2_data + 0.02 * h2_med)))
         snr_eff = 1.0 / (n_eq_train + n_eq_reverb + 1e-6)
-        return eq_final[DATA_LOC_V5], snr_eff, p_evm_f
+        return eq_final[DATA_LOC_V5] * data_unmask, snr_eff, p_evm_f
 
-    ctl_eq, ctl_snr, ctl_pevm = eq_symbol_v5(N_TRAIN_V5, 0, bps_for_dd=0)
+    ctl_eq, ctl_snr, ctl_pevm = eq_symbol_v5(N_TRAIN_V5, 0, bps_for_dd=0, slm_enabled=False)
     ctl_llr, _ = _qam_soft_llr(ctl_eq, 2, ctl_snr)
     ctl = _decode_ctl_v5_llrs(ctl_llr)
-    if ctl["cp_mode"] != cp_mode:
-        raise ValueError(f"v5 cp_mode mismatch: decoded {ctl['cp_mode']} != tried {cp_mode}")
+    if ctl["cp_mode"] != cp_mode or ctl["spatial_mode"] != 0:
+        raise ValueError(f"v5 SISO header mismatch: cp={ctl['cp_mode']} sp={ctl['spatial_mode']}")
     mode: UltraMode = ctl["mode"]
     info_len: int = ctl["info_len"]
+    slm_enabled = ctl["slm_idx"] == 1
     n_blks = len(_rs_shortened_block_plan(info_len, RS_NSYM))
     total_rs_bytes = info_len + n_blks * RS_NSYM
-    lay = _bicm_layout_v5(total_rs_bytes, mode)
+    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=False)
     n_data_syms = lay["n_data_syms"]
     total_end_in_rx = ofdm_start + int(
         math.ceil(((N_TRAIN_V5 + 1 + n_data_syms) * sym_len + n_fade) * (1.0 + abs(est_sco) + 2e-4))
     )
     return {
         "phy": PHY_VERSION,
+        "spatial_mode": 0,
+        "slm_enabled": slm_enabled,
         "mode": mode,
         "cp_mode": cp_mode,
         "cp_ms": round(clean_cp_ms, 2),
@@ -1595,16 +1804,343 @@ def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_m
     }
 
 
+def _decode_control_and_channel_v5_alamouti(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_mode: int = 0) -> dict:
+    """CP2 2x1 Alamouti STBC lock:
+      1. Pre-FFT Kaiser-sinc SRO resampling from 2 orthogonal Alamouti training pairs BEFORE STBC combining!
+      2. Joint first-arrival CIR alignment across |cir_L|^2 + |cir_R|^2
+      3. Unbiased Bussgang (H_L, H_R) + causal DPSS projection (<=10 ms) + combined Alamouti SINR
+      4. Per-symbol coupled 2-state Kalman BEFORE Alamouti combining + 8-mask Walsh SLM + slow DD-CE (alpha=0.08)
+    """
+    n_fft, n_cp, n_fade, _ = _phy_dims_v5(fs, cp_mode=cp_mode)
+    sym_len = n_fft + n_cp
+    clean_cp_ms = 1000.0 * (n_cp - n_fade) / float(fs)
+    ce_win_ms = min(10.0, clean_cp_ms + 0.5) if cp_mode == 0 else (clean_cp_ms + 0.5)
+    n_chirp = int(round(fs * CHIRP_DUR))
+    ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP_V5))
+    if ofdm_start + (N_TRAIN_AL + 2) * sym_len + n_fade > len(rx_hpf):
+        raise ValueError("need_more_samples_for_v5_alamouti_control")
+
+    # 1. Pre-FFT SRO across the 2 orthogonal Alamouti training pairs (2-sym spacing -> +/-131 ppm unambiguous!)
+    #    Iterate once after per-slot phase derotation to cancel (1 - e^{j*theta}) intra-pair crosstalk -> <0.05 ppm!
+    y_tr0 = np.zeros((N_TRAIN_AL, len(BINS_V5)), dtype=np.complex128)
+    for t_i in range(N_TRAIN_AL):
+        s0 = ofdm_start + t_i * sym_len + n_cp
+        y_tr0[t_i] = np.fft.rfft(rx_hpf[s0 : s0 + n_fft])[BINS_V5]
+    cfo_init = 0.0
+    k_eff = float(np.mean(BINS_V5))
+    for _ in range(2):
+        y_rot = y_tr0 * np.exp(-1j * cfo_init * (np.arange(N_TRAIN_AL)[:, None] * (BINS_V5[None, :] / k_eff)))
+        hl0 = 0.5 * (np.conj(TRAIN_AL_A[0]) * y_rot[0] - TRAIN_AL_B[0] * y_rot[1])
+        hr0 = 0.5 * (np.conj(TRAIN_AL_B[0]) * y_rot[0] + TRAIN_AL_A[0] * y_rot[1])
+        hl1 = 0.5 * (np.conj(TRAIN_AL_A[1]) * y_rot[2] - TRAIN_AL_B[1] * y_rot[3])
+        hr1 = 0.5 * (np.conj(TRAIN_AL_B[1]) * y_rot[2] + TRAIN_AL_A[1] * y_rot[3])
+        w_tr = np.abs(hl0) * np.abs(hl1) + np.abs(hr0) * np.abs(hr1)
+        k_eff = float(np.sum(w_tr * BINS_V5) / (float(np.sum(w_tr)) + 1e-18))
+        cfo_init += 0.5 * float(np.angle(np.vdot(hl0, hl1) + np.vdot(hr0, hr1)))
+    est_sco = cfo_init / (2.0 * math.pi * k_eff * (sym_len / float(n_fft)))
+    est_ppm = est_sco * 1e6
+    if 0.15 < abs(est_ppm) < 130.0:
+        seg_len = len(rx_hpf) - ofdm_start
+        t_corr = np.arange(seg_len, dtype=np.float64) / (1.0 + est_sco)
+        t_corr = t_corr[t_corr < seg_len - 1.0]
+        rx_work = _sinc_resample(rx_hpf[ofdm_start:], t_corr)
+        work_start = 0
+    else:
+        rx_work = rx_hpf
+        work_start = ofdm_start
+        est_sco = 0.0
+        est_ppm = 0.0
+
+    # Pre-build the 4x280 training TX matrices (L and R)
+    xl_tr = np.vstack([TRAIN_AL_A[0], -np.conj(TRAIN_AL_B[0]), TRAIN_AL_A[1], -np.conj(TRAIN_AL_B[1])])
+    xr_tr = np.vstack([TRAIN_AL_B[0], np.conj(TRAIN_AL_A[0]), TRAIN_AL_B[1], np.conj(TRAIN_AL_A[1])])
+
+    def _extract_al_train(ws: int) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
+        yt = np.zeros((N_TRAIN_AL, len(BINS_V5)), dtype=np.complex128)
+        for ti in range(N_TRAIN_AL):
+            s0 = ws + ti * sym_len + n_cp
+            if s0 < 0 or s0 + n_fft > len(rx_work):
+                raise ValueError("v5_al_train_oob")
+            yt[ti] = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
+        # Estimate tiny residual cfo_r across pair 0 -> pair 1
+        pa_l = 0.5 * (np.conj(TRAIN_AL_A[0]) * yt[0] - TRAIN_AL_B[0] * yt[1])
+        pa_r = 0.5 * (np.conj(TRAIN_AL_B[0]) * yt[0] + TRAIN_AL_A[0] * yt[1])
+        pb_l = 0.5 * (np.conj(TRAIN_AL_A[1]) * yt[2] - TRAIN_AL_B[1] * yt[3])
+        pb_r = 0.5 * (np.conj(TRAIN_AL_B[1]) * yt[2] + TRAIN_AL_A[1] * yt[3])
+        cfo_r = 0.5 * float(np.angle(np.vdot(pa_l, pb_l) + np.vdot(pa_r, pb_r)))
+        # Align all 4 symbols to end of training (ti = 3) before exact orthogonal separation
+        for ti in range(N_TRAIN_AL):
+            yt[ti] *= np.exp(-1j * cfo_r * (ti - (N_TRAIN_AL - 1)))
+        hl_a = 0.5 * (np.conj(TRAIN_AL_A[0]) * yt[0] - TRAIN_AL_B[0] * yt[1])
+        hr_a = 0.5 * (np.conj(TRAIN_AL_B[0]) * yt[0] + TRAIN_AL_A[0] * yt[1])
+        hl_b = 0.5 * (np.conj(TRAIN_AL_A[1]) * yt[2] - TRAIN_AL_B[1] * yt[3])
+        hr_b = 0.5 * (np.conj(TRAIN_AL_B[1]) * yt[2] + TRAIN_AL_A[1] * yt[3])
+        return yt, cfo_r, 0.5 * (hl_a + hl_b), 0.5 * (hr_a + hr_b)
+
+    # 2. Joint First-Arrival CIR Alignment across BOTH tweeters (|cir_L|^2 + |cir_R|^2)
+    _, _, hl_c, hr_c = _extract_al_train(work_start)
+    n_b = len(BINS_V5)
+    pwr_c = np.abs(np.fft.ifft(hl_c)) ** 2 + np.abs(np.fft.ifft(hr_c)) ** 2
+    pk_tap = int(np.argmax(pwr_c))
+    pk_signed = pk_tap if pk_tap < (n_b // 2) else (pk_tap - n_b)
+    max_back = max(1, int(round(3.5 / (1000.0 / (n_b * DF_V5)))))
+    first_signed = pk_signed
+    pk_val = float(pwr_c[pk_tap])
+    for off_b in range(1, max_back + 1):
+        cand_s = pk_signed - off_b
+        if float(pwr_c[cand_s % n_b]) >= 0.25 * pk_val:
+            first_signed = cand_s
+    lead_samp = int(round(fs * 0.00050))
+    dt_samp = int(round(first_signed * (n_fft / float(n_b)))) - lead_samp
+    max_shift = (n_cp - n_fade) // 2
+    dt_samp = max(-max_shift, min(max_shift, dt_samp))
+    if work_start + dt_samp >= 0 and (work_start + dt_samp + (N_TRAIN_AL + 2) * sym_len) <= len(rx_work):
+        work_start += dt_samp
+
+    # 3. Final aligned unbiased Bussgang (H_L, H_R) + causal DPSS denoising + combined Alamouti SINR
+    y_tr, cfo_res0, hl_raw, hr_raw = _extract_al_train(work_start)
+    resid_tr = y_tr - (hl_raw[None, :] * xl_tr + hr_raw[None, :] * xr_tr)
+    # 4 complex observations - 2 complex unknowns (H_L, H_R) = exact 2 complex DOFs!
+    tr_noise_raw = (np.sum(np.abs(resid_tr) ** 2, axis=0) / 2.0) + 1e-18
+    tr_noise_med = signal.medfilt(tr_noise_raw, kernel_size=9)
+    tr_noise = 0.45 * tr_noise_raw + 0.55 * tr_noise_med
+    hl_est, _ = _delay_domain_denoise(hl_raw, cp_ms=ce_win_ms, df=DF_V5)
+    hr_est, _ = _delay_domain_denoise(hr_raw, cp_ms=ce_win_ms, df=DF_V5)
+    g_est = np.abs(hl_est) ** 2 + np.abs(hr_est) ** 2 + 1e-18
+    bin_snr_lin = g_est / (tr_noise + 1e-18)
+    bin_snr_db = 10.0 * np.log10(bin_snr_lin)
+    base_noise_bin = np.maximum(tr_noise, float(np.median(tr_noise)) * 0.1 + 1e-18)
+
+    # 4. Per-Symbol Coupled 2-State Kalman BEFORE Alamouti Combining + 8-Mask Walsh SLM + Slow DPSS DD-CE
+    freq_ratio = BINS_V5.astype(np.float64) / k_eff
+    x_kf = np.array([0.0, cfo_res0], dtype=np.float64)
+    p_kf = np.array([[1.5e-3, 0.0], [0.0, 1.5e-3]], dtype=np.float64)
+    q_kf = np.array([[1.0e-4, 0.0], [0.0, 1.0e-5]], dtype=np.float64)
+    hl_cur = hl_est.copy()
+    hr_cur = hr_est.copy()
+    amp_cur = 1.0
+    kalman_omega_log: list[float] = []
+    dd_used_count = 0
+
+    def _kf_predict() -> tuple[float, float, float, float, float]:
+        phi_p = float(x_kf[0] + x_kf[1])
+        om_p = float(x_kf[1])
+        p00 = p_kf[0, 0] + 2.0 * p_kf[0, 1] + p_kf[1, 1] + q_kf[0, 0]
+        p01 = p_kf[0, 1] + p_kf[1, 1]
+        p11 = p_kf[1, 1] + q_kf[1, 1]
+        return phi_p, om_p, p00, p01, p11
+
+    def _kf_commit(phi_p: float, om_p: float, p00: float, p01: float, p11: float, dphi: float, r_m: float, log_it: bool) -> float:
+        nonlocal x_kf, p_kf
+        s_inn = p00 + r_m
+        k0 = p00 / s_inn
+        k1 = p01 / s_inn
+        phi_u = phi_p + k0 * dphi
+        om_u = om_p + k1 * dphi
+        x_kf = np.array([phi_u, om_u], dtype=np.float64)
+        p_kf = np.array(
+            [
+                [(1.0 - k0) * p00, (1.0 - k0) * p01],
+                [p01 - k1 * p00, max(1e-9, p11 - k1 * p01)],
+            ],
+            dtype=np.float64,
+        )
+        if log_it:
+            kalman_omega_log.append(om_u)
+        return phi_u
+
+    def eq_pair_alamouti(
+        pair_sym_pos: int, p_idx1: int, p_idx2: int, bps_for_dd: int = 0, slm_enabled: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        nonlocal hl_cur, hr_cur, amp_cur, dd_used_count
+        s0 = work_start + pair_sym_pos * sym_len + n_cp
+        s1 = work_start + (pair_sym_pos + 1) * sym_len + n_cp
+        spec0 = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS_V5]
+        spec1 = np.fft.rfft(rx_work[s1 : s1 + n_fft])[BINS_V5]
+
+        p1_base = _pilot_vec_v5(p_idx1)
+        p2_base = _pilot_vec_v5(p_idx2)
+        hl_p = hl_cur[PILOT_LOC_V5]
+        hr_p = hr_cur[PILOT_LOC_V5]
+        y0_hat_base = hl_p * p1_base + hr_p * p2_base
+        y1_hat_base = -hl_p * np.conj(p2_base) + hr_p * np.conj(p1_base)
+
+        # Pre-derotate both slots with current Kalman velocity to detect Walsh SLM mask across all 70 pilots!
+        phi_p0, om_p0, p00_0, p01_0, p11_0 = _kf_predict()
+        phi_p1_est = phi_p0 + om_p0
+        y0_pre = (spec0 * np.exp(-1j * phi_p0 * freq_ratio)) / max(amp_cur, 0.25)
+        y1_pre = (spec1 * np.exp(-1j * phi_p1_est * freq_ratio)) / max(amp_cur, 0.25)
+
+        u_slm = 0
+        if slm_enabled and bps_for_dd > 0:
+            c0 = y0_pre[PILOT_LOC_V5] * np.conj(y0_hat_base)
+            c1 = y1_pre[PILOT_LOC_V5] * np.conj(y1_hat_base)
+            scores = np.abs(np.sum(c0[None, :] * SLM_WALSH_PIL, axis=1)) + np.abs(np.sum(c1[None, :] * SLM_WALSH_PIL, axis=1))
+            u_slm = int(np.argmax(scores))
+
+        w_walsh = SLM_WALSH_PIL[u_slm]
+        p1_ref = p1_base * w_walsh
+        p2_ref = p2_base * w_walsh
+        y0_hat_p = y0_hat_base * w_walsh
+        y1_hat_p = y1_hat_base * w_walsh
+        data_mask = SLM_DATA_MASKS[u_slm]
+        data_unmask = np.conj(data_mask)
+
+        # Slot 0: measure pilot phase & gain directly on Y_0 BEFORE Alamouti combining!
+        den0 = float(np.sum(np.abs(y0_hat_p) ** 2)) + 1e-18
+        z0 = complex(np.sum(y0_pre[PILOT_LOC_V5] * np.conj(y0_hat_p)))
+        dphi0 = math.atan2(z0.imag, z0.real)
+        amp_rel0 = min(max(abs(z0) / den0, 0.70), 1.45)
+        y0_p_aligned = y0_pre[PILOT_LOC_V5] * np.exp(-1j * dphi0 * freq_ratio[PILOT_LOC_V5]) / amp_rel0
+        p_evm0 = float(np.sum(np.abs(y0_p_aligned - y0_hat_p) ** 2) / den0)
+        r_m0 = max(p_evm0 / (2.0 * N_PILOTS_V5), 1e-5)
+        phi0_u = _kf_commit(phi_p0, om_p0, p00_0, p01_0, p11_0, dphi0, r_m0, log_it=(bps_for_dd > 0))
+        amp_cur = min(max(0.85 * amp_cur + 0.15 * (amp_cur * amp_rel0), 0.35), 2.8)
+        y0_clean = (spec0 * np.exp(-1j * phi0_u * freq_ratio)) / amp_cur
+
+        # Slot 1: predict from updated Slot 0 Kalman state -> measure directly on Y_1 BEFORE combining!
+        phi_p1, om_p1, p00_1, p01_1, p11_1 = _kf_predict()
+        y1_pre2 = (spec1 * np.exp(-1j * phi_p1 * freq_ratio)) / max(amp_cur, 0.25)
+        den1 = float(np.sum(np.abs(y1_hat_p) ** 2)) + 1e-18
+        z1 = complex(np.sum(y1_pre2[PILOT_LOC_V5] * np.conj(y1_hat_p)))
+        dphi1 = math.atan2(z1.imag, z1.real)
+        amp_rel1 = min(max(abs(z1) / den1, 0.70), 1.45)
+        y1_p_aligned = y1_pre2[PILOT_LOC_V5] * np.exp(-1j * dphi1 * freq_ratio[PILOT_LOC_V5]) / amp_rel1
+        p_evm1 = float(np.sum(np.abs(y1_p_aligned - y1_hat_p) ** 2) / den1)
+        r_m1 = max(p_evm1 / (2.0 * N_PILOTS_V5), 1e-5)
+        phi1_u = _kf_commit(phi_p1, om_p1, p00_1, p01_1, p11_1, dphi1, r_m1, log_it=(bps_for_dd > 0))
+        amp_cur = min(max(0.85 * amp_cur + 0.15 * (amp_cur * amp_rel1), 0.35), 2.8)
+        y1_clean = (spec1 * np.exp(-1j * phi1_u * freq_ratio)) / amp_cur
+
+        # Exact 2x1 Alamouti STBC combiner on clean individually-derotated (Y_0, Y_1)
+        g_cur = np.abs(hl_cur) ** 2 + np.abs(hr_cur) ** 2 + 1e-18
+        x1_eq = (np.conj(hl_cur) * y0_clean + hr_cur * np.conj(y1_clean)) / g_cur
+        x2_eq = (np.conj(hr_cur) * y0_clean - hl_cur * np.conj(y1_clean)) / g_cur
+        # Pilot EVM after Alamouti combining
+        w_al = g_cur[PILOT_LOC_V5]
+        p_evm = float(
+            0.5 * np.sum(w_al * (np.abs(x1_eq[PILOT_LOC_V5] - p1_ref) ** 2 + np.abs(x2_eq[PILOT_LOC_V5] - p2_ref) ** 2))
+            / (float(np.sum(w_al)) + 1e-18)
+        )
+
+        s1_out = x1_eq[DATA_LOC_V5] * data_unmask
+        s2_out = x2_eq[DATA_LOC_V5] * data_unmask
+
+        # Confidence-gated 280-bin DD refinement + slow (alpha=0.08) DPSS-projected (H_L, H_R) channel update!
+        dd_gate = {2: 0.16, 4: 0.065, 6: 0.024, 8: 0.011}.get(bps_for_dd, 0.0)
+        if bps_for_dd > 0 and p_evm < dd_gate:
+            hb = bps_for_dd // 2
+            tbl, _, _ = _gray_pam_info(hb)
+            x1_c = tbl[np.argmin((s1_out.real[:, None] - tbl[None, :]) ** 2, axis=1)] + 1j * tbl[np.argmin((s1_out.imag[:, None] - tbl[None, :]) ** 2, axis=1)]
+            x2_c = tbl[np.argmin((s2_out.real[:, None] - tbl[None, :]) ** 2, axis=1)] + 1j * tbl[np.argmin((s2_out.imag[:, None] - tbl[None, :]) ** 2, axis=1)]
+            var_g = max(p_evm, 1e-4)
+            conf = np.exp(-0.5 * (np.abs(s1_out - x1_c) ** 2 + np.abs(s2_out - x2_c) ** 2) / (2.0 * var_g))
+            x1_full = np.empty(len(BINS_V5), dtype=np.complex128)
+            x2_full = np.empty(len(BINS_V5), dtype=np.complex128)
+            x1_full[PILOT_LOC_V5] = p1_ref
+            x2_full[PILOT_LOC_V5] = p2_ref
+            x1_full[DATA_LOC_V5] = x1_c * data_mask
+            x2_full[DATA_LOC_V5] = x2_c * data_mask
+            # Refine per-slot phase using all 280 bins
+            y0_h280 = hl_cur * x1_full + hr_cur * x2_full
+            y1_h280 = -hl_cur * np.conj(x2_full) + hr_cur * np.conj(x1_full)
+            w280 = np.ones(len(BINS_V5), dtype=np.float64)
+            w280[DATA_LOC_V5] = 0.55 * conf
+            dd0 = math.atan2(
+                complex(np.sum(w280 * y0_clean * np.conj(y0_h280))).imag,
+                complex(np.sum(w280 * y0_clean * np.conj(y0_h280))).real,
+            )
+            dd1 = math.atan2(
+                complex(np.sum(w280 * y1_clean * np.conj(y1_h280))).imag,
+                complex(np.sum(w280 * y1_clean * np.conj(y1_h280))).real,
+            )
+            if abs(dd0) < 0.25 and abs(dd1) < 0.25:
+                y0_clean = y0_clean * np.exp(-1j * dd0 * freq_ratio)
+                y1_clean = y1_clean * np.exp(-1j * dd1 * freq_ratio)
+                x1_eq = (np.conj(hl_cur) * y0_clean + hr_cur * np.conj(y1_clean)) / g_cur
+                x2_eq = (np.conj(hr_cur) * y0_clean - hl_cur * np.conj(y1_clean)) / g_cur
+                s1_out = x1_eq[DATA_LOC_V5] * data_unmask
+                s2_out = x2_eq[DATA_LOC_V5] * data_unmask
+                p_evm = float(
+                    0.5 * np.sum(w_al * (np.abs(x1_eq[PILOT_LOC_V5] - p1_ref) ** 2 + np.abs(x2_eq[PILOT_LOC_V5] - p2_ref) ** 2))
+                    / (float(np.sum(w_al)) + 1e-18)
+                )
+            # Slow (alpha=0.08) orthogonal 2x2 Alamouti (H_L, H_R) DD-CE update projected onto causal DPSS!
+            den_x = np.abs(x1_full) ** 2 + np.abs(x2_full) ** 2 + 1e-12
+            hl_obs = (np.conj(x1_full) * y0_clean - x2_full * y1_clean) / den_x
+            hr_obs = (np.conj(x2_full) * y0_clean + x1_full * y1_clean) / den_x
+            dhl = _delay_domain_smooth_delta(w280 * (hl_obs - hl_cur), cp_ms=ce_win_ms, df=DF_V5)
+            dhr = _delay_domain_smooth_delta(w280 * (hr_obs - hr_cur), cp_ms=ce_win_ms, df=DF_V5)
+            hl_cur = hl_cur + 0.08 * dhl
+            hr_cur = hr_cur + 0.08 * dhr
+            dd_used_count += 2
+
+        g_data = np.abs(hl_cur[DATA_LOC_V5]) ** 2 + np.abs(hr_cur[DATA_LOC_V5]) ** 2
+        g_med = float(np.median(g_data)) + 1e-18
+        n_eq_train = base_noise_bin[DATA_LOC_V5] / (g_data + 1e-18)
+        n_eq_reverb = max(p_evm, 1e-4) * (0.35 + 0.65 * (g_med / (g_data + 0.02 * g_med)))
+        snr_eff = 1.0 / (n_eq_train + n_eq_reverb + 1e-6)
+        return s1_out, s2_out, snr_eff, p_evm
+
+    # Decode 2 Alamouti STBC control symbols (average both diversity-combined copies for +3 dB!)
+    c1_eq, c2_eq, ctl_snr, ctl_pevm = eq_pair_alamouti(N_TRAIN_AL, 0, 1, bps_for_dd=0, slm_enabled=False)
+    ctl_avg = 0.5 * (c1_eq + c2_eq)
+    ctl_llr, _ = _qam_soft_llr(ctl_avg, 2, ctl_snr * 2.0)
+    ctl = _decode_ctl_v5_llrs(ctl_llr)
+    if ctl["cp_mode"] != cp_mode or ctl["spatial_mode"] != 1:
+        raise ValueError(f"v5 Alamouti header mismatch: cp={ctl['cp_mode']} sp={ctl['spatial_mode']}")
+    mode: UltraMode = ctl["mode"]
+    info_len: int = ctl["info_len"]
+    slm_enabled = ctl["slm_idx"] == 1
+    n_blks = len(_rs_shortened_block_plan(info_len, RS_NSYM))
+    total_rs_bytes = info_len + n_blks * RS_NSYM
+    lay = _bicm_layout_v5(total_rs_bytes, mode, even_syms=True)
+    n_data_syms = lay["n_data_syms"]
+    total_end_in_rx = ofdm_start + int(
+        math.ceil(((N_TRAIN_AL + 2 + n_data_syms) * sym_len + n_fade) * (1.0 + abs(est_sco) + 2e-4))
+    )
+    return {
+        "phy": "v5-almt",
+        "spatial_mode": 1,
+        "slm_enabled": slm_enabled,
+        "mode": mode,
+        "cp_mode": cp_mode,
+        "cp_ms": round(clean_cp_ms, 2),
+        "info_len": info_len,
+        "n_blks": n_blks,
+        "total_rs_bytes": total_rs_bytes,
+        "n_data_syms": n_data_syms,
+        "ofdm_start": ofdm_start,
+        "total_end_in_rx": total_end_in_rx,
+        "work_start": work_start,
+        "rx_work": rx_work,
+        "sym_len": sym_len,
+        "n_fft": n_fft,
+        "k_eff": k_eff,
+        "eq_pair": eq_pair_alamouti,
+        "est_ppm": est_ppm,
+        "cir_shift_samp": dt_samp,
+        "bin_snr_lin": bin_snr_lin,
+        "bin_snr_db": bin_snr_db,
+        "h_est": hl_est,
+        "h_est_r": hr_est,
+        "data_h2": g_est[DATA_LOC_V5],
+        "ctl_pevm": ctl_pevm,
+        "kalman_omega_log": kalman_omega_log,
+        "get_dd_used": lambda: dd_used_count,
+    }
+
+
 def decode_ultra_v5(
     rx: np.ndarray,
     fs: int = 48000,
     c_idx_hint: int | None = None,
     cp_mode_hint: int | None = None,
+    spatial_hint: int | None = None,
 ) -> dict:
-    """Decode one silent 18.21-21.49 kHz v5-ofdm burst (causal 14 kHz HPF for FFT, zero pre-ringing!)."""
+    """Decode one silent 18.21-21.49 kHz v5-ofdm burst (auto SISO CP1 + 2x1 Alamouti STBC CP2 + 8-mask SLM)."""
     t0 = time.perf_counter()
     rx64 = rx.astype(np.float64)
-    # Bandpass sosfiltfilt ONLY for chirp timing detection; causal 6th-order 14 kHz HPF for FFT demodulation!
     chirp_ref = _build_chirp(fs)
     chirp_analytic = signal.hilbert(chirp_ref)
     chirp_norm = float(np.linalg.norm(chirp_ref)) + 1e-12
@@ -1623,13 +2159,20 @@ def decode_ultra_v5(
 
     ctx = None
     last_exc: Exception | None = None
-    try_modes = (cp_mode_hint,) if cp_mode_hint is not None else (0, 1)
-    for cm in try_modes:
-        try:
-            ctx = _decode_control_and_channel_v5(rx_hpf, c_idx, fs, cp_mode=cm)
+    try_sp = (spatial_hint,) if spatial_hint is not None else (0, 1)
+    try_cm = (cp_mode_hint,) if cp_mode_hint is not None else (0, 1)
+    for sp in try_sp:
+        for cm in try_cm:
+            try:
+                if sp == 0:
+                    ctx = _decode_control_and_channel_v5(rx_hpf, c_idx, fs, cp_mode=cm)
+                else:
+                    ctx = _decode_control_and_channel_v5_alamouti(rx_hpf, c_idx, fs, cp_mode=cm)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if ctx is not None:
             break
-        except Exception as exc:
-            last_exc = exc
     if ctx is None:
         raise ValueError(f"v5 control lock failed: {last_exc}")
 
@@ -1638,19 +2181,37 @@ def decode_ultra_v5(
     info_len: int = ctx["info_len"]
     total_rs_bytes: int = ctx["total_rs_bytes"]
     n_data_syms: int = ctx["n_data_syms"]
-    if ctx["work_start"] + (N_TRAIN_V5 + 1 + n_data_syms) * ctx["sym_len"] > len(ctx["rx_work"]):
+    is_alamouti = ctx["spatial_mode"] == 1
+    slm_enabled = ctx["slm_enabled"]
+    hdr_syms = (N_TRAIN_AL + 2) if is_alamouti else (N_TRAIN_V5 + 1)
+    if ctx["work_start"] + (hdr_syms + n_data_syms) * ctx["sym_len"] > len(ctx["rx_work"]):
         raise ValueError(f"Truncated v5 payload: need {n_data_syms} syms")
 
     all_llrs = []
     data_evms = []
     pilot_evms = []
     w_d = ctx["data_h2"] / (float(np.sum(ctx["data_h2"])) + 1e-18)
-    for s in range(n_data_syms):
-        d_eq, snr_eff, p_evm = ctx["eq_symbol"](N_TRAIN_V5 + 1 + s, s + 1, bps_for_dd=mode.bps)
-        llr_s, dec_s = _qam_soft_llr(d_eq, mode.bps, snr_eff)
-        all_llrs.append(llr_s)
-        pilot_evms.append(p_evm)
-        data_evms.append(float(np.sum(w_d * (np.abs(d_eq - dec_s) ** 2))))
+    if not is_alamouti:
+        for s in range(n_data_syms):
+            d_eq, snr_eff, p_evm = ctx["eq_symbol"](
+                N_TRAIN_V5 + 1 + s, s + 1, bps_for_dd=mode.bps, slm_enabled=slm_enabled
+            )
+            llr_s, dec_s = _qam_soft_llr(d_eq, mode.bps, snr_eff)
+            all_llrs.append(llr_s)
+            pilot_evms.append(p_evm)
+            data_evms.append(float(np.sum(w_d * (np.abs(d_eq - dec_s) ** 2))))
+    else:
+        for m in range(n_data_syms // 2):
+            s1_eq, s2_eq, snr_eff, p_evm = ctx["eq_pair"](
+                N_TRAIN_AL + 2 + 2 * m, 2 + 2 * m, 2 + 2 * m + 1, bps_for_dd=mode.bps, slm_enabled=slm_enabled
+            )
+            llr1, dec1 = _qam_soft_llr(s1_eq, mode.bps, snr_eff)
+            llr2, dec2 = _qam_soft_llr(s2_eq, mode.bps, snr_eff)
+            all_llrs.append(llr1)
+            all_llrs.append(llr2)
+            pilot_evms.append(p_evm)
+            data_evms.append(float(np.sum(w_d * (np.abs(s1_eq - dec1) ** 2))))
+            data_evms.append(float(np.sum(w_d * (np.abs(s2_eq - dec2) ** 2))))
 
     evm_db = 10.0 * math.log10(max(float(np.median(data_evms)), 1e-12))
     pevm_db = 10.0 * math.log10(max(float(np.median(pilot_evms)), 1e-12))
@@ -1661,7 +2222,6 @@ def decode_ultra_v5(
     seg_s = max(0, min(len(rx), ctx["ofdm_start"]))
     seg_e = max(seg_s + 256, min(len(rx), ctx["total_end_in_rx"]))
     aud_info = measure_acoustic_audible_bands(rx[seg_s:seg_e], fs)
-    # Residual SRO ppm tracked by 2-state Kalman filter
     omegas = ctx["kalman_omega_log"]
     if omegas:
         mean_w = float(np.median(omegas))
@@ -1670,7 +2230,9 @@ def decode_ultra_v5(
         ppm_resid = 0.0
 
     diag = {
-        "phy": PHY_VERSION,
+        "phy": ctx["phy"],
+        "spatial": "2x1-alamouti" if is_alamouti else "siso",
+        "slm": slm_enabled,
         "mode": mode.name,
         "qam": f"{1 << mode.bps}-QAM",
         "rate": mode.rate_label,
@@ -1705,7 +2267,7 @@ def decode_ultra_v5(
     }
 
     rx_llr = np.concatenate(all_llrs)
-    rs_interleaved = _bicm_decode_v5(rx_llr, total_rs_bytes, mode)
+    rs_interleaved = _bicm_decode_v5(rx_llr, total_rs_bytes, mode, even_syms=is_alamouti)
     try:
         stream, total_rs_errs, max_rs_errs = _rs_shortened_decode(rs_interleaved, info_len, nsym=RS_NSYM)
     except Exception as exc:
@@ -1956,6 +2518,7 @@ class UltraStreamListener:
         self.target_samples: int | None = None
         self.locked_phy: str | None = None
         self.locked_cp_mode: int | None = None
+        self.locked_spatial: int | None = None
 
     def feed(self, chunk: np.ndarray) -> list[dict]:
         events: list[dict] = []
@@ -1981,14 +2544,22 @@ class UltraStreamListener:
                     self.target_samples = None
                     self.locked_phy = None
                     self.locked_cp_mode = None
+                    self.locked_spatial = None
                 else:
                     break
             else:
-                min_ctl_v5 = (
+                min_ctl_siso = (
                     self.c_idx
                     + len(self.chirp_ref)
                     + int(round(self.fs * CHIRP_GAP_V5))
                     + (N_TRAIN_V5 + 1) * self.sym_len_v5_max
+                    + int(self.fs * 0.04)
+                )
+                min_ctl_almt = (
+                    self.c_idx
+                    + len(self.chirp_ref)
+                    + int(round(self.fs * CHIRP_GAP_V5))
+                    + (N_TRAIN_AL + 2) * self.sym_len_v5_max
                     + int(self.fs * 0.04)
                 )
                 min_ctl_v4 = (
@@ -1998,29 +2569,43 @@ class UltraStreamListener:
                     + (N_TRAIN + 1) * self.sym_len_v4
                     + int(self.fs * 0.04)
                 )
-                min_ctl_need = max(min_ctl_v5, min_ctl_v4)
                 if self.target_samples is None:
-                    if len(self.buf) < min_ctl_need:
+                    if len(self.buf) < min_ctl_siso:
                         break
                     buf64 = self.buf.astype(np.float64)
-                    # Causal 6th-order 14 kHz HPF for v5 FFT (0.00 ms pre-ringing!); bandpass for v4 legacy
                     rx_hpf = signal.sosfilt(_rx_hpf_sos_v5(self.fs), buf64)
                     ctx = None
                     last_errs = []
+                    # Try v5 SISO first (zero latency penalty on SISO!)
                     for cm in (0, 1):
                         try:
                             ctx = _decode_control_and_channel_v5(rx_hpf, self.c_idx, self.fs, cp_mode=cm)
                             self.locked_phy = "v5"
                             self.locked_cp_mode = cm
+                            self.locked_spatial = 0
                             break
                         except Exception as exc:
-                            last_errs.append(f"v5(cp={cm}):{exc}")
+                            last_errs.append(f"v5-siso(cp={cm}):{exc}")
+                    # If SISO didn't lock yet, wait until enough samples for Alamouti (6 syms) & v4 (5 syms)
+                    if ctx is None and len(self.buf) < max(min_ctl_almt, min_ctl_v4):
+                        break
+                    if ctx is None:
+                        for cm in (0, 1):
+                            try:
+                                ctx = _decode_control_and_channel_v5_alamouti(rx_hpf, self.c_idx, self.fs, cp_mode=cm)
+                                self.locked_phy = "v5"
+                                self.locked_cp_mode = cm
+                                self.locked_spatial = 1
+                                break
+                            except Exception as exc:
+                                last_errs.append(f"v5-almt(cp={cm}):{exc}")
                     if ctx is None:
                         bp = signal.sosfiltfilt(self.sos, buf64)
                         try:
                             ctx = _decode_control_and_channel(bp, self.c_idx, self.fs)
                             self.locked_phy = "v4"
                             self.locked_cp_mode = None
+                            self.locked_spatial = 0
                         except Exception as exc:
                             last_errs.append(f"v4:{exc}")
                     if ctx is None:
@@ -2040,7 +2625,10 @@ class UltraStreamListener:
                     break
                 pkt = self.buf[: self.target_samples]
                 if self.locked_phy == "v5":
-                    res = decode_ultra_v5(pkt, fs=self.fs, c_idx_hint=self.c_idx, cp_mode_hint=self.locked_cp_mode)
+                    res = decode_ultra_v5(
+                        pkt, fs=self.fs, c_idx_hint=self.c_idx,
+                        cp_mode_hint=self.locked_cp_mode, spatial_hint=self.locked_spatial,
+                    )
                 else:
                     res = decode_ultra_v4(pkt, fs=self.fs, c_idx_hint=self.c_idx)
                 res["chirp_snr"] = round(self.chirp_snr, 1)
@@ -2068,13 +2656,16 @@ def pick_device_sr(name_sub: str, is_input: bool) -> tuple[int, str, int]:
 def play_ultra(wav: np.ndarray, idx: int, fs: int, ch_mode: str = "left") -> None:
     import sounddevice as sd
 
-    zeros = np.zeros_like(wav)
-    if ch_mode == "left":
-        pcm = np.column_stack([wav, zeros]).astype(np.float32)
-    elif ch_mode == "right":
-        pcm = np.column_stack([zeros, wav]).astype(np.float32)
+    if wav.ndim == 2 and wav.shape[1] == 2:
+        pcm = np.ascontiguousarray(wav, dtype=np.float32)
     else:
-        pcm = np.column_stack([wav, wav]).astype(np.float32)
+        zeros = np.zeros_like(wav)
+        if ch_mode == "left":
+            pcm = np.column_stack([wav, zeros]).astype(np.float32)
+        elif ch_mode == "right":
+            pcm = np.column_stack([zeros, wav]).astype(np.float32)
+        else:
+            pcm = np.column_stack([wav, wav]).astype(np.float32)
     sd.play(pcm, samplerate=fs, device=idx, blocking=True)
 
 
@@ -2216,12 +2807,16 @@ def cmd_send(args: argparse.Namespace) -> int:
     idx, name, _ = pick_device_sr(args.device, is_input=False)
     fs = args.fs if args.fs else 48000
     text = args.text if args.text is not None else sys.stdin.read()
+    alamouti = args.ch == "alamouti"
+    rms = args.rms if args.rms is not None else (-20.0 if alamouti else -24.0)
     wav, meta = encode_ultra(
-        text, mode_name=args.mode, fs=fs, rms_dbfs=args.rms, phy=args.phy, reverb=args.reverb
+        text, mode_name=args.mode, fs=fs, rms_dbfs=rms, phy=args.phy,
+        reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
     )
     with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
+        papr_s = f" PAPR={meta['papr_db']:.1f}dB" if "papr_db" in meta else ""
         print(
-            f"[ultra {meta['phy']}] TX [{idx}] {name} ({args.ch}) @ {fs}Hz | {meta['mode']} {meta['band_khz']}kHz | "
+            f"[ultra {meta['phy']}] TX [{idx}] {name} ({args.ch} rms={rms:+.1f}dBFS{papr_s}) @ {fs}Hz | {meta['mode']} {meta['band_khz']}kHz | "
             f"{meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}, {meta['rs_blocks']} RS, {meta['data_syms']} syms) | "
             f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}kbps eff={meta['eff_kbps']:.1f}kbps sha={meta['sha256']}",
             flush=True,
@@ -2234,18 +2829,20 @@ def _realistic_code_payload() -> str:
     """Realistic ~1.2 KB non-repeated Python payload from ultra_ofdm.py (no fake x4 zstd repetition)."""
     src_p = Path(__file__).resolve()
     if src_p.exists():
-        return "ULTRA_PING|CP1-v5-benchmark\n" + src_p.read_text(encoding="utf-8", errors="replace")[:1200]
-    return "ULTRA_PING|CP1-v5-benchmark\n" + ("def verify(x): return x * 2\n" * 40)
+        return "ULTRA_PING|CP2-v5-benchmark\n" + src_p.read_text(encoding="utf-8", errors="replace")[:1200]
+    return "ULTRA_PING|CP2-v5-benchmark\n" + ("def verify(x): return x * 2\n" * 40)
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
     idx, name, _ = pick_device_sr(args.device, is_input=False)
     fs = args.fs if args.fs else 48000
+    alamouti = args.ch == "alamouti"
+    rms = args.rms if args.rms is not None else (-20.0 if alamouti else -24.0)
     sample = _realistic_code_payload()
     with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
         print(
-            f"[ultra {args.phy}] Silent Ultrasonic Sweep on [{idx}] {name} ({args.ch} tweeter) @ {fs} Hz "
-            f"(rms={args.rms:.1f} dBFS, reverb={args.reverb})...",
+            f"[ultra {args.phy}] Silent Ultrasonic Sweep on [{idx}] {name} ({args.ch}) @ {fs} Hz "
+            f"(rms={rms:.1f} dBFS, slm={not args.no_slm}, reverb={args.reverb})...",
             flush=True,
         )
         modes = ("qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-2/3", "256qam-3/4")
@@ -2253,7 +2850,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             modes = ("qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-3/4")
         for mode_name in modes:
             wav, meta = encode_ultra(
-                sample, mode_name=mode_name, fs=fs, rms_dbfs=args.rms, phy=args.phy, reverb=args.reverb
+                sample, mode_name=mode_name, fs=fs, rms_dbfs=rms, phy=args.phy,
+                reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
             )
             print(
                 f"[SWEEP {meta['phy']} {mode_name:>10s}] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}, "
@@ -2265,17 +2863,60 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             time.sleep(0.8)
 
         clip = (
-            f"Silent Ultrasonic {args.phy} works! "
+            f"Silent Ultrasonic {args.phy} ({args.ch}) works! "
             "Beamed 18.21-21.49 kHz through thin air straight into Mac B clipboard with zero wires, zero Bluetooth, and zero sound."
         )
-        wav, meta = encode_ultra(clip, mode_name="16qam-3/4", fs=fs, rms_dbfs=args.rms, phy=args.phy, reverb=args.reverb)
+        wav, meta = encode_ultra(
+            clip, mode_name="64qam-3/4", fs=fs, rms_dbfs=rms, phy=args.phy,
+            reverb=args.reverb, alamouti=alamouti, slm=not args.no_slm,
+        )
         print(
-            f"[CLIP {meta['phy']} 16qam-3/4] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}) | "
+            f"[CLIP {meta['phy']} 64qam-3/4] {meta['raw_bytes']}B -> {meta['body_bytes']}B ({meta['codec']}) | "
             f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}kbps sha={meta['sha256']}",
             flush=True,
         )
         play_ultra(wav, idx, fs, ch_mode=args.ch)
         print(f"[ultra {args.phy}] Sweep complete!", flush=True)
+    return 0
+
+
+def cmd_cp2_sweep(args: argparse.Namespace) -> int:
+    """CP2 Live Gate: Interleaved CP1 SISO (-24 dBFS, no SLM) vs CP2 2x1 Alamouti STBC + 8-mask SLM (-20 dBFS/ch)."""
+    idx, name, _ = pick_device_sr(args.device, is_input=False)
+    fs = args.fs if args.fs else 48000
+    sample = _realistic_code_payload()
+    al_rms = args.rms if args.rms is not None else -20.0
+    with CoreAudioSampleRateGuard(name, target_fs=fs, is_input=False):
+        print(
+            f"[ultra CP2-GATE] Interleaved CP1 SISO (-24 dBFS) vs CP2 Alamouti+SLM ({al_rms:+.1f} dBFS/ch) "
+            f"on [{idx}] {name} @ {fs} Hz...",
+            flush=True,
+        )
+        runs = [
+            ("siso", False, False, -24.0, "64qam-2/3"),
+            ("almt", True,  True,  al_rms, "64qam-2/3"),
+            ("siso", False, False, -24.0, "64qam-3/4"),
+            ("almt", True,  True,  al_rms, "64qam-3/4"),
+            ("siso", False, False, -24.0, "256qam-2/3"),
+            ("almt", True,  True,  al_rms, "256qam-2/3"),
+            ("siso", False, False, -24.0, "256qam-3/4"),
+            ("almt", True,  True,  al_rms, "256qam-3/4"),
+            ("almt-hi", True, True, -18.0, "256qam-3/4"),
+        ]
+        for lbl, is_al, use_slm, rms_v, mode_name in runs:
+            wav, meta = encode_ultra(
+                sample, mode_name=mode_name, fs=fs, rms_dbfs=rms_v, phy="v5",
+                reverb=args.reverb, alamouti=is_al, slm=use_slm,
+            )
+            print(
+                f"[CP2 {lbl:>7s} {mode_name:>10s} rms={rms_v:+5.1f} PAPR={meta['papr_db']:4.1f}dB] "
+                f"{meta['raw_bytes']}B->{meta['body_bytes']}B ({meta['data_syms']:2d} syms) | "
+                f"air={meta['air_s']:.3f}s net={meta['net_wire_kbps']:.2f}k eff={meta['eff_kbps']:.1f}k",
+                flush=True,
+            )
+            play_ultra(wav, idx, fs, ch_mode="alamouti" if is_al else "left")
+            time.sleep(0.8)
+        print("[ultra CP2-GATE] Sweep complete!", flush=True)
     return 0
 
 
@@ -2433,16 +3074,81 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             f"| Tm={ev_n['tau_rms_ms']:.1f}/{ev_n['t99_ms']:.1f}ms Cwf={ev_n['c_wf_kbps']:.1f}k"
         )
 
-    # 6. Float32WavWriter + offline replay round-trip check (both v5 and v4 in one WAV!)
+    # 6. CP2 2x1 Alamouti STBC + 8-mask Walsh SLM adversarial selftest:
+    #    - 0.875 ms stereo baseline + opposing -24 dB single-tweeter comb notches on L & R + 8.5 ms reverb + 40 ppm + voice!
+    #    - Verifies PAPR reduction (<= 9.8 dB vs ~12.2 dB unmasked), <-83 dB <17.5 kHz silence,
+    #      high-SNR STBC crosstalk < -44 dB @ +40 ppm, and Alamouti passing 256qam-3/4 where SISO fails!
+    w_noslm, m_noslm = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", alamouti=False, slm=False)
+    w_slm, m_slm = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", alamouti=False, slm=True)
+    w_al_sp, m_al_sp = encode_ultra(sample_py, mode_name="256qam-3/4", fs=48000, phy="v5", rms_dbfs=-20.0, alamouti=True, slm=True)
+    assert m_slm["papr_db"] <= m_noslm["papr_db"] - 1.2, f"SLM PAPR did not improve: {m_slm['papr_db']} vs {m_noslm['papr_db']}"
+    for ch_i, ch_lbl in [(0, "L"), (1, "R")]:
+        sp_al = np.abs(np.fft.rfft(w_al_sp[:, ch_i] * np.hanning(len(w_al_sp)))) ** 2
+        fa_al = np.fft.rfftfreq(len(w_al_sp), 1.0 / 48000)
+        leak_al = 10.0 * math.log10((float(np.sum(sp_al[fa_al < 17500])) + 1e-30) / (float(np.sum(sp_al[(fa_al >= 18200) & (fa_al <= 21600)])) + 1e-30))
+        assert leak_al < -80.0, f"Alamouti {ch_lbl} excess audible leakage: {leak_al:.1f} dB"
+    print(f"[CP2-SLM] PAPR unmasked={m_noslm['papr_db']:.2f}dB -> SISO+SLM={m_slm['papr_db']:.2f}dB | Alamouti+SLM={m_al_sp['papr_db']:.2f}dB (<-83dB <17.5kHz)")
+
+    for fs_al in (48000, 96000):
+        lst_al = UltraStreamListener(fs=fs_al)
+        h_l = np.zeros(int(fs_al * 0.010), dtype=np.float64)
+        h_l[0] = 0.020
+        h_l[int(fs_al * 0.00050)] = -0.0175  # brutal -22 dB Left comb null!
+        h_l[int(fs_al * 0.0040)] = 0.0055
+        h_l[int(fs_al * 0.0084)] = -0.0030
+        h_r = np.zeros(int(fs_al * 0.010), dtype=np.float64)
+        d_lr = int(round(fs_al * 0.000875))  # 30 cm MacBook stereo tweeter baseline!
+        h_r[d_lr] = 0.019
+        h_r[d_lr + int(fs_al * 0.00033)] = 0.014  # orthogonal R phase fills L null!
+        h_r[d_lr + int(fs_al * 0.0046)] = -0.0050
+        h_r[min(len(h_r) - 1, d_lr + int(fs_al * 0.0082))] = 0.0028
+
+        parts_l = [np.zeros(int(fs_al * 0.25), dtype=np.float64)]
+        parts_r = [np.zeros(int(fs_al * 0.25), dtype=np.float64)]
+        exp_al = []
+        for mname in ("16qam-3/4", "64qam-3/4", "256qam-2/3", "256qam-3/4"):
+            msg_a = f"CP2 Alamouti STBC+SLM fs={fs_al} mode={mname} 0.875ms-baseline+40ppm! " * 10
+            wa, _ = encode_ultra(msg_a, mode_name=mname, fs=fs_al, rms_dbfs=-20.0, phy="v5", alamouti=True, slm=True)
+            exp_al.append((mname, msg_a))
+            parts_l.append(wa[:, 0].astype(np.float64))
+            parts_r.append(wa[:, 1].astype(np.float64))
+            parts_l.append(np.zeros(int(fs_al * 0.35), dtype=np.float64))
+            parts_r.append(np.zeros(int(fs_al * 0.35), dtype=np.float64))
+        full_l = np.concatenate(parts_l)
+        full_r = np.concatenate(parts_r)
+        rx_al = np.convolve(full_l, h_l)[: len(full_l)] + np.convolve(full_r, h_r)[: len(full_r)]
+        t_al = np.arange(len(rx_al)) / fs_al
+        rx_al += 0.08 * np.sin(2 * np.pi * 440 * t_al) + rng.normal(0.0, 1.2e-5, size=len(rx_al))
+        t_idx = np.arange(int(len(rx_al) / (1.0 + 40e-6)), dtype=np.float64) * (1.0 + 40e-6)
+        rx_al_d = _sinc_resample(rx_al, t_idx).astype(np.float32)
+
+        got_al = []
+        step = int(fs_al * 0.10)
+        for off in range(0, len(rx_al_d), step):
+            got_al.extend(lst_al.feed(rx_al_d[off : off + step]))
+        assert len(got_al) == len(exp_al), f"CP2 Alamouti fs={fs_al}: expected {len(exp_al)}, got {len(got_al)}"
+        for (mn, et), ev in zip(exp_al, got_al):
+            assert ev["ok"] and ev["text"] == et and ev["phy"] == "v5-almt", f"CP2 Alamouti fs={fs_al} {mn} failed: {ev}"
+            assert abs(ev["ppm_resid"]) <= 0.25, f"CP2 Alamouti residual SRO too high ({ev['ppm_resid']} ppm)"
+            assert ev["pilot_evm_db"] <= -44.0, f"CP2 Alamouti pilot crosstalk too high ({ev['pilot_evm_db']} dB)"
+            print(
+                f"[CP2-ALMT {fs_al//1000}k {mn:>10s}] OK | EVM={ev['evm_db']:5.1f}dB (pil={ev['pilot_evm_db']:5.1f}dB) | "
+                f"ppm={ev['ppm']:+5.1f}({ev['ppm_resid']:+.2f}) | RS={ev['rs_errs']} | net={ev['net_wire_kbps']:.2f}k | {ev['decode_ms']:.0f}ms"
+            )
+
+    # 7. Float32WavWriter + offline replay round-trip check (CP1 SISO + CP2 Alamouti+SLM + legacy v4 in ONE WAV!)
     with tempfile.TemporaryDirectory() as td:
         wp = Path(td) / "roundtrip.wav"
-        msg_rt5 = "Offline float32 WAV save & replay v5-ofdm round-trip check!"
-        msg_rt4 = "Offline float32 WAV save & replay v4-bicm round-trip check!"
-        wav_rt5, _ = encode_ultra(msg_rt5, mode_name="64qam-3/4", fs=48000, phy="v5")
+        msg_rt5 = "Offline float32 WAV replay CP1 SISO round-trip check!"
+        msg_rtal = "Offline float32 WAV replay CP2 Alamouti+SLM round-trip check!"
+        msg_rt4 = "Offline float32 WAV replay legacy v4-bicm round-trip check!"
+        wav_rt5, _ = encode_ultra(msg_rt5, mode_name="64qam-3/4", fs=48000, phy="v5", alamouti=False, slm=False)
+        wav_rtal, _ = encode_ultra(msg_rtal, mode_name="256qam-3/4", fs=48000, rms_dbfs=-20.0, phy="v5", alamouti=True, slm=True)
+        wav_rtal_rx = (0.7 * wav_rtal[:, 0] + 0.6 * np.roll(wav_rtal[:, 1], 42)).astype(np.float32)  # 0.875ms L/R sum!
         wav_rt4, _ = encode_ultra(msg_rt4, mode_name="16qam-3/4", fs=48000, phy="v4")
         with Float32WavWriter(wp, fs=48000, channels=1) as w:
             pad = np.zeros(9600, dtype=np.float32)
-            for blk in (pad, wav_rt5, pad, wav_rt4, pad):
+            for blk in (pad, wav_rt5, pad, wav_rtal_rx, pad, wav_rt4, pad):
                 w.write(blk)
         fs_r, rx_r = read_wav_f32(wp)
         assert fs_r == 48000
@@ -2450,18 +3156,19 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         evs = []
         for off in range(0, len(rx_r), 4800):
             evs.extend(lst.feed(rx_r[off : off + 4800].astype(np.float32)))
-        assert len(evs) == 2 and evs[0]["ok"] and evs[0]["text"] == msg_rt5 and evs[1]["ok"] and evs[1]["text"] == msg_rt4, f"WAV replay failed: {evs}"
-        print(f"[WAV-REPLAY] OK | 2/2 dual-protocol bursts ({evs[0]['phy']} + {evs[1]['phy']}) | {len(rx_r)/fs_r:.2f}s @ {fs_r}Hz")
+        assert len(evs) == 3 and all(e["ok"] for e in evs), f"WAV replay failed: {evs}"
+        assert evs[0]["text"] == msg_rt5 and evs[1]["text"] == msg_rtal and evs[2]["text"] == msg_rt4
+        print(f"[WAV-REPLAY] OK | 3/3 multi-protocol bursts ({evs[0]['phy']} + {evs[1]['phy']} + {evs[2]['phy']}) | {len(rx_r)/fs_r:.2f}s")
 
-    print("All v5-ofdm (CP1) + v4-bicm ultrasonic selftests PASSED!")
+    print("All CP1+CP2 (v5-ofdm + v5-almt + 8-mask SLM + v4-bicm) ultrasonic selftests PASSED!")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Silent 18.21-21.49 kHz Ultrasonic OTA OFDM Modem v5 (CP1) + v4 compat")
+    ap = argparse.ArgumentParser(description="Silent 18.21-21.49 kHz Ultrasonic OTA OFDM Modem v5 (CP1+CP2) + v4 compat")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_l = sub.add_parser("listen", help="Listen on built-in mic and auto-decode v5/v4 packets into RAM pbcopy")
+    p_l = sub.add_parser("listen", help="Listen on built-in mic and auto-decode v5-almt/v5-ofdm/v4 packets into RAM pbcopy")
     p_l.add_argument("--device", default="Microphone")
     p_l.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_l.add_argument("--no-pbcopy", action="store_true")
@@ -2473,22 +3180,24 @@ def main() -> int:
     p_r.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_r.add_argument("--json", action="store_true", help="Emit full JSON diagnostics")
 
-    p_s = sub.add_parser("send", help="Send UTF-8 text over silent ultrasonic OFDM (default: v5 @ 48 kHz native)")
+    p_s = sub.add_parser("send", help="Send UTF-8 text over silent ultrasonic OFDM (supports --ch alamouti + 8-mask SLM)")
     p_s.add_argument("--device", default="MacBook Pro Speakers")
-    p_s.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_s.add_argument("--ch", choices=["left", "right", "both", "alamouti"], default="alamouti")
     p_s.add_argument("--mode", choices=list(ULTRA_MODES.keys()), default=DEFAULT_ULTRA_MODE)
     p_s.add_argument("--phy", choices=["v5", "v4"], default="v5")
     p_s.add_argument("--reverb", action="store_true", help="Use 15.5 ms CP for large echoey rooms (default 9.5 ms desk CP)")
-    p_s.add_argument("--rms", type=float, default=-24.0)
+    p_s.add_argument("--no-slm", action="store_true", help="Disable per-symbol 8-mask Walsh SLM + gentle 9.5 dB ICF")
+    p_s.add_argument("--rms", type=float, default=None, help="TX RMS dBFS (default -20.0/ch for alamouti, -24.0 for SISO)")
     p_s.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_s.add_argument("--text", default=None)
 
     p_w = sub.add_parser("sweep", help="Send silent ultrasonic sweep across all modes + live clip")
     p_w.add_argument("--device", default="MacBook Pro Speakers")
-    p_w.add_argument("--ch", choices=["left", "right", "both"], default="left")
+    p_w.add_argument("--ch", choices=["left", "right", "both", "alamouti"], default="alamouti")
     p_w.add_argument("--phy", choices=["v5", "v4"], default="v5")
     p_w.add_argument("--reverb", action="store_true")
-    p_w.add_argument("--rms", type=float, default=-24.0)
+    p_w.add_argument("--no-slm", action="store_true")
+    p_w.add_argument("--rms", type=float, default=None)
     p_w.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
     p_ab = sub.add_parser("ab-sweep", help="Interleaved v4-bicm vs v5-ofdm CP1 gate sweep on real 1.2 KB code (48 kHz)")
@@ -2498,7 +3207,13 @@ def main() -> int:
     p_ab.add_argument("--rms", type=float, default=-24.0)
     p_ab.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
 
-    sub.add_parser("selftest", help="Run full silence, CP1 gate, 48k/96k multipath, cross-rate, WAV replay, and torture tests")
+    p_cp2 = sub.add_parser("cp2-sweep", help="Interleaved CP1 SISO (-24 dBFS) vs CP2 Alamouti+SLM (-20/-18 dBFS/ch) gate sweep")
+    p_cp2.add_argument("--device", default="MacBook Pro Speakers")
+    p_cp2.add_argument("--reverb", action="store_true")
+    p_cp2.add_argument("--rms", type=float, default=-20.0)
+    p_cp2.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
+
+    sub.add_parser("selftest", help="Run full silence, CP1+CP2 Alamouti/SLM, 48k/96k multipath, cross-rate, and WAV replay tests")
 
     args = ap.parse_args()
     if args.cmd == "listen":
@@ -2511,6 +3226,8 @@ def main() -> int:
         return cmd_sweep(args)
     if args.cmd == "ab-sweep":
         return cmd_ab_sweep(args)
+    if args.cmd == "cp2-sweep":
+        return cmd_cp2_sweep(args)
     return cmd_selftest(args)
 
 

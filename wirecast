@@ -395,8 +395,11 @@ def _transmit_ultra_clip(
     text = data.decode("utf-8")
     fs = int(out_dev["ultra_fs"]) if out_dev is not None else 48000
     phy = "v4" if args.ultra_v4 else "v5"
+    alamouti = (args.ultra_ch == "alamouti") and (phy == "v5")
+    rms = args.ultra_rms if args.ultra_rms is not None else (-20.0 if alamouti else -24.0)
     wav, meta = uo.encode_ultra(
-        text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=args.ultra_rms, phy=phy, reverb=args.ultra_reverb
+        text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=rms, phy=phy,
+        reverb=args.ultra_reverb, alamouti=alamouti, slm=not args.ultra_no_slm,
     )
     meta["mode_transport"] = "ultra-ota"
     meta["channel"] = args.ultra_ch
@@ -607,15 +610,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--ultra-ch",
-        choices=["left", "right", "both"],
-        default="left",
-        help="Speaker tweeter channel for --ultra (default 'left' avoids 20 kHz two-tweeter comb nulls)",
+        choices=["left", "right", "both", "alamouti"],
+        default="alamouti",
+        help="Speaker tweeter mode for --ultra (default 'alamouti': 2x1 Alamouti STBC + 8-mask SLM)",
     )
     ap.add_argument(
         "--ultra-rms",
         type=float,
-        default=-24.0,
-        help="TX RMS dBFS for --ultra (default -24.0 dBFS: silent, zero tweeter IMD)",
+        default=None,
+        help="TX RMS dBFS for --ultra (default -20.0/ch for alamouti, -24.0 for single-tweeter SISO)",
+    )
+    ap.add_argument(
+        "--ultra-no-slm",
+        action="store_true",
+        help="Disable per-symbol 8-mask Walsh SLM + gentle 9.5 dB ICF PAPR reduction",
     )
     ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired -> B-10S BT)")
     ap.add_argument("--backend", choices=["auto", "coreaudio", "sounddevice"], default="auto", help="Audio TX backend (default: auto -> native CoreAudio HAL)")
