@@ -39,9 +39,18 @@ BIN_HI = 916          # 21,468.75 Hz (safely below MacBook 22.0 kHz AA filter sk
 PILOT_STEP = 4        # 93.75 Hz pilot spacing -> 26 pilots track room multipath sharply
 N_TRAIN = 4           # 4 identical OFDM training symbols (+6 dB H_est + exact SCO ppm)
 CHIRP_DUR = 0.10      # 100 ms linear chirp 19.0-21.45 kHz
-CHIRP_GAP = 0.025     # 25 ms quiet gap so chirp room reverb clears before training
+CHIRP_GAP = 0.035     # 35 ms quiet gap so chirp room reverb clears completely before training
 WAKE_DUR = 0.15       # 150 ms ultra-soft 20.25 kHz ultrasonic wake (-28 dBFS)
 RS_NSYM = 64          # RS(255,191), t=32 unknown errs or up to 64 known erasures!
+
+
+def _phy_dims(fs: int) -> tuple[int, int, int, int]:
+    """Return (n_fft, n_cp, n_fade, cp_margin): 16.0 ms CP (~5.5 m reverb clearance), 0.8 ms WOLA."""
+    n_fft = int(round(fs / DF))
+    n_cp = (n_fft * 3) // 8          # 16.0 ms CP (768 @ 48k, 1536 @ 96k)
+    n_fade = int(round(fs * 0.0012))  # 1.2 ms raised-cosine WOLA crossfade (<-85 dB <17.5 kHz)
+    cp_margin = n_fade + int(round(fs * 0.0005))  # leaves 14.3 ms (~4.9 m) clean forward multipath guard
+    return n_fft, n_cp, n_fade, cp_margin
 
 BINS = np.arange(BIN_LO, BIN_HI, dtype=np.int32)
 PILOT_LOC = np.arange(0, len(BINS), PILOT_STEP, dtype=np.int32)
@@ -148,9 +157,7 @@ def encode_ultra(text: str, bps: int = 4, fs: int = 48000, rms_dbfs: float = -24
         raise ValueError(f"Unsupported bps={bps}; choose from (2, 4, 6, 8)")
     if fs not in (48000, 96000):
         raise ValueError(f"Unsupported fs={fs}; choose 48000 or 96000")
-    n_fft = int(round(fs / DF))
-    n_cp = n_fft // 4               # 10.67 ms clean multipath CP (512 @ 48k, 1024 @ 96k)
-    n_fade = int(round(fs * 0.0015)) # 1.5 ms WOLA raised-cosine crossfade -> kills TV-static splatter!
+    n_fft, n_cp, n_fade, _ = _phy_dims(fs)
 
     raw = text.encode("utf-8")
     comp = zlib.compress(raw, level=9)
@@ -282,11 +289,8 @@ def _sinc_resample(x: np.ndarray, t_idx: np.ndarray, half_taps: int = 20, beta: 
 
 def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
     """Lock SCO + H_est from 4 training symbols and decode QPSK control symbol."""
-    n_fft = int(round(fs / DF))
-    n_cp = n_fft // 4
-    n_fade = int(round(fs * 0.0015))
+    n_fft, n_cp, n_fade, cp_margin = _phy_dims(fs)
     sym_len = n_fft + n_cp
-    cp_margin = n_cp // 4
     n_chirp = int(round(fs * CHIRP_DUR))
     # WOLA shifts clean CP start by +n_fade samples relative to ofdm_body[0]
     ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP)) + n_fade
@@ -324,26 +328,28 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
     tr_sig = np.abs(h_est) ** 2 + 1e-18
     bin_snr_db = 10.0 * np.log10(tr_sig / (tr_noise + 1e-18))
 
+    h_cur = h_est.copy()
+    all_idx = np.arange(len(BINS), dtype=np.float64)
+
     def eq_symbol(sym_pos: int, sym_idx: int) -> tuple[np.ndarray, float]:
+        nonlocal h_cur
         s0 = work_start + sym_pos * sym_len + n_cp - cp_margin
         spec = np.fft.rfft(rx_work[s0 : s0 + n_fft])[BINS]
         spec *= np.exp(-1j * cfo_rad_per_sym * (sym_pos - (N_TRAIN - 1)))
-        eq = spec / (h_est + 1e-18)
+        eq = spec / (h_cur + 1e-18)
         p_obs = eq[PILOT_LOC]
         p_ref = _pilot_vec(sym_idx)
         p_ratio = p_obs * np.conj(p_ref)
         # Null-immune phasor ML slope + CPE estimator (NEVER uses np.unwrap across weak/nulled pilots!)
-        w_all = np.abs(h_est[PILOT_LOC]) ** 2
+        w_all = np.abs(h_cur[PILOT_LOC]) ** 2
         w_med = float(np.median(w_all)) + 1e-18
         good = w_all >= (0.10 * w_med)
         if int(np.sum(good)) < 4:
             good = np.ones(len(w_all), dtype=bool)
         w = w_all[good]
         r = p_ratio[good]
-        # Normalize each good pilot phasor weighted by |H|^2 so one noisy spike can't dominate
         r_unit = r / (np.abs(r) + 1e-18)
         x_g = PILOT_LOC[good].astype(np.float64) - (len(BINS) / 2.0)
-        # Coarse grid search over timing slope [-0.08, +0.08] rad/bin, then fine zoom
         grid_c = np.linspace(-0.08, 0.08, 81)
         scores_c = np.abs(np.sum((w * r_unit)[None, :] * np.exp(-1j * grid_c[:, None] * x_g[None, :]), axis=1))
         s_best = float(grid_c[int(np.argmax(scores_c))])
@@ -353,10 +359,26 @@ def _decode_control_and_channel(rx_bp: np.ndarray, c_idx: int, fs: int) -> dict:
         z_sum = complex(np.sum(w * r * np.exp(-1j * slope * x_g)))
         intercept = math.atan2(z_sum.imag, z_sum.real)
         amp_corr = abs(z_sum) / (float(np.sum(w)) + 1e-18)
-        x_all = np.arange(len(BINS), dtype=np.float64) - (len(BINS) / 2.0)
-        eq = eq * np.exp(-1j * (intercept + slope * x_all)) / max(amp_corr, 1e-6)
+        x_all = all_idx - (len(BINS) / 2.0)
+        rot = np.exp(-1j * (intercept + slope * x_all)) / max(amp_corr, 1e-6)
+        eq = eq * rot
         p_err = eq[PILOT_LOC][good] - p_ref[good]
         p_evm = float(np.sum(w * (np.abs(p_err) ** 2)) / (float(np.sum(w)) + 1e-18))
+
+        # Smooth 26-pilot complex residual channel tracker (tracks air/micro-motion drift at lambda=1.7cm)
+        if sym_idx >= 1 and p_evm < 0.25:
+            p_res = eq[PILOT_LOC][good] * np.conj(p_ref[good])
+            # Clamp outlier pilot jumps gently before interpolating across bins
+            mag = np.clip(np.abs(p_res), 0.75, 1.35)
+            p_res = mag * np.exp(1j * np.clip(np.angle(p_res), -0.6, 0.6))
+            g_pos = PILOT_LOC[good].astype(np.float64)
+            # Interpolate residual complex factor smoothly across all 104 bins
+            re_i = np.interp(all_idx, g_pos, p_res.real)
+            im_i = np.interp(all_idx, g_pos, p_res.imag)
+            dh = re_i + 1j * im_i
+            # Apply current-symbol smooth correction + gentle causal EMA update to h_cur
+            eq = eq / (1.0 + 0.50 * (dh - 1.0))
+            h_cur = h_cur / rot * (1.0 + 0.25 * (dh - 1.0))
         return eq[DATA_LOC], p_evm
 
     ctl_eq, ctl_pevm = eq_symbol(N_TRAIN, 0)
@@ -526,8 +548,7 @@ class UltraStreamListener:
         self.chirp_ref = _build_chirp(fs)
         self.chirp_analytic = signal.hilbert(self.chirp_ref)
         self.chirp_norm = float(np.linalg.norm(self.chirp_ref)) + 1e-12
-        self.n_fft = int(round(fs / DF))
-        self.n_cp = self.n_fft // 4
+        self.n_fft, self.n_cp, _, _ = _phy_dims(fs)
         self.sym_len = self.n_fft + self.n_cp
         self.scan_keep = int(fs * 1.2)
         self.buf = np.empty(0, dtype=np.float32)
@@ -697,10 +718,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     idx, name, fs = _pick_device_sr(args.device, is_input=False)
     if args.fs:
         fs = args.fs
-    print(f"[ultra] Silent Ultrasonic OTA v2 Sweep on [{idx}] {name} ({args.ch} tweeter) @ {fs} Hz (rms={args.rms:.1f} dBFS)...", flush=True)
+    print(f"[ultra] Silent Ultrasonic OTA v3 Sweep on [{idx}] {name} ({args.ch} tweeter) @ {fs} Hz (rms={args.rms:.1f} dBFS)...", flush=True)
     sample = (
-        "ULTRA_PING|Silent 19.0-21.5 kHz ultrasonic OFDM v2 over thin air! "
-        "Single-tweeter, 10.67ms CP, null-immune ML pilots, soft-erasure RS(255,191). " * 4
+        "ULTRA_PING|Silent 19.0-21.5 kHz ultrasonic OFDM v3 over thin air! "
+        "16ms CP (5m reverb), 26-pilot complex channel tracker, WOLA silence. " * 4
     )
     for bps in (2, 4, 6, 8):
         wav, meta = encode_ultra(sample, bps=bps, fs=fs, rms_dbfs=args.rms)
@@ -712,7 +733,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         )
         _play_ultra(wav, idx, fs, ch_mode=args.ch)
         time.sleep(1.0)
-    clip = "Silent ultrasonic OTA v2 works! Beamed 19.0-21.5 kHz through thin air straight to Mac B clipboard!"
+    clip = "Silent ultrasonic OTA v3 works! 16ms CP + 26-pilot tracking over thin air straight to Mac B clipboard!"
     wav, meta = encode_ultra(clip, bps=4, fs=fs, rms_dbfs=args.rms)
     print(f"[CLIP 16-QAM] {meta['raw_bytes']}B | air={meta['air_s']:.3f}s sha={meta['sha256']}", flush=True)
     _play_ultra(wav, idx, fs, ch_mode=args.ch)
