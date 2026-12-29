@@ -508,7 +508,7 @@ def build_probe_schedule(
     if include_v4_ref:
         ref_txt = _realistic_v4_ref_text()
         for mode_name in ("16qam-3/4", "64qam-2/3", "256qam-3/4"):
-            w_mono, m_v4 = uo.encode_ultra(ref_txt, mode_name=mode_name, fs=fs, rms_dbfs=-24.0)
+            w_mono, m_v4 = uo.encode_ultra(ref_txt, mode_name=mode_name, fs=fs, rms_dbfs=-24.0, phy="v4")
             pre = np.zeros(int(round(fs * 0.20)), dtype=np.float32)
             full_m = np.concatenate([pre, w_mono])
             stereo = np.column_stack([full_m, np.zeros_like(full_m)]).astype(np.float32)
@@ -535,7 +535,7 @@ class MacASafetyMonitor:
         self.fs = 48000
         self.ambient_dbfs: float | None = None
         self._lock = threading.Lock()
-        self._window_peak_dbfs: float = -120.0
+        self._window_peak_dbfs: float = -200.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -545,7 +545,7 @@ class MacASafetyMonitor:
     @staticmethod
     def _audible_dbfs(x: np.ndarray, fs: int) -> float:
         if len(x) < 256:
-            return -120.0
+            return -200.0
         win = np.hanning(len(x))
         spec = np.fft.rfft(x.astype(np.float64) * win)
         w_pow = float(np.mean(win ** 2))
@@ -574,7 +574,13 @@ class MacASafetyMonitor:
                             return
                         d, _ = st.read(chunk_n)
                         base_vals.append(self._audible_dbfs(d[:, 0], self.fs))
-                    self.ambient_dbfs = float(np.median(base_vals))
+                    med = float(np.median(base_vals))
+                    if med < -140.0:
+                        self._error = f"mic returned digital silence ({med:.1f} dBFS; check macOS Mic TCC permission)"
+                        self.ambient_dbfs = None
+                        self._ready.set()
+                        return
+                    self.ambient_dbfs = med
                     self._ready.set()
                     while not self._stop.is_set():
                         d, _ = st.read(chunk_n)
@@ -593,7 +599,7 @@ class MacASafetyMonitor:
 
     def reset_window(self) -> None:
         with self._lock:
-            self._window_peak_dbfs = -120.0
+            self._window_peak_dbfs = -200.0
 
     def check_burst_jump_db(self) -> tuple[float, bool]:
         """Return (jump_db_above_ambient, tripped) for the just-finished TX burst."""
@@ -601,8 +607,10 @@ class MacASafetyMonitor:
             return 0.0, False
         with self._lock:
             pk = self._window_peak_dbfs
+        if pk < -140.0:
+            return 0.0, False
         jump = pk - self.ambient_dbfs
-        return round(jump, 1), bool(jump > self.abort_delta_db)
+        return round(jump, 1), bool(jump > self.abort_delta_db and pk > -45.0)
 
     def stop(self) -> None:
         self._stop.set()

@@ -345,7 +345,8 @@ def _resolve_ultra_output_device(device_query: str | None) -> dict:
 
     def _pack(idx: int, d: dict) -> dict:
         sr_raw = int(round(float(d.get("default_samplerate", 48000) or 48000)))
-        fs = 96000 if sr_raw >= 88200 else 48000
+        # Default 48 kHz native (96 kHz audit confirmed MacBook DSP brickwalls >22 kHz)
+        fs = 48000
         return {
             "index": idx,
             "name": str(d.get("name", "Unknown")),
@@ -393,7 +394,10 @@ def _transmit_ultra_clip(
     data = _validate_utf8_clip(raw_bytes, args.max_clip_kb)
     text = data.decode("utf-8")
     fs = int(out_dev["ultra_fs"]) if out_dev is not None else 48000
-    wav, meta = uo.encode_ultra(text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=args.ultra_rms)
+    phy = "v4" if args.ultra_v4 else "v5"
+    wav, meta = uo.encode_ultra(
+        text, mode_name=args.ultra_mode, fs=fs, rms_dbfs=args.ultra_rms, phy=phy, reverb=args.ultra_reverb
+    )
     meta["mode_transport"] = "ultra-ota"
     meta["channel"] = args.ultra_ch
     meta["sample_rate"] = fs
@@ -406,8 +410,8 @@ def _transmit_ultra_clip(
         else:
             print(
                 f"[wirecast] DRY-RUN <clipboard> | {meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B ({meta['codec']}) | "
-                f"ULTRA {meta['mode']} [{meta['band_khz']}kHz {args.ultra_ch}] | air={meta['air_s']:.3f}s | "
-                f"wire={meta['wire_kbps']:.2f} kbps | eff={meta['eff_kbps']:.1f} kbps | sha256={meta['sha256']}"
+                f"ULTRA {meta['phy']} {meta['mode']} [{meta['band_khz']}kHz {args.ultra_ch}] | air={meta['air_s']:.3f}s | "
+                f"net={meta['net_wire_kbps']:.2f} kbps | eff={meta['eff_kbps']:.1f} kbps | sha256={meta['sha256']}"
             )
         return meta
 
@@ -415,12 +419,13 @@ def _transmit_ultra_clip(
     if not args.json:
         print(
             f"[wirecast] TX(ultra-silent) <clipboard> ({meta['raw_bytes']:,}B -> {meta['body_bytes']:,}B {meta['codec']}) "
-            f"via [{out_dev['index']}] {out_dev['name']} ({fs}Hz {args.ultra_ch}) | {meta['mode']} [{meta['band_khz']}kHz] | "
-            f"air={meta['air_s']:.3f}s ({meta['wire_kbps']:.2f} kbps wire / {meta['eff_kbps']:.1f} kbps eff) | "
+            f"via [{out_dev['index']}] {out_dev['name']} ({fs}Hz {args.ultra_ch}) | {meta['phy']} {meta['mode']} [{meta['band_khz']}kHz] | "
+            f"air={meta['air_s']:.3f}s ({meta['net_wire_kbps']:.2f} kbps net / {meta['eff_kbps']:.1f} kbps eff) | "
             f"sha256={meta['sha256']}",
             flush=True,
         )
-    uo.play_ultra(wav, out_dev["index"], fs, ch_mode=args.ultra_ch)
+    with uo.CoreAudioSampleRateGuard(out_dev["name"], target_fs=fs, is_input=False):
+        uo.play_ultra(wav, out_dev["index"], fs, ch_mode=args.ultra_ch)
     if args.json:
         print(json.dumps(meta, indent=2))
     return meta
@@ -582,13 +587,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--ultra",
         action="store_true",
-        help="Silent 19.03-21.47 kHz Soft-BICM ultrasonic OTA mode (Mac speaker -> Mac B built-in mic; zero cables/BT)",
+        help="Silent 18.21-21.49 kHz v5-ofdm ultrasonic OTA mode (Mac speaker -> Mac B built-in mic; zero cables/BT)",
     )
     ap.add_argument(
         "--ultra-mode",
-        choices=["qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-3/4"],
+        choices=["qpsk-1/2", "16qam-1/2", "16qam-3/4", "64qam-2/3", "64qam-3/4", "256qam-2/3", "256qam-3/4"],
         default="16qam-3/4",
-        help="Ultrasonic Soft-BICM modulation/rate (default '16qam-3/4': ~19 kbps eff with +6 dB margin)",
+        help="Ultrasonic Soft-BICM modulation/rate (default '16qam-3/4')",
+    )
+    ap.add_argument(
+        "--ultra-v4",
+        action="store_true",
+        help="Use legacy v4-bicm (19.03-21.47 kHz, N_fft=2048) instead of v5-ofdm",
+    )
+    ap.add_argument(
+        "--ultra-reverb",
+        action="store_true",
+        help="Use 15.5 ms CP for large echoey rooms (default 9.5 ms desk CP)",
     )
     ap.add_argument(
         "--ultra-ch",
