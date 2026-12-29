@@ -17,9 +17,9 @@
 | Pilot indices (in `0..279`) | `4, 12, 20, ..., 276` (`35` bins) | Same | `PILOT_STEP = 8` (`93.75 Hz` = `10.67 ms` span) |
 | Data indices (in `0..279`) | Remaining `245` bins | Same | `DATA_LOC_V5` |
 | Cyclic-suffix WOLA `n_fade` | `56` samples (`1.167 ms`) | `112` samples (`1.167 ms`) | Applied to `[0..n_fade)` of CP and post-`td` suffix |
-| Desk CP `n_cp` (`cp_mode=0`) | `512` samples (`10.667 ms`) | `1024` samples (`10.667 ms`) | Exact **`9.50 ms`** untouched clean CP |
-| Reverb CP `n_cp` (`cp_mode=1`) | `800` samples (`16.667 ms`) | `1600` samples (`16.667 ms`) | Exact **`15.50 ms`** untouched clean CP |
-| Symbol step `sym_len` | `N_fft + n_cp` (`4608` / `4896`) | `9216` / `9792` | `96.00 ms` desk / `102.00 ms` reverb |
+| Desk CP `n_cp` (`cp_mode=0`) | `632` samples (`13.167 ms`) | `1264` samples (`13.167 ms`) | Exact **`12.00 ms`** (`576` samp) untouched clean CP |
+| Reverb CP `n_cp` (`cp_mode=1`) | `800` samples (`16.667 ms`) | `1600` samples (`16.667 ms`) | Exact **`15.50 ms`** (`744` samp) untouched clean CP |
+| Symbol step `sym_len` | `N_fft + n_cp` (`4728` / `4896`) | `9456` / `9792` | `98.50 ms` desk / `102.00 ms` reverb |
 | Spatial / SLM / FEC flags | `(0, 0, 0)` SISO only | `(0, 0, 0)` | Single-tweeter default (`left`), `-24.0 dBFS` RMS |
 
 ### Cyclic-Suffix WOLA OFDM Symbol Synthesis
@@ -60,7 +60,7 @@ Apply linear-phase Kaiser FIR high-pass filter (`scipy.signal.firwin(169, 17850.
 | --- | --- | --- | --- |
 | `0` | `7..0` | `magic` | `0x56` (`'V'`) |
 | `1` | `3..0` | `mode_id` | `0..6` (see Mode Table) |
-| `1` | `4` | `cp_mode` | `0` = desk `9.50 ms`, `1` = reverb `15.50 ms` |
+| `1` | `4` | `cp_mode` | `0` = desk `12.00 ms`, `1` = reverb `15.50 ms` |
 | `1` | `6..5` | `spatial_mode` | **`0`** (frozen SISO; non-zero rejected) |
 | `1` | `7` | reserved | `0` |
 | `2` | `3..0` | `slm_idx` | **`0`** (frozen no-SLM; non-zero rejected) |
@@ -144,7 +144,7 @@ Additional wire modes supported by RX/TX: `16qam-1/2` (`id=1`, `bps=4`, `(1,1)`)
 1. **Chirp Lock:** Zero-phase bandpass `17.5–22.4 kHz` matched filter against analytic chirp (`snr >= 25`, normalized correlation `nc >= 0.25`).
 2. **Causal Demod HPF:** 6th-order `14 kHz` Butterworth applied causally (`sosfilt`, `0.00 ms` pre-ringing).
 3. **Pre-FFT SRO Resampling:** Estimate coarse clock skew `delta` from the 3 training symbols and resample with 40-tap Kaiser (`beta=8`) sinc interpolator before OFDM FFT.
-4. **CIR First-Arrival Alignment & DPSS Denoising:** Align FFT start `+0.50 ms` ahead of first arrival (`>= 25%` peak tap up to `3.5 ms` earlier), estimate unbiased `(H_est, sigma_k^2)` across the 3 distinct training symbols (`ddof=1` complex), and project `H_est` onto causal DPSS delay subspace `[-1.2 .. +10.0] ms`.
+4. **CIR First-Arrival Alignment & DPSS Denoising:** Align FFT start `+0.50 ms` ahead of first arrival (`>= 25%` peak tap up to `3.5 ms` earlier), estimate unbiased `(H_est, sigma_k^2)` across the 3 distinct training symbols (`ddof=1` complex), and project `H_est` onto causal DPSS delay subspace `[-1.2 .. +12.5] ms` (`+16.0 ms` in reverb mode).
 5. **Tracking:** Coupled 2-state Kalman filter on `[phi_0, omega_sym]` with `Delta_phi_k = phi_0 * (k / k_eff)` + confidence-gated 280-bin DD refinement + slow DPSS-projected DD-CE (`alpha = 0.08`).
 6. **Soft Decoding & Dedupe:** Per-bin SNR-weighted max-log-MAP LLRs (SNR cap `2000` / `33 dB`, clip `±40.0`) -> descramble -> deinterleave -> soft-combine tail repeat slots -> depuncture -> `K=7` Soft Viterbi -> shortened `RS(k+16, k)` -> `U5` header & CRC-32 check -> decompress -> strict UTF-8 -> `10.0 s` `sha256` RAM dedupe (handles `--repeat N` and `--fallback` seamlessly).
 

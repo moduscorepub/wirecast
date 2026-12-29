@@ -4,7 +4,7 @@
 Zero cables, zero Bluetooth, zero network sockets, zero disk writes (RAM-only UTF-8 pbcopy).
 Physical layer (frozen CP1 SISO baseline — canonical 48 kHz, sample-rate invariant at 96 kHz):
   - Silent 18.21-21.49 kHz ultrasonic band (280 bins, 1554..1833 @ df=11.71875 Hz, N_fft=4096 @ 48k)
-  - 9.50 ms clean CP (15.50 ms with --reverb) + 1.17 ms cyclic-suffix WOLA (td 100% unwindowed)
+  - 12.00 ms clean CP (15.50 ms with --reverb) + 1.17 ms cyclic-suffix WOLA (td 100% unwindowed)
   - Linear-phase 169-tap Kaiser FIR TX HPF (fc=17.85 kHz, <-87 dB <17.5 kHz)
   - Causal 6th-order 14 kHz Butterworth RX HPF (0.00 ms pre-ringing) + CIR first-arrival FFT alignment
   - Single-tweeter TX (left channel default, -24.0 dBFS RMS) -> zero two-tweeter comb nulls & silent
@@ -75,10 +75,10 @@ N_DATA = len(DATA_LOC)
 
 # v5-ofdm CP1 hardware-grounded grid (48 kHz native, N_fft=4096 @ 48k / 8192 @ 96k):
 #   - 18.21-21.49 kHz = 280 bins @ DF=11.71875 Hz (3.281 kHz BW, <-83 dB <17.5 kHz)
-#   - Cyclic-suffix TX WOLA (1.17 ms suffix after td -> td 100% unwindowed!) + 9.50 ms clean CP
+#   - Cyclic-suffix TX WOLA (1.17 ms suffix after td -> td 100% unwindowed!) + 12.00 ms clean CP
 #   - Causal RX 6th-order 14 kHz HPF (0.00 ms pre-ringing) + CIR first-arrival FFT alignment
 #   - 3 randomized training symbols (unbiased Bussgang H_est & SINR, ddof=1 complex / 2 real)
-#   - PILOT_STEP=8 (35 pilots @ 93.75 Hz = 10.67 ms unaliased) + 245 data bins + <=10 ms delay-domain CE
+#   - PILOT_STEP=8 (35 pilots @ 93.75 Hz = 10.67 ms unaliased) + 245 data bins + <=12.5 ms delay-domain CE
 #   - Shortened RS(k+16, k) + 15 ms chirp gap + 2-state Kalman (phi_0, delta_resid) + slow DD-CE (alpha=0.08)
 DF_V5 = 11.71875      # 48000 / 4096 = 96000 / 8192 (T_u = 85.333 ms)
 BIN_LO_V5 = 1554      # 18,210.9375 Hz (flat tweeter/mic zone, silent to ears)
@@ -198,12 +198,13 @@ def _phy_dims_v5(fs: int, cp_mode: int = 0) -> tuple[int, int, int, int]:
     """Return v5 (n_fft, n_cp, n_fade, cp_margin):
       N_fft = 4096 @ 48 kHz (8192 @ 96 kHz), T_u = 85.33 ms, DF = 11.71875 Hz.
       Cyclic-suffix WOLA puts n_fade (1.17 ms) AFTER td, leaving td 100% unwindowed!
-      cp_mode=0 (desk default): n_cp = 512 @ 48k (10.67 ms) -> exact 9.50 ms untouched clean CP!
-      cp_mode=1 (--reverb):     n_cp = 800 @ 48k (16.67 ms) -> exact 15.50 ms untouched clean CP!
+      cp_mode=0 (desk default): n_cp = 632 @ 48k (13.17 ms) -> exact 12.00 ms (576 samp) untouched clean CP!
+      cp_mode=1 (--reverb):     n_cp = 800 @ 48k (16.67 ms) -> exact 15.50 ms (744 samp) untouched clean CP!
     """
     n_fft = int(round(fs / DF_V5))
-    n_cp = int(round(fs * (0.016666667 if cp_mode else 0.010666667)))  # 512 / 800 @ 48k; 1024 / 1600 @ 96k
-    n_fade = int(round(fs * 0.001166667))  # 56 @ 48k, 112 @ 96k (exact 1.17 ms cyclic-suffix WOLA)
+    scale = fs // 48000
+    n_fade = 56 * scale                         # 56 @ 48k, 112 @ 96k (exact 1.167 ms cyclic-suffix WOLA)
+    n_cp = (800 if cp_mode else 632) * scale    # 632/800 @ 48k; 1264/1600 @ 96k (12.00 / 15.50 ms clean CP)
     cp_margin = 0
     return n_fft, n_cp, n_fade, cp_margin
 
@@ -1505,14 +1506,14 @@ class CoreAudioSampleRateGuard:
 def _decode_control_and_channel_v5(rx_hpf: np.ndarray, c_idx: int, fs: int, cp_mode: int = 0) -> dict:
     """CP1 v5-ofdm lock (takes causal-HPF rx_hpf with 0.00 ms pre-ringing!):
       1. Pre-FFT Kaiser-sinc SRO resampling from 3 randomized training symbols (power-weighted centroid)
-      2. First-arrival CIR FFT window alignment (maximizes clean 9.50 ms multipath guard)
-      3. Unbiased Bussgang H_est & SINR (ddof=1 complex / 2 real DOF) + <=10 ms delay-domain CE window
+      2. First-arrival CIR FFT window alignment (maximizes clean 12.00 ms multipath guard)
+      3. Unbiased Bussgang H_est & SINR (ddof=1 complex / 2 real DOF) + <=12.5 ms delay-domain CE window
       4. Coupled 2-state Kalman (phi_0, delta_resid) + slow confidence-gated DD-CE (alpha=0.08)
     """
     n_fft, n_cp, n_fade, _ = _phy_dims_v5(fs, cp_mode=cp_mode)
     sym_len = n_fft + n_cp
     clean_cp_ms = 1000.0 * (n_cp - n_fade) / float(fs)
-    ce_win_ms = min(10.0, clean_cp_ms + 0.5) if cp_mode == 0 else (clean_cp_ms + 0.5)
+    ce_win_ms = clean_cp_ms + 0.5
     n_chirp = int(round(fs * CHIRP_DUR))
     # Nominal OFDM body start (start of sym 0's CP in cyclic-suffix WOLA layout)
     ofdm_start = c_idx + n_chirp + int(round(fs * CHIRP_GAP_V5))
@@ -3039,7 +3040,7 @@ def main() -> int:
     p_s.add_argument("--repeat", type=int, default=1, help="Transmit burst N times with 0.35s gap (RX sha256 dedupes)")
     p_s.add_argument("--fallback", action="store_true", help="Follow primary burst with a robust (qpsk-1/2) backup burst")
     p_s.add_argument("--phy", choices=["v5", "v4"], default="v5")
-    p_s.add_argument("--reverb", action="store_true", help="Use 15.5 ms CP for large echoey rooms (default 9.5 ms desk CP)")
+    p_s.add_argument("--reverb", action="store_true", help="Use 15.5 ms CP for large echoey rooms (default 12.0 ms desk CP)")
     p_s.add_argument("--rms", type=float, default=None, help="TX RMS dBFS (default -24.0 dBFS)")
     p_s.add_argument("--fs", type=int, choices=[48000, 96000], default=None)
     p_s.add_argument("--text", default=None)

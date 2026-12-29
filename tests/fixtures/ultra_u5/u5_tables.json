@@ -7,10 +7,10 @@
     96000
   ],
   "n_fft_48k": 4096,
-  "n_cp_desk_48k": 512,
+  "n_cp_desk_48k": 632,
   "n_cp_reverb_48k": 800,
   "n_fade_48k": 56,
-  "clean_cp_desk_ms": 9.5,
+  "clean_cp_desk_ms": 12.0,
   "clean_cp_reverb_ms": 15.5,
   "df_hz": 11.71875,
   "bin_lo": 1554,
