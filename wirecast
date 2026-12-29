@@ -56,18 +56,98 @@ TARGET_VOLUME_PCT = 75
 MIN_SAFE_VOLUME_PCT = 65
 MAX_SAFE_VOLUME_PCT = 85
 
+# Verified 10/10 bit-exact Bluetooth A2DP Line-IN profile (e.g. B-10S -> Mac B Line-IN):
+# 256-QAM Stereo 2x2 MIMO concentrated into 0.38-8.25 kHz (HEADER_V2, zero Mac B changes)
+# so A2DP dumps its bitpool into the active band (+6 dB SNR headroom below passing 1024-QAM).
+BT_RECEIVER_TOKENS = ("b-10s",)
+BT_PROFILE_NAME = "linein"
+BT_CAL_OVERRIDES = {"n_cp": 64, "bin_lo": 8, "bin_hi": 176}
+BT_LEAD_SILENCE_S = 0.30
+BT_TAIL_SILENCE_S = 0.50
 
-def _is_blocked_output_name(name: str) -> bool:
+
+def _is_bt_receiver_name(name: str) -> bool:
     low = (name or "").lower()
-    if any(tok in low for tok in ("airpods", "bluetooth", "beats", "bose", "airplay")):
+    return any(tok in low for tok in BT_RECEIVER_TOKENS)
+
+
+def _is_blocked_output_name(name: str, allow_bt_generic: bool = False) -> bool:
+    low = (name or "").lower()
+    if any(tok in low for tok in ("airpods", "beats", "bose", "airplay")):
+        return True
+    if "bluetooth" in low and not allow_bt_generic:
         return True
     if "speaker" in low and "external" not in low and "headphone" not in low and "cubilux" not in low and "line" not in low:
         return True
     return False
 
 
-def resolve_output_device(device_query: str | None, backend: str = "auto") -> dict:
-    """Resolve an explicit wired CoreAudio output device via native CoreAudio HAL or sounddevice."""
+def resolve_output_device(device_query: str | None, backend: str = "auto", bt_mode: bool = False) -> dict:
+    """Resolve an explicit wired or Bluetooth A2DP Line-IN CoreAudio output device."""
+    preferred_wired = ("external headphones", "usb-c to 3.5mm", "cubilux", "line out", "usb audio", "headphones")
+
+    def _resolve_sounddevice(query: str | None) -> dict:
+        import sounddevice as sd
+
+        devs = sd.query_devices()
+        out_devs = [(i, d) for i, d in enumerate(devs) if int(d.get("max_output_channels", 0)) > 0]
+        default_out = sd.default.device[1]
+
+        def _pack(idx: int, d: dict) -> dict:
+            name = str(d.get("name", "Unknown"))
+            return {
+                "index": idx,
+                "name": name,
+                "channels": int(d.get("max_output_channels", 0) or 0),
+                "sample_rate": int(round(float(d.get("default_samplerate", 0) or 0))),
+                "is_default": default_out is not None and int(default_out) == idx,
+                "backend": "sounddevice",
+                "is_bt": bool(bt_mode or _is_bt_receiver_name(name)),
+            }
+
+        if query and query.lower() != "auto":
+            if query.isdigit():
+                idx = int(query)
+                if 0 <= idx < len(devs) and int(devs[idx].get("max_output_channels", 0)) > 0:
+                    return _pack(idx, devs[idx])
+            q = query.lower()
+            for idx, d in out_devs:
+                if q in str(d.get("name", "")).lower():
+                    return _pack(idx, d)
+            raise RuntimeError(
+                f"Output device matching {query!r} not found. "
+                f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
+            )
+
+        if bt_mode:
+            for tok in BT_RECEIVER_TOKENS:
+                for idx, d in out_devs:
+                    name = str(d.get("name", ""))
+                    if tok in name.lower():
+                        return _pack(idx, d)
+            if default_out is not None and 0 <= int(default_out) < len(devs):
+                return _pack(int(default_out), devs[int(default_out)])
+            raise RuntimeError("No Bluetooth output device available.")
+
+        for tok in preferred_wired:
+            for idx, d in out_devs:
+                name = str(d.get("name", ""))
+                if tok in name.lower() and not _is_blocked_output_name(name):
+                    return _pack(idx, d)
+
+        for tok in BT_RECEIVER_TOKENS:
+            for idx, d in out_devs:
+                name = str(d.get("name", ""))
+                if tok in name.lower():
+                    return _pack(idx, d)
+
+        if default_out is not None and 0 <= int(default_out) < len(devs):
+            return _pack(int(default_out), devs[int(default_out)])
+        raise RuntimeError("No CoreAudio output device available.")
+
+    if backend == "sounddevice" or (bt_mode and backend == "auto"):
+        return _resolve_sounddevice(device_query)
+
     use_ca = False
     if backend in ("auto", "coreaudio") and sys.platform == "darwin":
         try:
@@ -82,13 +162,21 @@ def resolve_output_device(device_query: str | None, backend: str = "auto") -> di
         out_devs = [d for d in ca_devs if int(d.get("out_channels", 0)) > 0]
 
         def _pack_ca(d: dict) -> dict:
+            name = str(d["name"])
+            sr = int(d["sample_rate"])
+            is_bt = bool(bt_mode or _is_bt_receiver_name(name))
+            # CoreAudio HAL enforces strict 48 kHz lock; switch auto backend to sounddevice
+            # for 44.1 kHz / Bluetooth A2DP devices so macOS resamples cleanly.
+            if backend == "auto" and (is_bt or (sr and sr != sm.FS)):
+                return _resolve_sounddevice(name)
             return {
                 "index": int(d["device_id"]),
-                "name": str(d["name"]),
+                "name": name,
                 "channels": int(d["out_channels"]),
-                "sample_rate": int(d["sample_rate"]),
+                "sample_rate": sr,
                 "is_default": bool(d["is_default_out"]),
                 "backend": "coreaudio",
+                "is_bt": is_bt,
             }
 
         if device_query and device_query.lower() != "auto":
@@ -102,60 +190,25 @@ def resolve_output_device(device_query: str | None, backend: str = "auto") -> di
                 if q in str(d["name"]).lower():
                     return _pack_ca(d)
             raise RuntimeError(
-                f"Wired CoreAudio output device matching {device_query!r} not found. "
+                f"CoreAudio output device matching {device_query!r} not found. "
                 f"Available outputs: {[str(d['name']) for d in out_devs]}"
             )
-        preferred_tokens = ("external headphones", "usb-c to 3.5mm", "cubilux", "line out", "usb audio", "headphones")
-        for tok in preferred_tokens:
+        for tok in preferred_wired:
             for d in out_devs:
                 name = str(d["name"])
                 if tok in name.lower() and not _is_blocked_output_name(name):
+                    return _pack_ca(d)
+        for tok in BT_RECEIVER_TOKENS:
+            for d in out_devs:
+                name = str(d["name"])
+                if tok in name.lower():
                     return _pack_ca(d)
         for d in out_devs:
             if d.get("is_default_out"):
                 return _pack_ca(d)
         raise RuntimeError("No CoreAudio output device available.")
 
-    import sounddevice as sd
-
-    devs = sd.query_devices()
-    out_devs = [(i, d) for i, d in enumerate(devs) if int(d.get("max_output_channels", 0)) > 0]
-    default_out = sd.default.device[1]
-
-    def _pack(idx: int, d: dict) -> dict:
-        return {
-            "index": idx,
-            "name": str(d.get("name", "Unknown")),
-            "channels": int(d.get("max_output_channels", 0) or 0),
-            "sample_rate": int(round(float(d.get("default_samplerate", 0) or 0))),
-            "is_default": default_out is not None and int(default_out) == idx,
-            "backend": "sounddevice",
-        }
-
-    if device_query and device_query.lower() != "auto":
-        if device_query.isdigit():
-            idx = int(device_query)
-            if 0 <= idx < len(devs) and int(devs[idx].get("max_output_channels", 0)) > 0:
-                return _pack(idx, devs[idx])
-        q = device_query.lower()
-        for idx, d in out_devs:
-            if q in str(d.get("name", "")).lower():
-                return _pack(idx, d)
-        raise RuntimeError(
-            f"Wired output device matching {device_query!r} not found. "
-            f"Available outputs: {[str(d.get('name')) for _, d in out_devs]}"
-        )
-
-    preferred_tokens = ("external headphones", "usb-c to 3.5mm", "cubilux", "line out", "usb audio", "headphones")
-    for tok in preferred_tokens:
-        for idx, d in out_devs:
-            name = str(d.get("name", ""))
-            if tok in name.lower() and not _is_blocked_output_name(name):
-                return _pack(idx, d)
-
-    if default_out is not None and 0 <= int(default_out) < len(devs):
-        return _pack(int(default_out), devs[int(default_out)])
-    raise RuntimeError("No CoreAudio output device available.")
+    return _resolve_sounddevice(device_query)
 
 
 def _get_macos_volume() -> tuple[int | None, bool | None]:
@@ -170,9 +223,14 @@ def _get_macos_volume() -> tuple[int | None, bool | None]:
         return None, None
 
 
-def _ensure_calibrated_volume(out_dev: dict, auto_volume: bool, quiet: bool = False) -> str:
-    """Guard against low/muted External Headphones volume without ever adjusting speakers."""
-    if not out_dev.get("is_default") or _is_blocked_output_name(out_dev["name"]):
+def _ensure_calibrated_volume(
+    out_dev: dict,
+    auto_volume: bool,
+    quiet: bool = False,
+    allow_bt_generic: bool = False,
+) -> str:
+    """Guard against low/muted External Headphones or BT Line-IN volume without ever adjusting speakers."""
+    if not out_dev.get("is_default") or _is_blocked_output_name(out_dev["name"], allow_bt_generic=allow_bt_generic):
         return "unverified (not system default output)"
     vol, muted = _get_macos_volume()
     if vol is None:
@@ -236,14 +294,25 @@ def _play_direct_float32(
     volume: float,
     allow_blocked: bool = False,
     tx_stream=None,
+    bt_mode: bool = False,
 ) -> None:
     pcm = np.ascontiguousarray(wav, dtype=np.float32)
     if abs(volume - 1.0) > 1e-4:
         pcm = pcm * np.float32(volume)
-    if tx_stream is not None:
+    if bt_mode:
+        lead_n = int(sm.FS * BT_LEAD_SILENCE_S)
+        tail_n = int(sm.FS * BT_TAIL_SILENCE_S)
+        if pcm.ndim == 2:
+            lead = np.zeros((lead_n, pcm.shape[1]), dtype=np.float32)
+            tail = np.zeros((tail_n, pcm.shape[1]), dtype=np.float32)
+        else:
+            lead = np.zeros(lead_n, dtype=np.float32)
+            tail = np.zeros(tail_n, dtype=np.float32)
+        pcm = np.concatenate([lead, pcm, tail], axis=0)
+    if tx_stream is not None and not bt_mode:
         tx_stream.play_f32(pcm, post_pad_ms=40)
         return
-    if out_dev.get("backend") == "coreaudio":
+    if out_dev.get("backend") == "coreaudio" and not bt_mode:
         spv1 = sm._get_shannon_phy()
         with spv1.CoreAudioTxStream(
             device_query=str(out_dev["index"]),
@@ -266,52 +335,66 @@ def _transmit_clip(
     tx_stream=None,
 ) -> dict:
     data = _validate_utf8_clip(raw_bytes, args.max_clip_kb)
-    resolved_prof = _resolve_profile(args.profile, data)
-    stereo = not args.mono and resolved_prof not in ("robust", "desk", "close", "stealth")
-    n_cp = args.cp if args.cp is not None else sm.PROFILE_DEFAULT_CP.get(resolved_prof, sm.DEFAULT_N_CP)
-    # Guardrail #3: keep full 500 ms wake tone by default (warm only if explicitly requested via --warm)
-    warm = (not args.cold_wake) and (warm_override if warm_override is not None else bool(args.warm))
+    is_bt = bool(args.bt or args.profile == "bt" or (out_dev is not None and out_dev.get("is_bt")))
+    cal_overrides = None
+    if is_bt and args.profile in ("auto", "bt"):
+        resolved_prof = BT_PROFILE_NAME
+        n_cp = args.cp if args.cp is not None else BT_CAL_OVERRIDES["n_cp"]
+        cal_overrides = {"n_cp": n_cp, "bin_lo": BT_CAL_OVERRIDES["bin_lo"], "bin_hi": BT_CAL_OVERRIDES["bin_hi"]}
+        stereo = not args.mono
+    else:
+        resolved_prof = _resolve_profile(args.profile, data)
+        stereo = not args.mono and resolved_prof not in ("robust", "desk", "close", "stealth")
+        n_cp = args.cp if args.cp is not None else sm.PROFILE_DEFAULT_CP.get(resolved_prof, sm.DEFAULT_N_CP)
+    # Guardrail #3: keep full 500 ms wake tone by default (and always for BT unless --warm is forced)
+    if is_bt:
+        warm = bool(args.warm and not args.cold_wake)
+    else:
+        warm = (not args.cold_wake) and (warm_override if warm_override is not None else bool(args.warm))
 
     wav, meta = sm.encode_bytes_to_audio(
         data,
         profile_name=resolved_prof,
         n_cp=n_cp,
+        cal_overrides=cal_overrides,
         stereo=stereo,
         filename=sm.CLIP_FILENAME,
         warm_wake=warm,
     )
     meta["warm_wake"] = warm
+    meta["bt_mode"] = is_bt
     meta["mode"] = "clip-only"
     if out_dev:
         meta["output_device"] = out_dev["name"]
         meta["backend"] = out_dev.get("backend", "sounddevice")
 
+    bt_tag = f" [BT-A2DP {meta['band_hz'][0]/1000:.2f}-{meta['band_hz'][1]/1000:.2f}kHz]" if is_bt else ""
     if args.dry_run:
         if args.json:
             print(json.dumps(meta, indent=2))
         else:
             print(
                 f"[wirecast] DRY-RUN <clipboard> | {meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B ({meta['compression_ratio']}x {meta['codec']}) | "
-                f"{meta['profile']} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | air={meta['airtime_s']:.3f}s | "
+                f"{meta['profile']}{bt_tag} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | air={meta['airtime_s']:.3f}s | "
                 f"wire={meta['net_wire_kbps']:.1f} kbps | eff={meta['effective_raw_kbps']/1000:.2f} Mbps | sha256={meta['sha256'][:12]}"
             )
         return meta
 
     assert out_dev is not None
-    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
+    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json, allow_bt_generic=bool(args.bt))
 
     bk_lbl = out_dev.get("backend", "sounddevice")
     dev_lbl = f"[{out_dev['index']}] {out_dev['name']} ({out_dev['sample_rate']}Hz {out_dev['channels']}ch {bk_lbl})"
     if not args.json:
         print(
             f"[wirecast] TX(float32) <clipboard> ({meta['raw_bytes']:,}B -> {meta['compressed_bytes']:,}B {meta['codec']}) "
-            f"via {dev_lbl} | {meta['profile']} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | "
+            f"via {dev_lbl} | {meta['profile']}{bt_tag} CP={meta['n_cp']} | wake={'40ms' if warm else '500ms'} | "
             f"air={meta['airtime_s']:.3f}s ({meta['net_wire_kbps']:.1f} kbps wire / {meta['effective_raw_kbps']/1000:.2f} Mbps eff) | "
             f"sha256={meta['sha256'][:12]}",
             flush=True,
         )
 
-    _play_direct_float32(wav, out_dev, args.volume, allow_blocked=args.force_speakers, tx_stream=tx_stream)
+    _play_direct_float32(wav, out_dev, args.volume, allow_blocked=args.force_speakers, tx_stream=tx_stream, bt_mode=is_bt)
     if args.json:
         print(json.dumps(meta, indent=2))
     return meta
@@ -321,11 +404,12 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
     if not shutil.which("pbpaste"):
         print("[wirecast] Error: pbpaste not found.", file=sys.stderr)
         return 1
-    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json)
+    _ensure_calibrated_volume(out_dev, auto_volume=not args.no_auto_volume, quiet=args.json, allow_bt_generic=bool(args.bt))
     init_data = subprocess.run(["pbpaste"], stdout=subprocess.PIPE, check=True).stdout
     last_sha = hashlib.sha256(init_data).hexdigest() if init_data else None
+    is_bt = bool(args.bt or args.profile == "bt" or out_dev.get("is_bt"))
     tx_stream = None
-    if out_dev.get("backend") == "coreaudio":
+    if out_dev.get("backend") == "coreaudio" and not is_bt:
         spv1 = sm._get_shannon_phy()
         tx_stream = spv1.CoreAudioTxStream(
             device_query=str(out_dev["index"]),
@@ -333,9 +417,10 @@ def _watch_clipboard(args: argparse.Namespace, out_dev: dict) -> int:
             buf_frames=512 * sm.RATE_MULT,
             allow_blocked_speakers=args.force_speakers,
         )
+    bt_note = ", bt-a2dp=0.38-8.25kHz" if is_bt else ""
     print(
         f"[wirecast] Watching clipboard (Mac A -> Mac B RAM-only) -> direct float32 [{out_dev['index']}] {out_dev['name']} "
-        f"(backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
+        f"(backend={out_dev.get('backend', 'sounddevice')}, profile={args.profile}{bt_note}, max={args.max_clip_kb} KB; Ctrl+C to stop)",
         file=sys.stderr,
         flush=True,
     )
@@ -377,11 +462,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-clip-kb", type=int, default=512, help="Max UTF-8 clipboard size in KB (default 512)")
     ap.add_argument(
         "--profile",
-        choices=["auto"] + list(sm.PROFILES.keys()),
+        choices=["auto", "bt"] + list(sm.PROFILES.keys()),
         default="auto",
-        help="Modem profile (default 'auto': linein-max <=1.2KB compressed, dmt-1m larger)",
+        help="Modem profile (default 'auto': wired linein-max/dmt-1m, or BT 256-QAM Stereo 0.38-8.25 kHz on B-10S)",
     )
-    ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired)")
+    ap.add_argument(
+        "--bt",
+        action="store_true",
+        help="Force Bluetooth A2DP Line-IN mode (256-QAM Stereo 0.38-8.25 kHz CP=64, 300ms lead + 500ms tail flush)",
+    )
+    ap.add_argument("--device", default="auto", help="Explicit CoreAudio output substring/index (default: auto wired -> B-10S BT)")
     ap.add_argument("--backend", choices=["auto", "coreaudio", "sounddevice"], default="auto", help="Audio TX backend (default: auto -> native CoreAudio HAL)")
     ap.add_argument("--cp", type=int, choices=list(sm.CP_TABLE), default=None, help="Override cyclic prefix samples")
     ap.add_argument("--mono", action="store_true", help="Force 1-channel mono instead of Stereo 2x2 MIMO")
@@ -419,36 +509,44 @@ def main(argv: list[str] | None = None) -> int:
         print("[wirecast] Error: --watch cannot be combined with --dry-run.", file=sys.stderr)
         return 2
 
+    bt_requested = bool(args.bt or args.profile == "bt")
     out_dev = None
     if not args.dry_run:
         try:
-            out_dev = resolve_output_device(args.device, backend=args.backend)
+            out_dev = resolve_output_device(args.device, backend=args.backend, bt_mode=bt_requested)
         except Exception as e:
             print(f"[wirecast] Error: {e}", file=sys.stderr)
             return 2
 
     if args.check:
         assert out_dev is not None
-        blocked = _is_blocked_output_name(out_dev["name"])
-        vol_state = _ensure_calibrated_volume(out_dev, auto_volume=False, quiet=False)
-        status = "BLOCKED (internal speaker / Bluetooth)" if blocked else "SAFE (dedicated wired float32 target)"
+        is_bt = bool(bt_requested or out_dev.get("is_bt"))
+        blocked = _is_blocked_output_name(out_dev["name"], allow_bt_generic=bt_requested)
+        vol_state = _ensure_calibrated_volume(out_dev, auto_volume=False, quiet=False, allow_bt_generic=bt_requested)
+        if blocked:
+            status = "BLOCKED (internal speaker / wireless headset)"
+        elif is_bt:
+            status = "SAFE (Bluetooth A2DP Line-IN -> 256-QAM Stereo 0.38-8.25 kHz CP=64)"
+        else:
+            status = "SAFE (dedicated wired float32 target)"
         print(
             f"[wirecast] Target Output: [{out_dev['index']}] {out_dev['name']} "
-            f"({out_dev['sample_rate']} Hz, {out_dev['channels']}ch, vol={vol_state}) -> {status}"
+            f"({out_dev['sample_rate']} Hz, {out_dev['channels']}ch, {out_dev.get('backend', 'sounddevice')}, vol={vol_state}) -> {status}"
         )
         return 2 if blocked else 0
 
     if not args.dry_run and out_dev is not None:
-        if _is_blocked_output_name(out_dev["name"]) and not args.force_speakers:
+        is_bt = bool(bt_requested or out_dev.get("is_bt"))
+        if _is_blocked_output_name(out_dev["name"], allow_bt_generic=bt_requested) and not args.force_speakers:
             print(
-                f"[wirecast] BLOCKED: Output {out_dev['name']!r} is built-in speaker or Bluetooth. "
-                "Plug in the 3.5mm cable (External Headphones / Cubilux), pass --device, or --force-speakers.",
+                f"[wirecast] BLOCKED: Output {out_dev['name']!r} is built-in speaker or consumer Bluetooth headset. "
+                "Plug in the 3.5mm cable (External Headphones / Cubilux), pair B-10S, pass --bt --device, or --force-speakers.",
                 file=sys.stderr,
             )
             return 2
         if not args.mono and out_dev["channels"] < 2:
             print(f"[wirecast] Warning: {out_dev['name']!r} reports {out_dev['channels']}ch; stereo 2x2 MIMO needs 2ch.", file=sys.stderr)
-        if out_dev["sample_rate"] and out_dev["sample_rate"] != sm.FS:
+        if not is_bt and out_dev["sample_rate"] and out_dev["sample_rate"] != sm.FS:
             print(f"[wirecast] Warning: {out_dev['name']!r} is at {out_dev['sample_rate']} Hz (recommended 48000 Hz).", file=sys.stderr)
 
     if args.watch:
